@@ -1036,7 +1036,9 @@ Write-Host ("third-party licence bundle: {0} components, {1} files verified" -f 
 #    integrity hashes only cover gate-approved bytes. Warnings must be adjudicated here.
 # --------------------------------------------------------------------------------------
 $denyPathPatterns = @(
-    '^review/', '^evidence/', '^tools/', ('^docs/' + 'HANDOFF-'),
+    '^review/', '^evidence/',
+    '^tools/(?!research/(?:README\.md|binance/(?:README\.md|tardis_snapshot_replay\.py)|polymarket/(?:README\.md|capture\.py|import_external\.py|project_capture\.py|record_reader\.py|replay_segments\.py|stream\.py))$)',
+    ('^docs/' + 'HANDOFF-'),
     '^desktop/(verify|dist|src|src-tauri|docs)/'
 )
 $denyExtensions = @('.pem', '.key', '.zip', '.log', '.pyc', '.sqlite', '.db', '.dump')

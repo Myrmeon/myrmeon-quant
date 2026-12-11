@@ -7,12 +7,16 @@ param(
     [string]$Python,
     [string]$StorageConfig,
     [switch]$Initialize,
+    [switch]$EnableLocalResearch,
     [switch]$InstallParentSkill
 )
 $myrmeonProgramPath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $myrmeonDataPath = [IO.Path]::GetFullPath($DataRoot)
 $myrmeonConfigPath = [IO.Path]::GetFullPath($ConfigRoot)
 $myrmeonRuntimePath = Join-Path $myrmeonConfigPath 'runtime'
+if ($EnableLocalResearch -and $Lane) {
+    throw 'Enable local research on the workspace without selecting a trading lane.'
+}
 foreach ($myrmeonConfiguredRoot in @($myrmeonDataPath, $myrmeonConfigPath)) {
     if ($myrmeonConfiguredRoot.TrimEnd('\') -ieq $myrmeonProgramPath.TrimEnd('\') -or
         $myrmeonConfiguredRoot.StartsWith($myrmeonProgramPath.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -127,6 +131,44 @@ if ($Initialize -and -not $StorageConfig) {
     if ($myrmeonStorageChanged) {
         [IO.File]::WriteAllText($myrmeonStoragePath, ($myrmeonStorageDoc | ConvertTo-Json -Depth 20),
             (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+
+if ($EnableLocalResearch) {
+    $myrmeonGrantPath = Join-Path $myrmeonConfigPath 'grants.json'
+    if (-not [IO.File]::Exists($myrmeonGrantPath)) {
+        throw 'Initialize the workspace before enabling local research.'
+    }
+    $myrmeonGrantOriginal = [IO.File]::ReadAllText($myrmeonGrantPath)
+    $myrmeonGrantDoc = ConvertFrom-Json $myrmeonGrantOriginal -ErrorAction Stop
+    if ($myrmeonGrantDoc.principal -cne $Principal -or $myrmeonGrantDoc.grants -isnot [array]) {
+        throw 'The existing grant document does not match the selected local research principal.'
+    }
+    $myrmeonGrantNow = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000000L
+    $myrmeonResearchGrant = $myrmeonGrantDoc.grants | Where-Object {
+        $_.expires_at_ns -gt $myrmeonGrantNow -and 'research' -cin $_.scopes -and 'data' -cin $_.scopes
+    } | Select-Object -First 1
+    if (-not $myrmeonResearchGrant) {
+        $myrmeonResearchGrantId = 'local-research-setup'
+        if ($myrmeonResearchGrantId -cin $myrmeonGrantDoc.grants.grant_id) {
+            throw 'The existing local research setup grant needs operator review before it can be replaced.'
+        }
+        $myrmeonGrantDoc.grants += [ordered]@{
+            grant_id = $myrmeonResearchGrantId
+            scopes = @('research', 'data')
+            expires_at_ns = [long]::MaxValue
+        }
+        $myrmeonGrantPending = $myrmeonGrantPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            [IO.File]::WriteAllText($myrmeonGrantPending, ($myrmeonGrantDoc | ConvertTo-Json -Depth 30),
+                [Text.UTF8Encoding]::new($false))
+            if ([IO.File]::ReadAllText($myrmeonGrantPath) -cne $myrmeonGrantOriginal) {
+                throw 'The workspace grants changed during setup. Retry enabling local research.'
+            }
+            [IO.File]::Replace($myrmeonGrantPending, $myrmeonGrantPath, [NullString]::Value)
+        } finally {
+            if ([IO.File]::Exists($myrmeonGrantPending)) { [IO.File]::Delete($myrmeonGrantPending) }
+        }
     }
 }
 

@@ -34,7 +34,7 @@ Configure the MCP host’s stdio server using absolute paths and the Python path
 }
 ```
 
-A research principal’s grant file has schema `myrmeon-mcp-grants/1`, the matching `principal` and a `grants` array. Each grant contains a `grant_id`, a list of `scopes` such as `["research","data"]`, and an integer `expires_at_ns` in Unix nanoseconds. The operator provisions grants and Paper approvals outside the MCP process. For connected market or Paper queries supply `MYRMEON_MCP_CONTROL_CONFIG`. Installation also needs `MYRMEON_MCP_APPROVAL_FILE` and an already configured Paper Service. See [Paper lifecycle](LIFECYCLE.md).
+For first-time research setup, use `Use-Myrmeon.ps1 -EnableLocalResearch` after the operator confirms. Follow the [Agent install guide](../INSTALL.md#install-and-connect-from-an-agent). A research principal’s grant file has schema `myrmeon-mcp-grants/1`, the matching `principal` and a `grants` array. Each grant contains a `grant_id`, a list of `scopes` such as `["research","data"]`, and an integer `expires_at_ns` in Unix nanoseconds. The operator provisions grants and Paper approvals outside the MCP process. For connected market or Paper queries supply `MYRMEON_MCP_CONTROL_CONFIG`. Installation also needs `MYRMEON_MCP_APPROVAL_FILE` and an already configured Paper Service. See [Paper lifecycle](LIFECYCLE.md).
 
 ### Connect an agent to an operator-issued capital grant
 

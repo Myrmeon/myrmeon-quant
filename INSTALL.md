@@ -4,7 +4,7 @@
 
 When asked to install, look for an existing Myrmeon installation before downloading. Use the existing operator-selected installation prefix and workspace. The default prefix is `%LOCALAPPDATA%\Myrmeon\installation`. If the requested version is already active and its fixed `start-mcp.ps1` exists, reuse it. Otherwise, download the Windows ZIP and its SHA-256 file from [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases), verify the hash, then extract a temporary copy to run `scripts/install_release.ps1 -PackagePath $myrZip -Prefix $myrPrefix`. Use the returned `install_dir` as `$myrProgram` for Python and workspace setup, and `mcp_launcher` for connecting. Reuse the same prefix when upgrading or rolling back.
 
-Reuse a compatible Python environment and initialize the workspace as described below. Register only the clients the operator requested. A second client can be connected later using the same launcher, Python and workspace. If a client already has a conflicting `myrmeon` entry, review that entry and preserve its user-defined permissions. With the absolute paths from installation:
+Reuse a compatible Python environment and initialize the workspace as described below. When the operator asks to install and enable local research, pass `-Initialize -EnableLocalResearch` once. If the workspace already exists, pass only `-EnableLocalResearch`. The request to enable research is the operator's confirmation. Register only the clients the operator requested. A second client can reuse the same launcher, Python and workspace. If a client already has a conflicting `myrmeon` entry, review it and preserve its user-defined permissions. With the absolute paths from installation:
 
 ```powershell
 $launcher = Join-Path $myrPrefix 'start-mcp.ps1'
@@ -17,7 +17,7 @@ codex mcp add myrmeon -- $shellExe @launchArgs
 claude mcp add --transport stdio --scope user myrmeon -- $shellExe @launchArgs
 ```
 
-Run only the applicable registrations. Other local stdio clients can use the same command and arguments. Verify MCP initialization and tool discovery in each requested client. Confirm the expected workspace, and report missing research grants separately from connection failures. Client registration leaves Myrmeon's existing grants and trading approvals in place.
+Run only the applicable registrations. Other local stdio clients can use the same command and arguments. Verify MCP initialization and tool discovery in each requested client. For a research-enabled workspace also verify `get_local_activity`, `list_market_sources`, and `list_datasets`. Tool discovery alone does not verify research access. Client registration leaves Myrmeon's existing grants and trading approvals in place.
 
 ## Choose what to install
 
@@ -102,16 +102,10 @@ Initialization seeds a missing `skills/INDEX.md` and retained revisions in a new
 
 Analysis reports written by the Parent Agent are user data under `<DataRoot>/research-reports/`. The release package ships only the report template at `mcp/templates/research-report.md`; it never contains a user's reports, research memory, journals or credentials. Keep those external directories when upgrading or reinstalling.
 
-With approval, the operator can replace the new empty grant document with a bounded grant for a selected principal. The following prepares a separate proposal. Review it and use it as `grants.json` only when authorized. Preserve existing authority documents.
+After the operator confirms local research, enable it through the workspace setup command. The switch adds only `research` and `data` access for the configured workspace principal, covering market reads and local backtests. It keeps existing grants and approvals and reuses an active grant that covers both scopes. This local research grant persists across restarts until the operator removes it. Paper deployment, private account access, capital and real orders keep their separate permissions. Use a separate operator authorization for those capabilities.
 
 ```powershell
-$expires = [DateTimeOffset]::UtcNow.AddDays(7).ToUnixTimeMilliseconds() * 1000000L
-$draft = Get-Content -Raw -Encoding UTF8 -LiteralPath "$myrProgram/config/grants.example.json" | ConvertFrom-Json
-$draft.principal = 'local-research'
-$draft.grants = @(@{grant_id='local-research-initial';scopes=@('research','data');expires_at_ns=$expires})
-$proposal = $draft | ConvertTo-Json -Depth 6
-$proposalPath = Join-Path $myrConfig ("grants-proposed-" + [guid]::NewGuid().ToString() + ".json")
-[IO.File]::WriteAllText($proposalPath, $proposal, [Text.UTF8Encoding]::new($false))
+. "$myrProgram/scripts/Use-Myrmeon.ps1" -ConfigRoot $myrConfig -DataRoot $myrData -Principal local-research -Python $myrPython -EnableLocalResearch
 ```
 
 The operator can register history and simulation targets in the external catalog. Configure absolute or catalog-relative paths, archive storage roots and any explicit HTTPS allowlist. [Market data](docs/capabilities/Market-data.md) · [Credentials](docs/credentials.md)

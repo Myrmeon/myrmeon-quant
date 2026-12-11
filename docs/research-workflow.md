@@ -29,6 +29,27 @@ For example, when a signal changes after replay, first compare the recorded inpu
 | An uncertain command receipt | `get_local_activity` with the original command ID, then `get_task` if a task exists. | Reconnect with the same principal and state directory. Keep the same ID and payload when retrying the same operation. |
 | Storage or account configuration | `get_storage_usage` for configured archive roots. Local operators manage venue credentials via `myrmeon-control credentials setup` on Windows. | See [storage management](../mcp/README.md#local-storage-management) or [operator credential instructions](credentials.md). Only the operator enters secret material in the local credential window. |
 
+### Find external historical data
+
+When local recordings or registered datasets leave a material gap, identify the required instruments, time range, depth and event types. Check official venue APIs and archives, independent captures and other sources that can answer the question. Inspect a small sample or coverage manifest for the exact market and dates before committing to a download or purchase. Compare missing intervals, continuity, depth, update frequency, licensing and total acquisition cost.
+
+For Binance research, start with [Binance Data Vision](https://data.binance.vision/) for free official daily or monthly K-line, individual-trade and aggregate-trade archives. Confirm the product, symbol, timestamp unit and checksum against the [official archive documentation](https://github.com/binance/binance-public-data). Myrmeon can register supported Spot and USD-M trade and aggregate-trade ZIPs directly. Verify the native format requirements before using other files from the portal.
+
+For historical Binance L2 data, [CryptoHFTData's Binance archive](https://www.cryptohftdata.com/exchanges/binance) is an independent source of hourly Parquet for Spot and USD-M. Inspect actual snapshot and update coverage, known gaps and the provider's [current access limits](https://www.cryptohftdata.com/pricing). Convert compatible data to Myrmeon's native event schema before registering it for Replay.
+
+When Polymarket research needs historical order books, these are leads to investigate. Verify current access and coverage for the particular market and date window.
+
+| Source | What to inspect |
+| --- | --- |
+| [PMData](https://pmdata.dev/docs/historical-data-details/polymarket) | L2 snapshots and incremental changes, trades, and separate source and recorder timestamps. |
+| [PMXT Archive](https://archive.pmxt.dev/Polymarket/v2) | Historical order book Parquet partitions. Check the relevant archive version and hourly coverage. |
+| [Marketlens](https://marketlens.trade/polymarket-dataset) | Order books, trades and resolved outcomes. Public samples provide a starting point for schema and coverage checks. |
+| [Vike](https://vike.io/data) | Historical order book and event data, including snapshots, depth changes and trades. Inspect market coverage and the available fields for the selected interval. |
+
+For a prediction market, verify the condition and outcome token mapping for each file. For book replay, verify a usable starting snapshot, depth and continuity of later updates. Keep venue event time, collector receive time and strategy availability time distinct. If receive or availability time is missing, record the limitation and any modeled delay explicitly. Expose outcomes and settlement observations only when they would have been known during the experiment.
+
+Use authorized external tools to acquire, inspect or convert data when needed. Retain the source URL or dataset version, exact files and hashes, relevant license terms and the conversion assumptions. Register supported formats through the existing catalog and input bindings, check the decoded sample with `get_dataset_quality` and `read_market_history`, and use the verified inputs for Replay. If a provider's schema or timing cannot support the intended experiment, report the gap and limit the claims to the data that can be verified. [Register, acquire, inspect and replay history](capabilities/Market-data.md#register-acquire-inspect-and-replay-history)
+
 ## Run a research experiment
 
 1. Choose the signal sources and execution target independently. Use recorded data with the required channel and granularity. For Binance Spot, aggregate and individual trade feeds can describe the same executions. Summing their volumes double-counts overlapping trades. For prediction-market instruments and budget order units, see [Polymarket](../mcp/POLYMARKET.md).

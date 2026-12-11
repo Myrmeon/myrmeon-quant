@@ -149,6 +149,57 @@ function Get-Entries {
     return @()
 }
 
+function Publish-InstallFile {
+    param([string]$Path, [string]$Value)
+    if ([IO.File]::Exists($Path) -and [IO.File]::ReadAllText($Path) -ceq $Value) { return }
+    $pending = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        Write-TextFile -Path $pending -Value $Value
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($pending, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($pending, $Path) }
+    } finally {
+        if ([IO.File]::Exists($pending)) { [IO.File]::Delete($pending) }
+    }
+}
+
+function Install-McpLauncher {
+    $launcher = @'
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Python,
+    [Parameter(Mandatory)][string]$ConfigRoot,
+    [Parameter(Mandatory)][string]$DataRoot,
+    [string]$StorageConfig,
+    [string]$Principal = 'local-research'
+)
+$ErrorActionPreference = 'Stop'
+$pointer = Join-Path $PSScriptRoot 'current.json'
+if (-not (Test-Path -LiteralPath $pointer -PathType Leaf)) {
+    throw 'Myrmeon has no active installation at this prefix.'
+}
+$current = Get-Content -LiteralPath $pointer -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($current.schema -cne 'myrmeon-install-current/1' -or $current.dir -cnotmatch '^versions/[A-Za-z0-9][A-Za-z0-9._-]*$') {
+    throw 'Invalid Myrmeon installation pointer. Check install_release.ps1 -Status.'
+}
+$program = Join-Path $PSScriptRoot $current.dir
+$setup = Join-Path $program 'scripts/Use-Myrmeon.ps1'
+$server = Join-Path $program 'src/myrmeon/runtime/mcp_server.py'
+foreach ($file in @($Python, $setup, $server)) {
+    if (-not [IO.Path]::IsPathRooted($file) -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "Myrmeon MCP startup file is missing: $file"
+    }
+}
+$workspace = @{ ConfigRoot = $ConfigRoot; DataRoot = $DataRoot; Principal = $Principal; Python = $Python }
+if ($StorageConfig) { $workspace.StorageConfig = $StorageConfig }
+. $setup @workspace | Out-Null
+$env:PYTHONUTF8 = '1'
+Set-Location -LiteralPath $program
+& $Python -u $server
+exit $LASTEXITCODE
+'@
+    Publish-InstallFile -Path (Join-Path $Prefix 'start-mcp.ps1') -Value ($launcher + "`n")
+}
+
 function Set-CurrentPointer {
     param([object]$Entry)
     $current = [ordered]@{
@@ -159,7 +210,7 @@ function Set-CurrentPointer {
         install_manifest = $Entry.install_manifest
         updated_at_utc   = (Get-Date).ToUniversalTime().ToString('o')
     }
-    Write-JsonFile -Path (Join-Path $Prefix 'current.json') -Value $current
+    Publish-InstallFile -Path (Join-Path $Prefix 'current.json') -Value (($current | ConvertTo-Json) + "`n")
     return $current
 }
 
@@ -431,6 +482,7 @@ try {
     $entries.Add($entry)
     $newHistory = [pscustomobject]@{ schema = 'myrmeon-install-history/1'; prefix = $Prefix; entries = $entries.ToArray() }
     Write-History -History $newHistory
+    Install-McpLauncher
     $current = Set-CurrentPointer -Entry $entry
 
     $result = [ordered]@{
@@ -441,6 +493,7 @@ try {
         version          = $identity.version
         tag              = $Tag
         install_dir      = $versionDir
+        mcp_launcher     = Join-Path $Prefix 'start-mcp.ps1'
         node             = $entry.dir
         files            = $files.Count
         integrity_checked = $sums.checked

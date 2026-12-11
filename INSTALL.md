@@ -1,5 +1,24 @@
 # Install and operate Myrmeon on Windows x64
 
+## Install and connect from an Agent
+
+When asked to install, look for an existing Myrmeon installation before downloading. Use the existing operator-selected installation prefix and workspace. The default prefix is `%LOCALAPPDATA%\Myrmeon\installation`. If the requested version is already active and its fixed `start-mcp.ps1` exists, reuse it. Otherwise, download the Windows ZIP and its SHA-256 file from [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases), verify the hash, then extract a temporary copy to run `scripts/install_release.ps1 -PackagePath $myrZip -Prefix $myrPrefix`. Use the returned `install_dir` as `$myrProgram` for Python and workspace setup, and `mcp_launcher` for connecting. Reuse the same prefix when upgrading or rolling back.
+
+Reuse a compatible Python environment and initialize the workspace as described below. Register only the clients the operator requested. A second client can be connected later using the same launcher, Python and workspace. If a client already has a conflicting `myrmeon` entry, review that entry and preserve its user-defined permissions. With the absolute paths from installation:
+
+```powershell
+$launcher = Join-Path $myrPrefix 'start-mcp.ps1'
+$shellExe = (Get-Command powershell.exe -ErrorAction Stop).Source
+$launchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launcher,
+    '-Python', $myrPython, '-ConfigRoot', $myrConfig, '-DataRoot', $myrData,
+    '-Principal', 'local-research')
+# Append -StorageConfig and its absolute path if this workspace uses an explicit storage file.
+codex mcp add myrmeon -- $shellExe @launchArgs
+claude mcp add --transport stdio --scope user myrmeon -- $shellExe @launchArgs
+```
+
+Run only the applicable registrations. Other local stdio clients can use the same command and arguments. Verify MCP initialization and tool discovery in each requested client. Confirm the expected workspace, and report missing research grants separately from connection failures. Client registration leaves Myrmeon's existing grants and trading approvals in place.
+
 ## Choose what to install
 
 | What you want to do | Which steps you need |

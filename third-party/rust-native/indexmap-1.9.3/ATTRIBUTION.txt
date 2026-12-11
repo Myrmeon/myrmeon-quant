@@ -1,0 +1,8 @@
+Component: indexmap 1.9.3
+Ecosystem: cargo-native
+License: Apache-2.0 OR MIT
+Source: https://github.com/bluss/indexmap
+Package: https://crates.io/crates/indexmap/1.9.3
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

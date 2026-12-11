@@ -1,0 +1,8 @@
+Component: hashbrown 0.17.2
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Source: https://github.com/rust-lang/hashbrown
+Package: https://crates.io/crates/hashbrown/0.17.2
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

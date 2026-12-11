@@ -1,0 +1,25 @@
+# Troubleshooting Myrmeon
+
+Start with actual error messages, the package manifest, principal and configured paths. [Requirements](REQUIREMENTS.md) · [Install](INSTALL.md) · [Capabilities](CAPABILITIES.md)
+
+| Symptom | Inspect and recover |
+| --- | --- |
+| Python alias opens the Store or locks fail | Inspect `Get-Command py,python`, `py -0p` and x64 CPython 3.12. Use `python -m pip check`, installed versions and a separate venv if needed. For offline installs use matching wheels. |
+| PowerShell refuses a launch script | Check `Get-ExecutionPolicy -List`. Verify the ZIP and script against the release manifest before asking the operator to approve unblocking the individual trusted script under the host policy. On an operator-managed host, after verification, use `Unblock-File -LiteralPath 'PATH-TO-VERIFIED-SCRIPT.ps1'` for a downloaded script. If the effective policy is Restricted and local policy permits it, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` in the same PowerShell session. Group Policy takes precedence. The product Python CLI can also be called from the selected venv. |
+| A dependency or PostgreSQL cannot write temporary files | Inspect `$env:TEMP`, create and remove a small test file there as the same Windows user, and compare the directory permissions with the dedicated venv and database locations. Use a user-writable temporary directory for the authorized process. |
+| Native load or DLL error | Verify Windows x64, the package hashes. Try `.\bin\myrmeon-control.exe --version`. Use the official VC runtime if the loader identifies a missing runtime DLL. |
+| PostgreSQL refused or timed out | Test local endpoint with `pg_isready -h 127.0.0.1 -p PORT` and login with the intended role/database in `psql`. Inspect `pg` fields and Journal status. Native database connections use no TLS. |
+| PostgreSQL `42501`, incompatible schema or lost prefix | Check role ownership or grants and both `myrmeon_journal` tables. Compare stream ID, durable prefix and epoch against the account. Preserve the original schema and files for recovery. |
+| Native IPC port used | Inspect the configured lane port with `Get-NetTCPConnection -State Listen -LocalPort PORT`. Change all affected peer settings together when preparing a new lane. |
+| Desktop blank or unavailable | Launch `scripts/Start-Myrmeon-Desktop.ps1` in PowerShell with the shared Python environment and intended external roots. Check for a missing WebView2 Runtime or bridge startup error. Compare the catalog, state root and principal with the MCP client. |
+| MCP initialize or grant failure | Run `scripts/Test-Myrmeon.py` with the installed Python. Check full stdio script, SDK stderr, environment and the local audit. stdout is the protocol. Discover with `tools/list` and inspect `get_local_activity` for principal/scopes. |
+| Native process fails to reach ready | Check startup order, writable paths, mode, scope, boot identity and matching loopback endpoint/token pairs. Compare current PID and runtime fault status rather than a stale ready file. |
+| TLS, proxy or public feeds fail | Distinguish pip/download traffic from direct native WebSocket/HTTPS and local PostgreSQL. Check DNS, approved egress, trusted CA, clock, venue access and rate limits. TLS validation stays enabled on public routes. |
+| Market data empty or gap | Inspect exact product, instrument, source, availability, market grant, required depth and sequence continuity. Run `get_dataset_quality` on registered history. Recover a fresh book and retain the old gap. |
+| CUDA initialization fails | This package uses Candle CPU. Select CPU in the plan. A separate CUDA build needs the matching driver and toolkit. |
+| Disk or path error | Check free space, local directory ownership, ACLs, file locking and paths. Use `get_storage_usage` and PostgreSQL's tools. Preview the storage maintenance command before authorized expiry. |
+| Credential, unlock or venue read failure | Use the private credential window and redacted `credentials status`. Check Windows user, DPAPI store, account/revision and venue binding. Rotation of in-use accounts requires STOP and process exit. [Credentials](docs/credentials.md) |
+| Terminal research result is incomplete | Read native outcome, quality, completeness flag, bounds and resource limits. Reassemble all pages before validating SHA-256. Confirm first breach, pending reports and surviving positions. |
+| STOP receipt uncertain | Keep the same command ID/payload. Query `get_local_activity` and native status. Confirm durable STOP and venue/Journal responsibility. Preserve UNKNOWN orders and account ownership across recovery. |
+
+Share only redacted timestamps, reason codes, necessary status and hashes. [Logs and retention](docs/capabilities/Modes-and-operations.md)

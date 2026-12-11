@@ -1,0 +1,9 @@
+Component: ureq-proto 0.7.1
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: Martin Algesten <martin@algesten.se>
+Source: https://github.com/algesten/ureq-proto
+Package: https://crates.io/crates/ureq-proto/0.7.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

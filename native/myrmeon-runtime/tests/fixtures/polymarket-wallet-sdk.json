@@ -1,0 +1,879 @@
+{
+  "source": {
+    "polymarket-client": "0.21.0@8b4d0129ef7edaa466f29eb1ce6d1dcabd50d73b",
+    "py-clob-client-v2": "1.1.0@9c7c9e89cbbc11528daae90dc66ef65c9380cbdf"
+  },
+  "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+  "examples": [
+    {
+      "wallet": "EOA",
+      "funder": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x269e0a70d67b05f7d27f9620a43a6fd5268baef1143370f38895a79611649c64",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 0,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xbdc76458175aaf0db763f52696f1bd0302313628b1b295e8d764d0a4d17450fa078bb237066163009004867fb8787f5a1fce90dec1e2498c2a2449df889581831c"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "EOA",
+      "funder": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x7a19ae3d97e915738816e72677ef92b6acfa159350966c9ede6646a9525d3f1f",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 0,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xf626ab8dc3f4333d814cb1da4d4b400c9cd1e9a2681ca36dedc0b30612837f3b641156291009afd44a495a100d64e2776dd583f6fd45b9ccbc3d0a7203a9eabd1c"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "EOA",
+      "funder": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0x1764664a14a863fa350376171ba65c3b91497a514d59b25c273055a2e3988cac",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 0,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xe19d3617795c6abf3fa5832d252a2a51140193a762db5a89701b227b42e2b7351996ce60682cbb54ad2ca846855074429d30e76f34a7732703a4a77d4798786a1b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "EOA",
+      "funder": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0x587453fa4f4531aad25aafff1933aa3f34672b2f6ac6ea4f65d076a84cc9dd9a",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 0,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x5cfc2cb0c1ed50d0d0eacb650d9419642bb5eea750ff335e0b5287e16adf06fb7a7fd92911b5c5fa79426cb3ce32f231a92d7e5b74d55721f9c82157ce1817791b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "EOA",
+      "funder": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0xfe83b758ce0d7f872fab3607368a84edee6a671b7a83876fb2d50d3036908e5c",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "512",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 0,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x79b70a817b88621cd9eb5f501b635dad5124e6942fd73ad0ef9b756a9d5e0c7d6d47c7192fa537eb34982e229dfb2d9bccbe310cb3a12fb1a39e3e2aaeabb8c11b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "EOA",
+      "funder": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0x6b0c8de7509a1bb32d1283c463babb5ef7cc45518a4fea12d84927abb1138578",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "512",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 0,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xd07886448b1f90bf19d841ab8bbfc80d9a589c61525eea289582bb4ec514a4143a72fdc80e1fbbc3353e9db3ed55ff049fb715a9f2dd64de58784d6e1313e4781b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "POLY_PROXY",
+      "funder": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x3312d1998e8ea6b059869c289dd928a4b8413673f882201795249966d75340c9",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 1,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xff896bd6c4d254420fd3040da96939cd86134b63857c83e683774884ddbc38f0190dfe16409e8457526942aaee5083d3d076529d2e84ea769b8ef0e9c3882f261c"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "POLY_PROXY",
+      "funder": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x09847e8d92cc4c252b5fc5bf30463c47595486c03cf7a16a4b977c336295f363",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 1,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x95f4c6b6e47751d0127a62f1ba9fc5a74e16341b6dc275437630ae1c97eb53d15e4b8230cb4ea279c3b93b7a818f9aba4964b17be4845ebcb55b1c77de566fb91b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "POLY_PROXY",
+      "funder": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0x78b050078d6c9e533c6aac752da0b20cd62c81c0ed2c84d101655a740049ced2",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 1,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xfe25319297d876d13a998fac6d156f64067afa0b953636c67e03f195bcdd4b5a602261fa857736392b6abcf460ad2e4d842100a322d40a8df14238bf4f7874831c"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "POLY_PROXY",
+      "funder": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0x15dd17452521a8e0b05f22004aad48059012225c47fd45c2bc603e296c85de74",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 1,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x57f8cec0a6cc7a628d0995081490c64a430536de20bd98ceb5bfc690da8494513aea853bbfc218be6cfdebb16a0642792b838092ee09fff51a69ad404d5f819d1b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "POLY_PROXY",
+      "funder": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0x03ea37fd8339237893013d05070a2cd7e9997b6d594d4390c94d67c818934b48",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "512",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 1,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x244319589bdbee9ea939866d369daf8c921246c8677965ace72c5cc860866e0419fa48e70da2d81c2e2ca0fb3cd78c474e2a1b9f8c9e2b101b5c48d7b4a84ce41b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "POLY_PROXY",
+      "funder": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0x75a96550988a21eaca9b9f02c9bb86f5ea5be11fd2eefaf771b604d4d9919ab5",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x6Cd089333445c89b55B7693c6009DCc229613738",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "512",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 1,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xc81206464a0aba395cfa50bd3ea4ccd3acf67f7512eb44fd0476f33939c4ba013fb61b939f33cdbfd2acb4debfd697250ccbe66e7cb42d97a141e1f481ec77751c"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "GNOSIS_SAFE",
+      "funder": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x1e973bb8b475a682f72413a0ffa8ecddc6ec4438737f9add29d084fc9f97d6c5",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 2,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x28d1dd4006ecedb077bdcaf9fe88a891913f34c479ec125327d578f46fed26e86f1d149f6d95c0089e9029ceea552bd3928685777864166093136ab3ef7498621c"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "GNOSIS_SAFE",
+      "funder": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0xf32429bd693088100c915a180448b8529d993b9c713b2cefb04dea4ded5646bb",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 2,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xca030470d3f68c6932606e1e6b39c83a3f5512984a2536284fcf47b5fb4c8f3b28a0e29295451422b723ab9272980fc400de150a61312c71a4e336c38877b0ca1b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "GNOSIS_SAFE",
+      "funder": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0x342e2a16a7dba124c74e7609be8b5bb999c85ee27bb390e53b4508071d3a9bc4",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 2,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x8c42af838c4c010689c06a9f8eb507017783fbbf7f363c894b5343598982c5bd6df65bdde4fa69f91d4611e834b3cb5d8dcad5346d9ea8c832dc57ef66c31d511c"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "GNOSIS_SAFE",
+      "funder": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0x6bf8304676a3f33645a319f5f71a10b115a3e3908a1d2cd178826867e3445f8f",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 2,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x8ef341edbf43ba289b8679bd20e764b2c039fcf202a4271a99a55a7826ddc2f337df2a473eea7342e4211f2f86b7fe5e69ec46dec4935c132f8003752047efd31b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "GNOSIS_SAFE",
+      "funder": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0x88a1237762602b521e5d0c4a4e889d5fd62a24fe0b417234cab9d2301946cf4e",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "512",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 2,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xd897524ce1aaf6e6e02d457f07a088b92799af69cfe97ff747ef61afd0bdbf0a3d3514f697bef34724c171cd511d339c062f2b8ce3e6e229bd430422f0d0fd1a1b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "GNOSIS_SAFE",
+      "funder": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0xefca8294bbebff9c6304fa41cc84739f5cb4f187649f83f54abef07b32ef1899",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x75F00B003FBBBA193FABEB06284c3187a4C1232E",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "tokenId": "512",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 2,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x83acd61320dd5efc1714c5437c3de2bef1530cee76fb8524649447ec236b54db12542da2e299f12f8de60c0c1fd6c0bb7ea8990aa4ef23712400ba9ef54fbb6d1b"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "UUPS_DEPOSIT",
+      "funder": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0xb3a70d53b2c5db5da5523a6351a6c6fd253e9f9cfddd393397d28b94fb46273f",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "signer": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x30250fed64ab5b9057e94eb73ad54748d42b77f4dec98355cc790fa8816de55120ddd818b4f33e0263aadc3c522440cf374a0ca7b4dc6b34e3eb073d7bf3ea1b1b3264e159346253e26a64e00b69032db0e7d32f94628de3e6eecb50304d7af3d23fe4a8ab9aa9c81914dcbe0617096f57272527aebb216c878334e980fb796fdc4f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "UUPS_DEPOSIT",
+      "funder": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x6d9340ae40c9a98d063dbbe8d39f722d3062515353991fb8c3ab4c3c1a28413c",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "signer": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xb4453522342f4d3dbf474bf919f614401723b9830ee5f8654d38ac1d2d2c5c62520bae891fa158e8f5b787dab308c2fdb31712963566a718e0268adbd30bc4571c3264e159346253e26a64e00b69032db0e7d32f94628de3e6eecb50304d7af3d2188bd256a7336599d6e5e99358ead2904b6705a7f7f2ac6e2cfc67003d78898a4f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "UUPS_DEPOSIT",
+      "funder": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0xbb7750755f71a5fbc2e6d580ea46ca3efc99db1e45be77566e064facf27ff587",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "signer": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x7812a1677bf901c35387b00aec9df32455c803023cde52e48ace0a4d433d01563bf295ebeef2b50bd583f8944c629e489ff6ac62a16eab5bbaa7021deb3e26651b9b858f53327b0bd13af8ec14cfb35234fb9eb7b0504d1a4e61f433840d30e81a3fe4a8ab9aa9c81914dcbe0617096f57272527aebb216c878334e980fb796fdc4f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "UUPS_DEPOSIT",
+      "funder": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0xae6997325db4af32ec84c3435e132ef05bb14c7d380c8f063778f8bafaf6cc43",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "signer": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x5d441d6241bff9b4f7f87777d000cfadb5039485453c1fac877bcac9f5415f1943ce451463e2a88d3e18e5bb3bc98221a5b70c37d586e71d23c319ea82b065191b9b858f53327b0bd13af8ec14cfb35234fb9eb7b0504d1a4e61f433840d30e81a188bd256a7336599d6e5e99358ead2904b6705a7f7f2ac6e2cfc67003d78898a4f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "UUPS_DEPOSIT",
+      "funder": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0xcdc5239eafa06f21f70c259f12f8749508c380b1d1f2c19f6d8fb7f9af8ad726",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "signer": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "tokenId": "512",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x3256d1960813dfc14d72fbac2ac307a1edb6dd0c3ffeebe4bc388c113cf1ae795b1e8ca09972ce226b854e3d863505f5d2c4da580082a02d1fd1da29be672e881c466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e095bf54cb21c2fc079d350a275018e15b02e6859b8330ff86dc86b16adc3265dd4e84f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "UUPS_DEPOSIT",
+      "funder": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0x45be58c4f90ba570a22594e8652d645c0860fd42c19a069215fe172c0e0c12d9",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "signer": "0x7a57144fAfde87F5cE4a880D570BAe58eeBC83f2",
+          "tokenId": "512",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x4273e928e9476ac36640952b4cce5e336838245f032d02a161d70869b1f31fdd0159e1c3d2514071b8e19d00a942e9674f14d64183c39a5a1d04446d146284951b466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e095bf3d9fa73d57a5495068859b49fbda58d7d33070c106f2391fa0c2bd0d9d65dbc4f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "BEACON_DEPOSIT",
+      "funder": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x19dedce5b6a4da6c4ad363eb0081d5e3451b3de2b955a3888e6e916b69f75cbe",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "signer": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x10d00aa315447fe18d5e5eb6b9dfbebdfe3e0a52d05adc6804dbe9a1e64347b52bf9482b0410352fb60fd7379bc9ffd5f7674bbdcc798244e80952db0558d7d41c3264e159346253e26a64e00b69032db0e7d32f94628de3e6eecb50304d7af3d278d31a17c93735c56c45742b31e61cd7de218da6125de694ceff6db2d3d307ef4f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "BEACON_DEPOSIT",
+      "funder": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+      "protocol": "v1",
+      "neg_risk": false,
+      "domain_version": "2",
+      "order_hash": "0x64026a4aedf38d561777746409116d6cbab99349ca0060604d3fd89aecac1364",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "signer": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x09b21a6fb9c0000b80881d4f9ae6f3989b72bf858f5be727a220b0348b626e5a2e1caba226b70f6614f720b6ff73df02ab617fc8cfe99938e8374c9f2294c7fb1c3264e159346253e26a64e00b69032db0e7d32f94628de3e6eecb50304d7af3d217e48393dc16fed874fc553347d8c8dd11671c0d30932183a11bd8c09ebc92404f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "BEACON_DEPOSIT",
+      "funder": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0xf4063cd6a5204f305eaf10ede01e8da2628757d33c804c0501e82ab19191692f",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "signer": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "tokenId": "17",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xa9c9c209f8faa2a236dc5875ae3d7a14de63dfa846ed71cf67960b9c0198592a48287fe9ed5a37b629364f1131bc3d5fb50f86c85b630476a252f0491fbcd7fe1b9b858f53327b0bd13af8ec14cfb35234fb9eb7b0504d1a4e61f433840d30e81a78d31a17c93735c56c45742b31e61cd7de218da6125de694ceff6db2d3d307ef4f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "BEACON_DEPOSIT",
+      "funder": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+      "protocol": "v1",
+      "neg_risk": true,
+      "domain_version": "2",
+      "order_hash": "0x89e3256e7904773c3f4cf9eb9d7e7547dffcd7dd7047071d588b1a84acc91521",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "signer": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "tokenId": "17",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0xd0a9a36864e21def6fcfc5338efc7d6e0705e392b24bbffada470174dee9b7c71674039d27aec443196219c1b3848f22325d837713ccddc673c1afca3775ac641c9b858f53327b0bd13af8ec14cfb35234fb9eb7b0504d1a4e61f433840d30e81a17e48393dc16fed874fc553347d8c8dd11671c0d30932183a11bd8c09ebc92404f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "BEACON_DEPOSIT",
+      "funder": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0x901cb5f44bf09cd1a6309683897ba750cbece3472bed3529340d8283682b872a",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "signer": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "tokenId": "512",
+          "makerAmount": "5000000",
+          "takerAmount": "10000000",
+          "side": "BUY",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x2268118a63bdfbfda844ad9f453ebc207c14948835b6b266c79d34e2d34220797952a5f23cf46cf1ab5c2fd18910131cd014efd3c24971af0994563c89263c7e1b466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e095bf9d9faad6df50bd9c835a7a29c50e116e37db21d19be14527a80b5777604bfc14f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    },
+    {
+      "wallet": "BEACON_DEPOSIT",
+      "funder": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+      "protocol": "v2",
+      "neg_risk": false,
+      "domain_version": "3",
+      "order_hash": "0xc42811b7c9fc7f70a9944129a7e95911bfffe8fe5f04cc6dc7d1db7c162d785e",
+      "body": {
+        "order": {
+          "salt": 134217731,
+          "maker": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "signer": "0x8154deDBDAAA46c07453E47b5b6C0Ff60B8542b9",
+          "tokenId": "512",
+          "makerAmount": "10000000",
+          "takerAmount": "5000000",
+          "side": "SELL",
+          "expiration": "0",
+          "signatureType": 3,
+          "timestamp": "1700000000123",
+          "metadata": "0x1313131313131313131313131313131313131313131313131313131313131313",
+          "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "signature": "0x55272a6b572259617258385850310521afdb4cd06e731382c49e9fa335c5f9976e456bb78d39f0a555b06005d4f4ce99ef47c130922e318b356035ac4015e86e1b466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e095bd245ccf7c70a9dc4223b2b6bcd4407d26a96a20626b940fc0b2ba0e25ed061214f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"
+        },
+        "owner": "00000000-0000-0000-0000-000000000000",
+        "orderType": "FAK",
+        "deferExec": false,
+        "postOnly": false
+      }
+    }
+  ]
+}

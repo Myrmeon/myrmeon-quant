@@ -1,0 +1,621 @@
+﻿//! Native Supervisor: starts/stops the candidate components, drives control commands and
+//! records real fault-injection timings. Not a trading authority.
+
+use crate::jsonutil;
+use crate::cpu_affinity::{self, Role};
+use crate::protocol;
+use myrmeon_core::error::{EconError, Result};
+use myrmeon_core::event::{ControlAction, ControlCommand};
+use myrmeon_core::ids::{Mode, ScopeId};
+use myrmeon_core::json::Json;
+use myrmeon_platform::clock::boot_namespace;
+use myrmeon_platform::ipc::{handshake_client, read_frame, set_timeouts, write_frame, PeerRole};
+use myrmeon_platform::proc::ChildHandle;
+use std::collections::BTreeMap;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ComponentSpec {
+    pub program: PathBuf,
+    pub config: PathBuf,
+    pub log: PathBuf,
+    pub autostart: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    pub work_dir: PathBuf,
+    pub boot_file: PathBuf,
+    pub components: BTreeMap<String, ComponentSpec>,
+    pub scenario: Vec<Json>,
+    pub report_path: PathBuf,
+    pub control_addr: String,
+    pub token: String,
+    pub control_token: String,
+    pub mode: Mode,
+    pub scope: String,
+    pub shutdown: bool,
+    pub cpu_affinity: Option<Json>,
+    pub product_lane: bool,
+}
+
+impl SupervisorConfig {
+    pub fn load(path: &Path) -> Result<SupervisorConfig> {
+        let value = jsonutil::load(path)?;
+        let mut specs: BTreeMap<String, ComponentSpec> = BTreeMap::new();
+        let components = jsonutil::object(&value, "components")?
+            .as_object()
+            .ok_or_else(|| EconError::InvalidJson("components must be an object".into()))?;
+        for (name, spec) in components {
+            specs.insert(
+                name.clone(),
+                ComponentSpec {
+                    program: PathBuf::from(jsonutil::string(spec, "program")?),
+                    config: PathBuf::from(jsonutil::string(spec, "config")?),
+                    log: PathBuf::from(jsonutil::string(spec, "log")?),
+                    autostart: spec.config_bool("autostart")?.unwrap_or(true),
+                },
+            );
+        }
+        Ok(SupervisorConfig {
+            work_dir: PathBuf::from(jsonutil::string(&value, "work_dir")?),
+            boot_file: PathBuf::from(jsonutil::string(&value, "boot_file")?),
+            components: specs,
+            scenario: jsonutil::array(&value, "scenario")?.clone(),
+            report_path: PathBuf::from(jsonutil::string(&value, "report_path")?),
+            control_addr: jsonutil::string(&value, "control_addr")?,
+            token: jsonutil::string(&value, "token")?,
+            control_token: jsonutil::string(&value, "control_token")?,
+            mode: Mode::parse(value.str_field("mode")?)?,
+            scope: jsonutil::string(&value, "scope")?,
+            shutdown: value.config_bool("shutdown")?.unwrap_or(true),
+            cpu_affinity: value.get("cpu_affinity").cloned(),
+            product_lane: value.config_bool("product_lane")?.unwrap_or(false),
+        })
+    }
+}
+
+struct Managed {
+    handle: ChildHandle,
+    spec: ComponentSpec,
+    exit_observed: bool,
+}
+
+fn observe_exits(managed: &mut BTreeMap<String, Managed>, faults: &crate::faults::Context) {
+    for (name, child) in managed {
+        if child.exit_observed {
+            continue;
+        }
+        if let Some(status) = child.handle.wait_timeout(Duration::ZERO) {
+            child.exit_observed = true;
+            faults.persist(&faults.observe("SUPERVISOR", "COMPONENT_PROCESS",
+                "EXIT_OBSERVED", if status.success() { "PROCESS_EXITED" } else { "PROCESS_ERROR_EXIT" })
+                .set("evidence", Json::object().set("component", Json::str(name.as_str()))
+                    .set("component_pid", Json::int(i64::from(child.handle.pid)))
+                    .set("exit_code", status.code().map(|code| Json::int(i64::from(code))).unwrap_or(Json::Null))));
+        }
+    }
+}
+
+fn start_component(name: &str, spec: &ComponentSpec, placement: Option<&Json>) -> Result<ChildHandle> {
+    let args = vec![
+        "--config".to_string(),
+        spec.config.display().to_string(),
+    ];
+    let launch_plan = placement.cloned().map(|plan| plan.set("launch_id", Json::str(myrmeon_platform::ipc::new_session_token())));
+    let env = [(cpu_affinity::PLAN_ENV.into(), launch_plan.as_ref().map(Json::canonical_string).unwrap_or_default())];
+    let mut handle = ChildHandle::spawn(
+        name,
+        &spec.program,
+        &args,
+        &env,
+        None,
+        Some(&spec.log),
+    )
+    .map_err(|e| EconError::InvalidInput(format!("spawn {name}: {e}")))?;
+    if let Some(placement) = launch_plan.as_ref() {
+        let role = Role::executable(&spec.program)
+            .ok_or_else(|| EconError::InvalidInput("CPU_AFFINITY_UNKNOWN_COMPONENT_BINARY".into()))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cpu_affinity::has_receipt(&spec.config, role, handle.pid, placement) {
+            if Instant::now() >= deadline {
+                return Err(EconError::InvalidInput(format!("CPU_AFFINITY_CHILD_READBACK_MISSING: {name}")));
+            }
+            if handle.wait_timeout(Duration::ZERO).is_some()
+                && !cpu_affinity::has_receipt(&spec.config, role, handle.pid, placement) {
+                return Err(EconError::InvalidInput(format!("CPU_AFFINITY_CHILD_EXITED_BEFORE_READBACK: {name}")));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(handle)
+}
+
+fn control(
+    config: &SupervisorConfig,
+    boot: &str,
+    command: ControlCommand,
+) -> Result<Json> {
+    let mut stream = TcpStream::connect(&config.control_addr)
+        .map_err(|e| EconError::InvalidInput(format!("control connect: {e}")))?;
+    set_timeouts(&stream, 10_000, 10_000)
+        .map_err(|e| EconError::InvalidInput(format!("control socket: {e}")))?;
+    handshake_client(
+        &mut stream,
+        PeerRole::Control,
+        &config.token,
+        boot,
+        "supervisor",
+    )
+    .map_err(|e| EconError::InvalidInput(format!("control handshake: {e}")))?;
+    let mut message = protocol::control_message(&command);
+    if let Json::Object(ref mut map) = message {
+        map.insert(
+            "control_token".into(),
+            Json::str(config.control_token.clone()),
+        );
+    }
+    write_frame(&mut stream, &message)
+        .map_err(|e| EconError::InvalidInput(format!("control send: {e}")))?;
+    read_frame(&mut stream).map_err(|e| EconError::InvalidInput(format!("control reply: {e}")))
+}
+
+fn wait_ready(path: &Path, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+pub fn run(config_path: &Path) -> Result<()> {
+    let config = SupervisorConfig::load(config_path)?;
+    let placement = cpu_affinity::plan(config.cpu_affinity.as_ref())?
+        .map(|plan| plan.set("deployment_id", Json::str(myrmeon_platform::ipc::new_session_token())));
+    if placement.is_some() && config.components.values().any(|spec| Role::executable(&spec.program).is_none()) {
+        return Err(EconError::InvalidInput("CPU_AFFINITY_UNKNOWN_COMPONENT_BINARY".into()));
+    }
+    if config.product_lane {
+        return run_product_lane(config_path, &config, placement.as_ref());
+    }
+    run_with_placement(config_path, config, placement.as_ref())
+}
+
+fn current_ready(spec: &ComponentSpec, handle: &mut ChildHandle) -> Result<Json> {
+    let ready = PathBuf::from(jsonutil::string(&jsonutil::load(&spec.config)?, "ready_file")?);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(document) = jsonutil::load(&ready) {
+            if document.int_field("pid") == Ok(i64::from(handle.pid)) {
+                return Ok(document);
+            }
+        }
+        if let Some(status) = handle.wait_timeout(Duration::ZERO) {
+            return Err(EconError::InvalidInput(format!("{} exited ({status}); see {}", handle.name, spec.log.display())));
+        }
+        if Instant::now() >= deadline {
+            return Err(EconError::InvalidInput(format!("{} readiness timed out; see {}", handle.name, spec.log.display())));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn shutdown_ready(config: &SupervisorConfig, boot: &str, stop_path: &Path) -> Result<bool> {
+    let stop = jsonutil::load(stop_path)?;
+    let command = ControlCommand::new("supervisor", format!("status-{}", jsonutil::now_ns()),
+        config.mode, ScopeId::new(&config.scope)?, 0, None, ControlAction::Status)?;
+    let status = control(config, boot, command)?;
+    let journal = jsonutil::object(&status, "journal")?;
+    let reconciliation = jsonutil::object(&status, "financial_reconciliation")?;
+    let stop_seq = stop.int_field("economic_stop_sequence")?;
+    let durable = journal.int_field("durable_prefix")?;
+    Ok(stop.str_field("scope") == Ok(&*config.scope)
+        && stop.str_field("mode") == Ok(config.mode.as_str())
+        && stop.str_field("writer_state") == Ok("LANE_GATE_CLOSED")
+        && stop_seq > 0 && durable >= stop_seq
+        && status.bool_field("stopped") == Ok(true)
+        && status.bool_field("gateway_stopped") == Ok(true)
+        && status.bool_field("economic_restore_complete") == Ok(true)
+        && status.bool_field("unresolved_settlement") == Ok(false)
+        && status.int_field("open_orders") == Ok(0)
+        && journal.int_field("produced_prefix") == Ok(durable)
+        && journal.int_field("retained_events") == Ok(0)
+        && reconciliation.int_field("unclaimed_count") == Ok(0)
+        && reconciliation.int_field("terminal_missing_detail_count") == Ok(0))
+}
+
+fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Option<&Json>) -> Result<()> {
+    let lock_path = config.work_dir.join("supervisor.lock");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(lock_path).map_err(|err| EconError::InvalidInput(format!("lane lock: {err}")))?;
+    lock.try_lock().map_err(|err| EconError::InvalidInput(format!("lane already held or lock unavailable: {err}")))?;
+    let faults = crate::faults::Context::beside(config_path, Some(config.mode.as_str()), Some(&config.scope), None);
+    let boot = boot_namespace(&config.boot_file).map_err(|err| EconError::InvalidInput(format!("boot: {err}")))?;
+    let names = ["journal", "venue", "service", "reader", "worker"];
+    let service = config.components.get("service").ok_or(EconError::Unsupported("lane needs Service"))?;
+    let stop_path = PathBuf::from(jsonutil::string(&jsonutil::load(&service.config)?, "stop_file")?);
+    let request_path = config.work_dir.join("supervisor-shutdown.json");
+    let launch = myrmeon_platform::ipc::new_session_token();
+    let mut report = Json::object()
+        .set("schema", Json::str("myrmeon-lane-status/1"))
+        .set("scope", Json::str(config.scope.as_str()))
+        .set("mode", Json::str(config.mode.as_str()))
+        .set("boot_namespace", Json::str(boot.as_str()))
+        .set("pid", Json::int(i64::from(std::process::id())))
+        .set("launch_id", Json::str(launch.as_str()));
+    let mut components = Json::object();
+    let mut managed = BTreeMap::new();
+    let write_report = |report: &Json, state, components: &Json| {
+        jsonutil::save_durable(&config.report_path, &report.clone().set("state", Json::str(state))
+            .set("components", components.clone()))
+    };
+    write_report(&report, "STARTING", &components)?;
+    let mut phase = "READY";
+    for name in names {
+        let Some(spec) = config.components.get(name) else { continue; };
+        let result = start_component(name, spec, placement).and_then(|mut handle| {
+            let ready = current_ready(spec, &mut handle);
+            managed.insert(name.to_string(), Managed {handle, spec: spec.clone(), exit_observed:false});
+            ready
+        });
+        match result {
+            Ok(ready) => {
+                let current = ready.str_field("status").unwrap_or("BLOCKED").to_owned();
+                components = components.set(name, ready);
+                if current != "READY" {
+                    phase = "BLOCKED";
+                    break;
+                }
+            }
+            Err(err) => {
+                components = components.set(name, Json::object().set("status", Json::str("FAILED"))
+                    .set("detail", Json::str(err.to_string())));
+                if !managed.contains_key("service") || (name == "service" && managed.get_mut(name).is_some_and(|child| child.handle.confirm_exit())) {
+                    write_report(&report, "FAILED", &components)?;
+                    return Err(err);
+                }
+                phase = "BLOCKED";
+                break;
+            }
+        }
+        write_report(&report, "STARTING", &components)?;
+    }
+    if let Some(placement) = placement {
+        jsonutil::save_durable(&cpu_affinity::plan_path(config_path), placement)?;
+    }
+    write_report(&report, phase, &components)?;
+    loop {
+        for (name, child) in &mut managed {
+            if child.exit_observed { continue; }
+            if let Some(status) = child.handle.wait_timeout(Duration::ZERO) {
+                let clean_reader = name == "reader" && status.success();
+                let component = components.get(name).cloned().unwrap_or_else(Json::object);
+                components = components.set(name, component.set("process_state", Json::str(if clean_reader { "COMPLETED" } else { "EXITED" }))
+                    .set("exit_code", status.code().map(|code| Json::int(i64::from(code))).unwrap_or(Json::Null)));
+                if !clean_reader { phase = "BLOCKED"; }
+                write_report(&report, phase, &components)?;
+            }
+        }
+        observe_exits(&mut managed, &faults);
+        let requested = jsonutil::load(&request_path).ok().and_then(|request| {
+            (request.str_field("launch_id") == Ok(&*launch)).then(|| request.str_field("command_id").ok().map(str::to_owned)).flatten()
+        });
+        if let Some(request_id) = requested.filter(|id| report.str_field("shutdown_command_id") != Ok(id)) {
+            report = report.set("shutdown_command_id", Json::str(request_id));
+            if shutdown_ready(config, &boot, &stop_path).unwrap_or(false) {
+                let mut confirmed = true;
+                for name in names.into_iter().rev() {
+                    if let Some(child) = managed.get_mut(name) {
+                        if !child.handle.confirm_exit() && child.handle.terminate_tree().is_err() {
+                            confirmed = false;
+                        }
+                    }
+                }
+                return write_report(&report, if confirmed { "EXITED" } else { "SHUTDOWN_UNCONFIRMED" }, &components);
+            }
+            report = report.set("shutdown_reason", Json::str("DURABLE_LANE_STOP_AND_SETTLEMENT_REQUIRED"));
+            write_report(&report, phase, &components)?;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: Option<&Json>) -> Result<()> {
+    let faults = crate::faults::Context::beside(config_path, Some(config.mode.as_str()), Some(&config.scope), None);
+    let boot = boot_namespace(&config.boot_file)
+        .map_err(|e| EconError::InvalidInput(format!("boot: {e}")))?;
+    std::fs::create_dir_all(&config.work_dir)
+        .map_err(|e| EconError::InvalidInput(format!("work dir: {e}")))?;
+    let mut managed: BTreeMap<String, Managed> = BTreeMap::new();
+    let mut report_steps: Vec<Json> = Vec::new();
+    let supervisor_start = Instant::now();
+    let mut start_order = vec!["venue", "journal", "service", "reader", "worker"];
+    if let Ok(names) = jsonutil::object(&jsonutil::load(config_path)?, "components")
+        .map(|value| value.as_object().cloned())
+    {
+        if let Some(names) = names {
+            start_order.retain(|name| names.contains_key(*name));
+        }
+    }
+    for name in &start_order {
+        let Some(spec) = config.components.get(*name) else { continue };
+        if !spec.autostart {
+            continue;
+        }
+        let handle = start_component(name, spec, placement)?;
+        managed.insert(name.to_string(), Managed {
+            handle,
+            spec: spec.clone(),
+            exit_observed: false,
+        });
+    }
+    if let Some(placement) = placement {
+        jsonutil::save_durable(&cpu_affinity::plan_path(config_path), placement)?;
+    }
+    // Wait for component readiness files where the component config exposes one.
+    for (name, _managed) in managed.iter() {
+        if let Ok(component_config) = jsonutil::load(&_managed.spec.config) {
+            if let Some(ready) = component_config.get("ready_file").and_then(Json::as_str) {
+                let ready = wait_ready(Path::new(ready), Duration::from_secs(20));
+                if !ready {
+                    faults.persist(&faults.observe("SUPERVISOR", "COMPONENT_READINESS", "BLOCKED", "READY_NOT_OBSERVED")
+                        .set("evidence", Json::object().set("component", Json::str(name.as_str()))
+                            .set("component_pid", Json::int(i64::from(_managed.handle.pid)))));
+                }
+                report_steps.push(
+                    Json::object()
+                        .set("step", Json::str(format!("ready:{name}")))
+                        .set("ok", Json::Bool(ready))
+                        .set(
+                            "elapsed_ns",
+                            Json::int(supervisor_start.elapsed().as_nanos() as i64),
+                        ),
+                );
+            }
+        }
+    }
+    let scenario = config.scenario.clone();
+    for step in &scenario {
+        observe_exits(&mut managed, &faults);
+        let action = step.str_field("action").unwrap_or("");
+        let started = Instant::now();
+        let mut result = Json::object()
+            .set("action", Json::str(action))
+            .set("at_ns", Json::int(supervisor_start.elapsed().as_nanos() as i64));
+        match action {
+            "sleep" => {
+                let ms = step.int_field("ms").unwrap_or(0) as u64;
+                let end = Instant::now() + Duration::from_millis(ms);
+                while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(remaining.min(Duration::from_millis(250)));
+                    observe_exits(&mut managed, &faults);
+                }
+                result = result.set("ok", Json::Bool(true));
+            }
+            "stop" => {
+                let scope = ScopeId::new(step.str_field("scope").unwrap_or(&config.scope))?;
+                let command = ControlCommand::new(
+                    "supervisor",
+                    format!("stop-{}", jsonutil::now_ns()),
+                    config.mode,
+                    scope.clone(),
+                    step.int_field("expected_revision").unwrap_or(0) as u64,
+                    None,
+                    ControlAction::Stop {
+                        scope,
+                        reason: step.str_field("reason").unwrap_or("operator stop").to_string(),
+                    },
+                )?;
+                match control(&config, &boot, command) {
+                    Ok(reply) => {
+                        result = result
+                            .set("ok", Json::Bool(true))
+                            .set("reply", reply)
+                            .set("elapsed_ns", Json::int(started.elapsed().as_nanos() as i64))
+                            .set("elapsed_ms", Json::int(started.elapsed().as_millis() as i64));
+                    }
+                    Err(err) => {
+                        result = result
+                            .set("ok", Json::Bool(false))
+                            .set("error", Json::str(err.to_string()));
+                    }
+                }
+            }
+            "status" => {
+                let command = ControlCommand::new(
+                    "supervisor",
+                    format!("status-{}", jsonutil::now_ns()),
+                    config.mode,
+                    ScopeId::new(&config.scope)?,
+                    0,
+                    None,
+                    ControlAction::Status,
+                )?;
+                match control(&config, &boot, command) {
+                    Ok(reply) => {
+                        result = result.set("ok", Json::Bool(true)).set("reply", reply);
+                    }
+                    Err(err) => {
+                        result = result
+                            .set("ok", Json::Bool(false))
+                            .set("error", Json::str(err.to_string()));
+                    }
+                }
+            }
+            "recover" => {
+                let command = ControlCommand::new(
+                    "supervisor",
+                    format!("recover-{}", jsonutil::now_ns()),
+                    config.mode,
+                    ScopeId::new(&config.scope)?,
+                    0,
+                    step.str_field("approval_ref").ok().map(|s| s.to_string()),
+                    ControlAction::RequestRecovery {
+                        scope: ScopeId::new(&config.scope)?,
+                        approval_ref: step.str_field("approval_ref").ok().map(|s| s.to_string()),
+                    },
+                )?;
+                match control(&config, &boot, command) {
+                    Ok(reply) => {
+                        result = result.set("ok", Json::Bool(true)).set("reply", reply);
+                    }
+                    Err(err) => {
+                        result = result
+                            .set("ok", Json::Bool(false))
+                            .set("error", Json::str(err.to_string()));
+                    }
+                }
+            }
+            "kill" => {
+                let component = step.str_field("component").unwrap_or("");
+                match managed.get_mut(component) {
+                    Some(entry) => {
+                        let kill_started = Instant::now();
+                        let terminated = entry.handle.terminate_tree();
+                        result = result
+                            .set("component", Json::str(component))
+                            .set("ok", Json::Bool(terminated.is_ok()))
+                            .set(
+                                "kill_to_confirmed_exit_ns",
+                                Json::int(kill_started.elapsed().as_nanos() as i64),
+                            );
+                    }
+                    None => {
+                        result = result.set("ok", Json::Bool(false)).set(
+                            "error",
+                            Json::str("unknown component"),
+                        );
+                    }
+                }
+            }
+            "start" => {
+                let component = step.str_field("component").unwrap_or("");
+                match config.components.get(component) {
+                    Some(spec) => {
+                        let started_ok = start_component(component, spec, placement);
+                        match started_ok {
+                            Ok(handle) => {
+                                managed.insert(
+                                    component.to_string(),
+                                    Managed {
+                                        handle,
+                                        spec: spec.clone(),
+                                        exit_observed: false,
+                                    },
+                                );
+                                let wait = crate::jsonutil::opt_int(step, "wait_ready_ms")
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(0) as u64;
+                                if wait > 0 {
+                                    let ready_path = jsonutil::load(&spec.config)
+                                        .ok()
+                                        .and_then(|c| {
+                                            c.get("ready_file")
+                                                .and_then(Json::as_str)
+                                                .map(|s| s.to_string())
+                                        });
+                                    if let Some(path) = ready_path {
+                                        let ready = wait_ready(
+                                            Path::new(&path),
+                                            Duration::from_millis(wait),
+                                        );
+                                        result = result.set("ready", Json::Bool(ready));
+                                    }
+                                }
+                                result = result.set("ok", Json::Bool(true));
+                            }
+                            Err(err) => {
+                                result = result
+                                    .set("ok", Json::Bool(false))
+                                    .set("error", Json::str(err.to_string()));
+                            }
+                        }
+                    }
+                    None => {
+                        result = result.set("ok", Json::Bool(false)).set(
+                            "error",
+                            Json::str("unknown component"),
+                        );
+                    }
+                }
+            }
+            "restart" => {
+                let component = step.str_field("component").unwrap_or("");
+                if let Some(entry) = managed.get_mut(component) {
+                    let _ = entry.handle.terminate_tree();
+                }
+                match config.components.get(component) {
+                    Some(spec) => match start_component(component, spec, placement) {
+                        Ok(handle) => {
+                            faults.persist(&faults.observe("SUPERVISOR", "COMPONENT_PROCESS", "RESTARTED",
+                                "PROCESS_SPAWNED_PROGRESS_UNKNOWN").set("evidence", Json::object()
+                                .set("component", Json::str(component)).set("component_pid", Json::int(i64::from(handle.pid)))));
+                            managed.insert(
+                                component.to_string(),
+                                Managed {
+                                    handle,
+                                    spec: spec.clone(),
+                                    exit_observed: false,
+                                },
+                            );
+                            result = result.set("ok", Json::Bool(true));
+                        }
+                        Err(err) => {
+                            result = result
+                                .set("ok", Json::Bool(false))
+                                .set("error", Json::str(err.to_string()));
+                        }
+                    },
+                    None => {
+                        result = result.set("ok", Json::Bool(false));
+                    }
+                }
+            }
+            "mark" => {
+                result = result
+                    .set("ok", Json::Bool(true))
+                    .set("label", Json::str(step.str_field("label").unwrap_or("")));
+            }
+            other => {
+                result = result
+                    .set("ok", Json::Bool(false))
+                    .set("error", Json::str(format!("unknown scenario action {other}")));
+            }
+        }
+        report_steps.push(result);
+    }
+    let mut shutdown_results = Vec::new();
+    observe_exits(&mut managed, &faults);
+    if config.shutdown {
+        for (name, entry) in managed.iter_mut() {
+            let terminated = entry.handle.terminate_tree();
+            shutdown_results.push(
+                Json::object()
+                    .set("component", Json::str(name.clone()))
+                    .set("confirmed_exit", Json::Bool(terminated.is_ok())),
+            );
+        }
+    }
+    let report = Json::object()
+        .set("schema", Json::str("myrmeon-supervisor-report/1"))
+        .set("boot_namespace", Json::str(boot))
+        .set("pid", Json::int(std::process::id() as i64))
+        .set(
+            "total_elapsed_ns",
+            Json::int(supervisor_start.elapsed().as_nanos() as i64),
+        )
+        .set("steps", Json::array(report_steps))
+        .set("shutdown", Json::array(shutdown_results));
+    let report = match placement {
+        Some(placement) => report.set("cpu_affinity", placement.clone()),
+        None => report,
+    };
+    jsonutil::save(&config.report_path, &report)?;
+    Ok(())
+}

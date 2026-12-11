@@ -1,0 +1,2034 @@
+"""Private stdio bridge for the Myrmeon desktop UI (workbench-api/1, D1 read-only).
+
+One JSON object per line on stdout; diagnostics go to stderr. The renderer never
+supplies filesystem paths, programs, SQL, tokens or MCP tool names: every method is
+a fixed command whose inputs are identities returned by earlier bridge calls.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import traceback
+from uuid import uuid4
+
+HERE = Path(__file__).resolve()
+# Packaged layout sets MYRMEON_DESKTOP_ROOT to the bundled app directory; the
+# development layout resolves the repository two levels above this file.
+ROOT = Path(os.environ.get("MYRMEON_DESKTOP_ROOT") or HERE.parents[2]).resolve()
+os.environ["MYRMEON_DESKTOP_ROOT"] = str(ROOT)
+UI = ROOT / "ui"
+MCP = ROOT / "mcp"
+for entry in (str(UI), str(MCP)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+SCHEMA = "workbench-api/1"
+
+# Windows pipes default to the ANSI code page, which cannot encode every character
+# in an authored research report. The host always reads UTF-8 JSON lines.
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+MAX_INPUT = 1 << 20
+
+
+def _no_window() -> int:
+    """Platform-specific creation flag for headless helper processes.
+
+    On Windows a console-subsystem child of a GUI parent gets its own console window;
+    CREATE_NO_WINDOW suppresses it. Every other platform gets 0 so the call sites stay
+    portable.
+    """
+    if os.name != "nt":
+        return 0
+    import subprocess
+
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class _DiagnosticLog:
+    """Append diagnostics to the host log while still echoing to a real console."""
+
+    def __init__(self, stream, console):
+        self._stream = stream
+        self._console = console
+
+    def write(self, text):
+        for stream in (self._stream, self._console):
+            if stream is None:
+                continue
+            try:
+                stream.write(text)
+                stream.flush()
+            except (OSError, ValueError):
+                continue
+        return len(text)
+
+    def flush(self):
+        for stream in (self._stream, self._console):
+            if stream is None:
+                continue
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                pass
+
+    # The MCP stdio client hands this object to subprocess as the child's stderr, so it
+    # must behave like a real stream handle.
+    def fileno(self):
+        return self._stream.fileno()
+
+    def isatty(self):
+        return False
+
+    def writable(self):
+        return True
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_stream"), name)
+
+
+def _install_diagnostics() -> None:
+    """Route stderr into the existing desktop log directory.
+
+    The desktop launches this bridge with the windowless interpreter, where stderr is
+    absent. Writing to the host's own log directory keeps the traceback and the MCP
+    server output available without opening a console window.
+    """
+    console = sys.stderr
+    targets = []
+    override = os.environ.get("MYRMEON_DESKTOP_LOG_DIR")
+    if override:
+        targets.append(Path(override))
+    if os.environ.get("LOCALAPPDATA"):
+        targets.append(Path(os.environ["LOCALAPPDATA"]) / "com.myrmeon.desktop" / "logs")
+    if os.environ.get("MYRMEON_DESKTOP_STATE"):
+        targets.append(Path(os.environ["MYRMEON_DESKTOP_STATE"]) / "logs")
+    targets.append(Path.home() / ".myrmeon" / "logs")
+    for directory in targets:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            stream = open(directory / "bridge.log", "a", encoding="utf-8",
+                          errors="replace", buffering=1)
+        except OSError:
+            continue
+        sys.stderr = _DiagnosticLog(stream, console)
+        return
+
+
+_install_diagnostics()
+
+from myrmeon_mcp_ledger import canonical_json, sha256_text  # noqa: E402  (needs sys.path)
+
+
+def safe(value):
+    """Keep JS numbers exact: only |n| > 2^53 becomes a decimal string."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return str(value) if abs(value) > 9_007_199_254_740_991 else value
+    if isinstance(value, float):
+        return value
+    if isinstance(value, dict):
+        return {str(key): safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [safe(item) for item in value]
+    return value
+
+
+def dataclass_tree(value):
+    from dataclasses import asdict, is_dataclass
+    return asdict(value) if is_dataclass(value) else value
+
+
+def capture_index():
+    from market_capture import discover
+    captures, warnings = discover()
+    return {capture.key: capture for capture in captures}, warnings
+
+
+def capture_summary(capture):
+    data = capture.data
+    return {
+        "key": capture.key,
+        "capture_id": capture.id,
+        "venue": data.get("venue"),
+        "instrument": data.get("instrument"),
+        "feed": data.get("feed"),
+        "phase": data.get("phase"),
+        "status": capture.status(),
+        "verified": bool(capture.verified),
+        "started_at_ns": data.get("started_at_ns"),
+        "ended_at_ns": data.get("ended_at_ns"),
+        "last_market_at_ns": data.get("last_market_at_ns"),
+        "individual_trades": capture.individual_trades,
+        "aggregate_trades": capture.aggregate_trades,
+        "book_records": capture.book_records,
+        "quotes": capture.channels.get("QUOTE"),
+        "source_gaps": data.get("source_gaps"),
+        "reconnects": data.get("reconnects"),
+        "error": data.get("error"),
+    }
+
+
+def captures_list(_params):
+    captures, warnings = capture_index()
+    return {"captures": [capture_summary(capture) for capture in captures.values()][:100],
+            "warnings": warnings[:20]}
+
+
+def captures_history(params):
+    key = params.get("key")
+    if not isinstance(key, str):
+        raise BridgeFault("CAPTURE_KEY_REQUIRED")
+    captures, _ = capture_index()
+    capture = captures.get(key)
+    if capture is None:
+        raise BridgeFault("CAPTURE_NOT_FOUND")
+    if not capture.verified:
+        raise BridgeFault("CAPTURE_NOT_VERIFIED")
+    channel = params.get("channel")
+    if channel not in (None, "INDIVIDUAL_TRADE", "TRADE"):
+        raise BridgeFault("TRADE_CHANNEL_REQUIRED")
+    step = params.get("step_ms")
+    if step is not None and (type(step) is not int or not 1000 <= step <= 86_400_000):
+        raise BridgeFault("INVALID_INTERVAL")
+    from market_capture import read_history
+    history = read_history(capture, limit=200, chart_channel=channel, step=step)
+    series = history.get("market_series")
+    return {
+        "capture_id": history["capture_id"],
+        "raw_session": history["raw_session"],
+        "content_sha256": history["content_sha256"],
+        "records": history["records"],
+        "channels": history["channels"],
+        "preview_rows": len(history["rows"]),
+        "rows": history["rows"][:200],
+        "chart_error": history.get("chart_error"),
+        "empty_reason": history.get("empty_reason"),
+        "market_series": safe(dataclass_tree(series)) if series else None,
+        "quality": safe(history.get("quality")),
+    }
+
+
+def researcher():
+    import backtest_client
+    return backtest_client
+
+
+# --- D2: explicit backtest submission with a durable outbox -----------------
+# The bridge owns command ids. A renderer cannot mint, reuse or retry one, and
+# an uncertain effect is never resubmitted automatically.
+
+UNCERTAIN = ("RESEARCH_TIMEOUT", "RESEARCH_UNAVAILABLE", "MCP_REPLY_INVALID",
+             "UNSAFE_RETRY_REFUSED", "BACKTEST_SERVICE_UNAVAILABLE")
+TASK_ID = re.compile(r"task-[0-9a-f]{24}\Z")
+COMMAND_ID = re.compile(r"desk-[0-9a-f]{32}\Z")
+
+
+class BridgeFault(Exception):
+    def __init__(self, code, detail=""):
+        super().__init__(code)
+        self.code, self.detail = code, str(detail)[:300]
+
+
+def outbox_root():
+    configured = os.environ.get("MYRMEON_DESKTOP_STATE")
+    base = Path(configured) if configured else Path(
+        os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "Myrmeon" / "desktop"
+    return base / "outbox"
+
+
+def outbox_write(record):
+    root = outbox_root()
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / f"{record['command_id']}.json"
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, target)
+    return record
+
+
+def outbox_read(command_id):
+    path = outbox_root() / f"{command_id}.json"
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def outbox_pending():
+    root = outbox_root()
+    rows = []
+    if root.is_dir():
+        for path in sorted(root.glob("desk-*.json"))[:200]:
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(value, dict) and value.get("state") in ("PENDING", "UNKNOWN"):
+                rows.append(value)
+    return rows
+
+
+def submission_shape(value):
+    """Strict projection of prepare_example output; nothing renderer-invented."""
+    if not isinstance(value, dict):
+        raise BridgeFault("SUBMIT_INVALID", "submit object required")
+    allowed = {"strategy_ref", "target_id", "datasets", "initial_capital", "window"}
+    extra = sorted(set(value) - allowed)
+    if extra or value.get("strategy_ref") is None:
+        raise BridgeFault("SUBMIT_INVALID", "extra keys: " + ",".join(extra))
+    reference = value.get("strategy_ref")
+    if not isinstance(reference, str) or not re.fullmatch(r"[0-9a-f]{64}", reference):
+        raise BridgeFault("SUBMIT_INVALID", f"strategy_ref {type(reference).__name__}")
+    target = value.get("target_id")
+    if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", target):
+        raise BridgeFault("SUBMIT_INVALID", f"target_id {type(target).__name__}")
+    capital = value.get("initial_capital")
+    if not isinstance(capital, str) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", capital):
+        raise BridgeFault("SUBMIT_INVALID", f"capital {type(capital).__name__}")
+    window = value.get("window")
+    if not isinstance(window, dict) or set(window) != {"start_ns", "end_ns"}:
+        raise BridgeFault("SUBMIT_INVALID", f"window {type(window).__name__}")
+
+    def nanoseconds(raw, field):
+        """Across the JS boundary ns are decimal strings; internally they are ints."""
+        if type(raw) is int and raw >= 0:
+            return raw
+        if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+            return int(raw)
+        raise BridgeFault("SUBMIT_INVALID", f"{field} must be an integer or decimal string")
+
+    start_ns = nanoseconds(window.get("start_ns"), "start_ns")
+    end_ns = nanoseconds(window.get("end_ns"), "end_ns")
+    if start_ns >= end_ns:
+        raise BridgeFault("SUBMIT_INVALID", "window start must precede end")
+    datasets = value.get("datasets")
+    if not isinstance(datasets, list) or not 1 <= len(datasets) <= 16:
+        raise BridgeFault("SUBMIT_INVALID", f"datasets {type(datasets).__name__}")
+    for row in datasets:
+        if not isinstance(row, dict) or set(row) != {"dataset_id", "alias", "sha256"}:
+            raise BridgeFault("SUBMIT_INVALID", "dataset row keys")
+        if not all(isinstance(row[key], str) and row[key] for key in row):
+            raise BridgeFault("SUBMIT_INVALID", "dataset row values")
+        if not re.fullmatch(r"[0-9a-f]{64}", row["sha256"]):
+            raise BridgeFault("SUBMIT_INVALID", "dataset sha256")
+    result = {key: value[key] for key in allowed if key in value}
+    result["window"] = {"start_ns": start_ns, "end_ns": end_ns}
+    return result
+
+
+def research_prepare_example(_params):
+    client = researcher()
+    prepared = client.request("prepare_backtest_example", timeout=120)
+    return {"provenance": prepared.get("provenance"),
+            "submit": submission_shape(prepared.get("submit"))}
+
+
+def research_submit(params):
+    submit = submission_shape(params.get("submit"))
+    command = "desk-" + uuid4().hex
+    digest = sha256_text(canonical_json(submit))
+    record = {"schema": "myrmeon-desktop-outbox/1", "command_id": command,
+              "created_at_ns": time.time_ns(), "payload_sha256": digest,
+              "state": "PENDING", "task_id": None, "error": None, "detail": None}
+    outbox_write(record)
+    client = researcher()
+    try:
+        reply = client.submit({**submit, "command_id": command})
+    except client.BacktestError as error:
+        uncertain = error.code in UNCERTAIN
+        record.update(state="UNKNOWN" if uncertain else "REJECTED",
+                      error=error.code, detail=(error.detail or "")[:300])
+        outbox_write(record)
+        return record
+    except Exception as error:  # transport failure: the effect may already exist
+        record.update(state="UNKNOWN", error=type(error).__name__.upper()[:64], detail=str(error)[:300])
+        outbox_write(record)
+        return record
+    task = (reply or {}).get("task") or {}
+    identity = task.get("task_id")
+    if isinstance(identity, str) and TASK_ID.fullmatch(identity):
+        record.update(state="ACCEPTED", task_id=identity)
+    else:
+        record.update(state="UNKNOWN", error="MCP_REPLY_INVALID", detail="reply lacked a task id")
+    outbox_write(record)
+    return record
+
+
+def research_activity(params):
+    command = params.get("command_id")
+    if not isinstance(command, str) or not COMMAND_ID.fullmatch(command):
+        raise BridgeFault("COMMAND_ID_INVALID")
+    record = outbox_read(command)
+    if record is None:
+        raise BridgeFault("COMMAND_NOT_FOUND")
+    if record.get("state") == "ACCEPTED":
+        return record
+    client = researcher()
+    try:
+        result = client.request("get_local_activity", {"command_id": command}, timeout=12)
+    except client.BacktestError as error:
+        record.update(error=error.code, detail=(error.detail or "")[:300])
+        return record
+    task = next((row for row in result.get("tasks", []) if row.get("task_type") == "BACKTEST"), None)
+    if task and TASK_ID.fullmatch(str(task.get("task_id", ""))):
+        record.update(state="ACCEPTED", task_id=task["task_id"], error=None, detail=None)
+        outbox_write(record)
+        return record
+    receipt = (result.get("backtest_receipt") or {})
+    if (receipt.get("command_id") == command and receipt.get("ok") is False
+            and not receipt.get("task_id") and receipt.get("rejected_before_task") is True):
+        record.update(state="REJECTED", error=str(receipt.get("error") or receipt.get("effect_state") or "REJECTED"),
+                      detail=str(receipt.get("detail") or "")[:300])
+        outbox_write(record)
+    return record
+
+
+def research_datasets(_params):
+    client = researcher()
+    catalog = client.request("list_datasets", {})
+    rows = []
+    for row in catalog.get("datasets", [])[:200]:
+        binding = row.get("binding") or {}
+        rows.append({
+            "dataset_id": row.get("dataset_id"),
+            "label": row.get("label"),
+            "format": row.get("format"),
+            "provenance": row.get("provenance"),
+            "availability": row.get("availability"),
+            "channel": binding.get("channel"),
+            "venue": binding.get("venue"),
+            "product": binding.get("product"),
+            "instrument": binding.get("instrument"),
+            "alias": binding.get("alias"),
+        })
+    return {"datasets": rows}
+
+
+DATASET_FORMATS = ("SYNTHETIC_SPOT_BOOK_JSONL", "SYNTHETIC_SPOT_OBSERVATION_JSONL",
+                   "NORMALIZED_MARKET_EVENT_JSONL", "NORMALIZED_MARKET_EVENT_PARQUET",
+                   "BINANCE_TRADES_ZIP", "BINANCE_AGG_TRADES_ZIP")
+MAX_UPLOAD = 512 * 1024
+IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,64}\Z")
+
+
+def research_dataset_register(params):
+    dataset_id = params.get("dataset_id")
+    if not isinstance(dataset_id, str) or not IDENTIFIER.fullmatch(dataset_id):
+        raise BridgeFault("DATASET_ID_INVALID")
+    label = params.get("label")
+    if not isinstance(label, str) or not 1 <= len(label) <= 160:
+        raise BridgeFault("DATASET_LABEL_INVALID")
+    format_name = params.get("format")
+    if format_name not in DATASET_FORMATS:
+        raise BridgeFault("DATASET_FORMAT_INVALID")
+    provenance = params.get("provenance")
+    rules = params.get("rules_version")
+    if not isinstance(provenance, str) or not 1 <= len(provenance) <= 120:
+        raise BridgeFault("PROVENANCE_INVALID")
+    if not isinstance(rules, str) or not 1 <= len(rules) <= 120:
+        raise BridgeFault("RULES_VERSION_INVALID")
+    binding = params.get("binding")
+    if not isinstance(binding, dict) or binding.get("schema") != "myrmeon-source-binding/1":
+        raise BridgeFault("BINDING_INVALID")
+    content = params.get("content_base64")
+    if not isinstance(content, str) or not content:
+        raise BridgeFault("CONTENT_REQUIRED")
+    try:
+        raw = base64.b64decode(content, validate=True)
+    except Exception as error:
+        raise BridgeFault("CONTENT_INVALID", str(error)) from error
+    if not 0 < len(raw) <= MAX_UPLOAD:
+        raise BridgeFault("CONTENT_SIZE_INVALID", "1..524288 bytes")
+    client = researcher()
+    registered = client.request("register_backtest_dataset", {
+        "dataset_id": dataset_id, "label": label, "binding": binding, "format": format_name,
+        "provenance": provenance, "rules_version": rules, "content_base64": content}, timeout=120)
+    return {"dataset_id": registered.get("dataset_id"), "sha256": registered.get("sha256")}
+
+
+def research_strategies(_params):
+    client = researcher()
+    catalog = client.request("list_backtest_versions", {})
+    rows = []
+    for row in catalog.get("versions", [])[:200]:
+        rows.append({key: row.get(key) for key in
+                     ("strategy_id", "strategy_version", "manifest_digest", "validation_digest", "creator", "created_at_ns")})
+    return {"strategies": rows}
+
+
+def research_strategy_compose(params):
+    definition = params.get("definition")
+    if not isinstance(definition, dict):
+        raise BridgeFault("STRATEGY_DEFINITION_INVALID")
+    encoded = json.dumps(definition, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) > 262_144:
+        raise BridgeFault("STRATEGY_DEFINITION_TOO_LARGE")
+    client = researcher()
+    result = client.request("compose_strategy", definition, timeout=120)
+    if result.get("ok") is not True:
+        raise BridgeFault("STRATEGY_VALIDATION_FAILED",
+                          json.dumps(result.get("errors", result), ensure_ascii=False)[:400])
+    return {"strategy_id": definition.get("strategy_id"),
+            "strategy_version": definition.get("strategy_version"),
+            "strategy_ref": sha256_text(canonical_json(result.get("request")))}
+
+
+def research_targets(_params):
+    client = researcher()
+    catalog = client.request("list_datasets", {})
+    rows = []
+    for row in (catalog.get("targets") or [])[:100]:
+        scope = row.get("execution_scope") or {}
+        rows.append({"target_id": row.get("target_id"), "venue": scope.get("venue"),
+                     "product": scope.get("product"), "instrument": scope.get("instrument"),
+                     "base": row.get("base"), "quote": row.get("quote")})
+    return {"targets": rows}
+
+
+def research_target_register(params):
+    target_id = params.get("target_id")
+    if not isinstance(target_id, str) or not IDENTIFIER.fullmatch(target_id):
+        raise BridgeFault("TARGET_ID_INVALID")
+    scope = params.get("execution_scope")
+    if not isinstance(scope, dict) or scope.get("product") != "SPOT":
+        raise BridgeFault("TARGET_SCOPE_INVALID")
+    venue, instrument = scope.get("venue"), scope.get("instrument")
+    if not isinstance(venue, str) or not IDENTIFIER.fullmatch(venue):
+        raise BridgeFault("TARGET_SCOPE_INVALID")
+    if not isinstance(instrument, str) or not IDENTIFIER.fullmatch(instrument):
+        raise BridgeFault("TARGET_SCOPE_INVALID")
+    base, quote = params.get("base"), params.get("quote")
+    if not all(isinstance(value, str) and IDENTIFIER.fullmatch(value) for value in (base, quote)):
+        raise BridgeFault("TARGET_ASSETS_INVALID")
+    capital = params.get("capital")
+    if not isinstance(capital, str) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", capital) or float(capital) <= 0:
+        raise BridgeFault("TARGET_CAPITAL_INVALID")
+    fee = params.get("fee_bps")
+    if type(fee) is not int or not 0 <= fee <= 10_000:
+        raise BridgeFault("TARGET_FEE_INVALID")
+    client = researcher()
+    registered = client.request("register_backtest_target", {
+        "target_id": target_id,
+        "execution_scope": {"venue": venue, "product": "SPOT", "instrument": instrument},
+        "base": base, "quote": quote, "capital": capital, "fee_bps": fee}, timeout=120)
+    return {"target_id": registered.get("target_id")}
+
+
+def research_pending(_params):
+    return {"pending": outbox_pending()[:20]}
+
+
+def research_runs(_params):
+    client = researcher()
+    catalog = client.request("list_backtest_runs", {"limit": 50})
+    return {
+        "runs": [{
+            "task_id": row.get("task_id"),
+            "state": row.get("state"),
+            "strategy_id": row.get("strategy_id"),
+            "strategy_version": row.get("strategy_version"),
+            "created_at_ns": row.get("created_at_ns"),
+            "outcome_status": row.get("outcome_status"),
+        } for row in catalog.get("runs", [])],
+    }
+
+
+def research_report(params):
+    task_id = params.get("task_id")
+    if not isinstance(task_id, str) or not task_id.startswith("task-"):
+        raise BridgeFault("TASK_ID_REQUIRED")
+    step = params.get("step_ms")
+    if step is not None and (type(step) is not int or not 1000 <= step <= 86_400_000):
+        raise BridgeFault("INVALID_INTERVAL")
+    client = researcher()
+    task = client.get_task(task_id)
+    if task.get("task_type") != "BACKTEST":
+        raise BridgeFault("BACKTEST_TASK_REQUIRED")
+    if task.get("state") not in ("SUCCEEDED", "ABORTED", "REFUSED"):
+        return {"task": safe(task), "report": None, "series": None}
+    report = client.result(task_id)
+    window = task.get("research_window") or {}
+    series = None
+    if isinstance(window.get("start_ns"), int) and isinstance(window.get("end_ns"), int):
+        try:
+            series = client.replay_candles(report, window, step, detailed=True)
+        except client.BacktestError as error:
+            report = {**report, "chart_error": error.code}
+    return {
+        "task": safe(task),
+        "report": safe({
+            "report_sha256": report.get("report_sha256"),
+            "execution_scope": report.get("execution_scope"),
+            "equity_summary": report.get("equity_summary"),
+            "outcome": report.get("outcome"),
+            "data_quality": report.get("data_quality"),
+            "fills": report.get("fills"),
+            "orders": report.get("orders"),
+            "chart_error": report.get("chart_error"),
+        }),
+        "series": safe(dataclass_tree(series)) if series else None,
+    }
+
+
+
+
+# --- Research analysis reports (authored by the Agent, read-only here) --------
+
+REPORTS_DIR_NAME = "research-reports"
+
+
+def _data_root():
+    explicit = os.environ.get("MYRMEON_DATA_ROOT")
+    if explicit:
+        return Path(explicit).expanduser()
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "Myrmeon" / "data"
+    return Path.home() / ".local" / "share" / "myrmeon"
+
+
+def _reports_root():
+    return (_data_root() / REPORTS_DIR_NAME).resolve()
+
+
+def _report_meta(path):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}, ""
+    meta, body = {}, text
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) == 3:
+            body = parts[2]
+            for line in parts[1].splitlines():
+                if ":" not in line:
+                    continue
+                key, value = line.split(":", 1)
+                key = key.strip().lower()
+                value = value.strip().strip('"').strip("'")
+                if key in {"title", "strategy_id", "strategy_version", "market", "task_ids",
+                           "created_at", "author", "topic", "hypothesis"} and value:
+                    meta[key] = value[:400]
+    excerpt = ""
+    for line in body.splitlines():
+        stripped = line.strip().lstrip("#").strip()
+        if stripped and not stripped.startswith(("```", "|")):
+            excerpt = stripped
+            break
+    return meta, excerpt[:240]
+
+
+def research_reports(_params):
+    root = _reports_root()
+    if not root.is_dir():
+        return {"root": root.as_posix(), "reports": []}
+    rows = []
+    for path in sorted(root.rglob("*.md")):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            relative = path.relative_to(root).as_posix()
+            if len(relative) > 300 or ".." in relative.split("/"):
+                continue
+            size = path.stat().st_size
+            if size > 262_144:
+                continue
+            meta, excerpt = _report_meta(path)
+            rows.append({
+                "id": relative,
+                "title": meta.get("title") or Path(relative).stem,
+                "strategy_id": meta.get("strategy_id"),
+                "strategy_version": meta.get("strategy_version"),
+                "market": meta.get("market"),
+                "task_ids": meta.get("task_ids"),
+                "created_at": meta.get("created_at"),
+                "bytes": size,
+                "modified_at_ns": int(path.stat().st_mtime_ns),
+                "excerpt": excerpt,
+            })
+        except OSError:
+            continue
+    rows.sort(key=lambda row: row.get("modified_at_ns") or 0, reverse=True)
+    return {"root": root.as_posix(), "reports": rows[:400]}
+
+
+def research_report_md(params):
+    report_id = params.get("id")
+    if not isinstance(report_id, str) or not report_id.endswith(".md") or len(report_id) > 300:
+        raise BridgeFault("REPORT_ID_INVALID")
+    if ".." in report_id.split("/") or report_id.startswith("/") or "\\" in report_id:
+        raise BridgeFault("REPORT_PATH_INVALID")
+    root = _reports_root()
+    target = (root / report_id).resolve()
+    if target != root and root not in target.parents:
+        raise BridgeFault("REPORT_PATH_INVALID")
+    if target.is_symlink() or not target.is_file():
+        raise BridgeFault("REPORT_NOT_FOUND")
+    if target.stat().st_size > 262_144:
+        raise BridgeFault("REPORT_TOO_LARGE")
+    try:
+        document = target.read_text(encoding="utf-8")
+    except OSError as error:
+        raise BridgeFault("REPORT_UNREADABLE", str(error)) from error
+    # Front matter is metadata for the list, not report prose.
+    markdown = document
+    if document.startswith("---"):
+        parts = document.split("---", 2)
+        if len(parts) == 3:
+            markdown = parts[2].lstrip("\n")
+    return {"id": report_id, "markdown": markdown, "bytes": len(document.encode("utf-8"))}
+
+
+def research_report_document(params):
+    """Original report bytes (front matter included) for a user-chosen save-as."""
+    report_id = params.get("id")
+    if not isinstance(report_id, str) or not report_id.endswith(".md") or len(report_id) > 300:
+        raise BridgeFault("REPORT_ID_INVALID")
+    if ".." in report_id.split("/") or report_id.startswith("/") or "\\" in report_id:
+        raise BridgeFault("REPORT_PATH_INVALID")
+    root = _reports_root()
+    target = (root / report_id).resolve()
+    if target != root and root not in target.parents:
+        raise BridgeFault("REPORT_PATH_INVALID")
+    if target.is_symlink() or not target.is_file():
+        raise BridgeFault("REPORT_NOT_FOUND")
+    if target.stat().st_size > 262_144:
+        raise BridgeFault("REPORT_TOO_LARGE")
+    document = target.read_text(encoding="utf-8")
+    return {"id": report_id, "markdown": document, "bytes": len(document.encode("utf-8"))}
+
+
+# --- Read-only lane / run records (Paper and Live) --------------------------
+LANE_MODES = {"PAPER", "LIVE"}
+LANE_SECTIONS = ("assets", "positions", "orders", "fills", "fees", "risk",
+                 "performance", "exceptions", "decisions")
+LANE_STATUS_FILES = ("control.json", "status.json", "worker.json", "state.json",
+                     "orders.json", "fills.json", "stop.json")
+
+
+def _lanes_root():
+    data_root = _install_data_root()
+    return (data_root / "lane").resolve() if data_root else None
+
+
+def _lane_directory(lane_id):
+    root = _lanes_root()
+    if root is None or not isinstance(lane_id, str) or not lane_id:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", lane_id):
+        return None
+    candidate = (root / lane_id).resolve()
+    if root not in candidate.parents or not candidate.is_dir():
+        return None
+    return candidate
+
+
+def _lane_summary(directory):
+    control_path = directory / "control.json"
+    if not control_path.is_file():
+        return None
+    try:
+        control = json.loads(control_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(control, dict):
+        return None
+    if control.get("schema") == "myrmeon-lane/1":
+        service = control.get("service") or {}
+        domain = service.get("domain") or {}
+        allocations = [row.get("strategy") for row in (service.get("allocations") or [])
+                       if isinstance(row, dict) and row.get("strategy")]
+        managed = [row for row in (control.get("managed_strategies") or []) if isinstance(row, str)]
+        mode = control.get("mode")
+        principal = control.get("principal")
+        generation = control.get("generation")
+    elif {"control_addr", "mode", "principal"} <= set(control):
+        # Real prepared lane: the runtime control document lives beside the
+        # service/reader configs; the lane spec is not stored here.
+        service = {}
+        domain = {}
+        service_path = directory / "service.json"
+        if service_path.is_file() and not service_path.is_symlink():
+            try:
+                service_doc = json.loads(service_path.read_text(encoding="utf-8-sig"))
+                domain = (service_doc.get("domain") or {}) if isinstance(service_doc, dict) else {}
+                service = service_doc if isinstance(service_doc, dict) else {}
+            except (OSError, ValueError):
+                service = {}
+        allocations = []
+        managed = []
+        registry_path = directory / "service-status.paper-registry.json"
+        if registry_path.is_file() and not registry_path.is_symlink():
+            try:
+                registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+                strategies = registry.get("strategies") if isinstance(registry, dict) else None
+                if isinstance(strategies, list):
+                    for row in strategies:
+                        name = row.get("strategy_id") if isinstance(row, dict) else row
+                        if isinstance(name, str) and name:
+                            managed.append(name)
+                elif isinstance(strategies, dict):
+                    managed.extend(str(key) for key in strategies)
+            except (OSError, ValueError):
+                pass
+        if not managed:
+            management = service.get("strategy_management") if isinstance(service, dict) else None
+            if isinstance(management, dict):
+                managed = [row for row in (management.get("managed_strategies") or []) if isinstance(row, str)]
+        # Live has no Paper strategy_management/registry. Its existing identities are
+        # the prepared Worker config and the Service execution authorizations.
+        worker_path = directory / "worker.json"
+        if worker_path.is_file() and not worker_path.is_symlink():
+            try:
+                worker = json.loads(worker_path.read_text(encoding="utf-8-sig"))
+                if isinstance(worker, dict) and isinstance(worker.get("strategy_id"), str) and worker["strategy_id"]:
+                    managed.append(worker["strategy_id"])
+            except (OSError, ValueError):
+                pass
+        authorizations = service.get("execution_authorizations") if isinstance(service, dict) else None
+        if isinstance(authorizations, list):
+            for row in authorizations:
+                if isinstance(row, dict) and isinstance(row.get("strategy_id"), str) and row["strategy_id"]:
+                    managed.append(row["strategy_id"])
+        mode = control.get("mode")
+        if mode == "LIVE_CONTROLLED":
+            mode = "LIVE"
+        principal = control.get("principal")
+        generation = control.get("generation")
+    else:
+        return None
+    files = []
+    for name in LANE_STATUS_FILES:
+        path = directory / name
+        if path.is_file() and not path.is_symlink():
+            files.append({"name": name, "bytes": path.stat().st_size,
+                          "modified_at_ns": path.stat().st_mtime_ns})
+    return {
+        "lane_id": directory.name,
+        "mode": mode if mode in LANE_MODES else None,
+        "principal": principal,
+        "generation": generation,
+        "source": "runtime-control" if control.get("schema") != "myrmeon-lane/1" else "lane-spec",
+        "venue": domain.get("venue"),
+        "product": domain.get("product"),
+        "instrument": domain.get("instrument"),
+        "account": domain.get("account") or None,
+        "strategies": sorted(set(allocations) | set(managed)),
+        "files": files,
+        "modified_at_ns": control_path.stat().st_mtime_ns,
+        "read_only": True,
+    }
+
+
+def _lane_directories():
+    root = _lanes_root()
+    directories = set()
+    if root is not None and root.is_dir():
+        for directory in root.iterdir():
+            if directory.is_dir() and not directory.is_symlink() and directory.resolve().parent == root:
+                directories.add(directory.resolve())
+    if (configured := _env("MYRMEON_MCP_CONTROL_CONFIG")):
+        path = Path(configured).resolve()
+        if path.name == "control.json":
+            directories.add(path.parent)
+    return sorted(directories)
+
+
+def lanes_list(_params):
+    """List locally prepared lanes without reading credentials or touching a service."""
+    root = _lanes_root()
+    return {"lanes": [summary for directory in _lane_directories() if (summary := _lane_summary(directory))],
+            "root": root.as_posix() if root else None, "read_only": True}
+
+
+def _lane_read(tool, arguments, control_path, timeout=30):
+    """Call one fixed read-only lane tool through the same viewer MCP environment.
+
+    The shared workbench research session intentionally exposes only research reads,
+    so lane records use this narrow allowlisted reader instead of a generic call.
+    """
+    import asyncio
+    if tool not in {"get_paper_strategy", "get_strategy_versions"}:
+        raise BridgeFault("LANE_TOOL_NOT_ALLOWED")
+    from mcp import Client, StdioServerParameters
+    from workspace_panel import MCP_DIR, ROOT, viewer_mcp_env
+
+    # The local-workbench facade intentionally exposes only research reads; lane
+    # records need the ordinary authenticated facade with the installation grants.
+    parameters = StdioServerParameters(command=sys.executable,
+                                       args=[str(MCP_DIR / "myrmeon_mcp_server.py")],
+                                       cwd=str(ROOT), env={**viewer_mcp_env(),
+                                                           "MYRMEON_MCP_CONTROL_CONFIG": str(control_path)})
+
+    async def run():
+        async with asyncio.timeout(timeout), Client(parameters, mode="legacy",
+                                                    read_timeout_seconds=timeout) as client:
+            result = await client.call_tool(tool, arguments)
+            document = result.structured_content
+            if result.is_error or not isinstance(document, dict) or document.get("ok") is not True:
+                failure = document if isinstance(document, dict) else {}
+                code = str(failure.get("error") or "MCP_TOOL_REFUSED")
+                detail = json.dumps(failure.get("detail"), ensure_ascii=False)[:240] if failure.get("detail") else ""
+                raise BridgeFault(code, detail)
+            return document
+
+    try:
+        return asyncio.run(run())
+    except BridgeFault:
+        raise
+    except TimeoutError as error:
+        raise BridgeFault("LANE_READ_TIMEOUT", "") from error
+    except Exception as error:  # noqa: BLE001 - surface the existing refusal code
+        stack = [error]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, BridgeFault):
+                raise item
+            if isinstance(item, BaseExceptionGroup):
+                stack.extend(item.exceptions)
+        raise BridgeFault("LANE_READ_UNAVAILABLE", type(error).__name__) from error
+
+
+def _authorized_lane(lane_id):
+    if not isinstance(lane_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", lane_id):
+        raise BridgeFault("LANE_ID_INVALID")
+    directory = _lane_directory(lane_id)
+    control = Path(value).resolve() if (value := _env("MYRMEON_MCP_CONTROL_CONFIG")) else None
+    configured = control.parent if control and control.name == "control.json" and control.parent.name == lane_id else None
+    if directory and configured and directory != configured:
+        raise BridgeFault("LANE_ID_AMBIGUOUS")
+    directory = directory or configured
+    if directory is None:
+        raise BridgeFault("LANE_UNAVAILABLE")
+    path = directory / "control.json"
+    summary = _lane_summary(directory)
+    principal = _require_lane_reader()
+    if (not summary or summary.get("principal") != principal
+            or not path.is_file() or path.resolve().parent != directory):
+        raise BridgeFault("LANE_ACCESS_DENIED")
+    return directory, path, summary
+
+
+def _require_lane_reader():
+    from myrmeon_mcp_policy import GrantStore, PolicyError
+
+    principal = _env("MYRMEON_MCP_PRINCIPAL")
+    grant_path = _env("MYRMEON_MCP_GRANT_FILE")
+    config_root = _install_config_root()
+    if not principal or not (grant_path or config_root):
+        raise BridgeFault("LANE_ACCESS_DENIED")
+    try:
+        GrantStore(Path(grant_path) if grant_path else config_root / "grants.json", principal).authorize(("control",))
+    except PolicyError as error:
+        raise BridgeFault(error.code) from error
+    return principal
+
+
+def _saved_installations(directory):
+    """Read the registry written by the service, retaining the existing installation IDs."""
+    try:
+        service = json.loads((directory / "service.json").read_text(encoding="utf-8-sig"))
+        status = Path(service["status_file"])
+        if not status.is_absolute():
+            raise BridgeFault("HISTORY_REGISTRY_UNAVAILABLE")
+        registry = status.resolve().with_suffix(".paper-registry.json")
+        if registry.parent != directory or registry.resolve().parent != directory:
+            raise BridgeFault("HISTORY_REGISTRY_UNAVAILABLE")
+        doc = json.loads(registry.read_text(encoding="utf-8-sig"))
+        if (doc["schema"] != "myrmeon-paper-registry/1"
+                or not isinstance(doc["entries"], dict)
+                or not isinstance(doc.get("history", {}), dict)):
+            raise BridgeFault("HISTORY_REGISTRY_INVALID")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise BridgeFault("HISTORY_REGISTRY_UNAVAILABLE") from error
+    rows = []
+    for group in ("entries", "history"):
+        for row in doc.get(group, {}).values():
+            if not isinstance(row, dict) or not isinstance(row.get("install_id"), str):
+                raise BridgeFault("HISTORY_REGISTRY_INVALID")
+            rows.append({key: row.get(key) for key in ("install_id", "strategy_id", "strategy_version", "stage")})
+    return rows
+
+
+def lanes_installations(params):
+    try:
+        directory, _, summary = _authorized_lane(params.get("lane_id"))
+        return {"available": True, "installations": _saved_installations(directory) if summary["mode"] == "PAPER" else []}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def _saved_lane_history(directory, install, section, offset, limit):
+    import subprocess
+
+    try:
+        reply = subprocess.run([_control_bin(), "history", str(directory), install, section,
+                                str(offset), str(limit)], capture_output=True, text=True,
+                               encoding="utf-8", timeout=100, creationflags=_no_window())
+    except subprocess.TimeoutExpired as error:
+        raise BridgeFault("HISTORY_QUERY_TIMEOUT") from error
+    except OSError as error:
+        raise BridgeFault("HISTORY_COMMAND_UNAVAILABLE") from error
+    if reply.returncode:
+        code = reply.stderr.strip().removeprefix("invalid input: ")
+        if re.fullmatch(r"[A-Z_]+", code):
+            raise BridgeFault(code)
+        raise BridgeFault("HISTORY_VERIFICATION_FAILED")
+    try:
+        data = json.loads(reply.stdout)
+    except ValueError as error:
+        raise BridgeFault("HISTORY_REPLY_INVALID") from error
+    if (not isinstance(data, dict) or data.get("mode") != "PAPER"
+            or data.get("section") != section or data.get("source") not in ("journal", "worker_trace")
+            or data.get("install_id") != install):
+        raise BridgeFault("HISTORY_REPLY_IDENTITY_MISMATCH")
+    return data
+
+
+def _record_page(params):
+    section = params.get("section")
+    if section not in LANE_SECTIONS:
+        raise BridgeFault("LANE_SECTION_INVALID")
+    offset, limit = params.get("offset", 0), params.get("limit", 25)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise BridgeFault("LANE_PAGE_INVALID")
+    return section, offset, limit
+
+
+def _record_view(result, section):
+    return safe({
+        "available": True, "section": section, "status": result.get("status"),
+        "mode": result.get("mode"), "source": result.get("source", "service"),
+        "next_offset": result.get("next_offset"),
+        "retrieved_at_ns": result.get("retrieved_at_ns", result.get("observed_at_ns", time.time_ns())),
+        "data": result.get("data"), "view": result,
+    })
+
+
+def lanes_history(params):
+    """Resolve an exact saved installation ID; the directory routes to its configured Journal."""
+    install = params.get("install_id")
+    if not isinstance(install, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", install):
+        raise BridgeFault("HISTORY_INSTALLATION_ID_INVALID")
+    section, offset, limit = _record_page(params)
+    try:
+        principal = _require_lane_reader()
+        matches = []
+        for directory in _lane_directories():
+            summary = _lane_summary(directory)
+            if not summary or summary["mode"] != "PAPER" or summary["principal"] != principal:
+                continue
+            if (directory / "control.json").resolve().parent != directory:
+                continue
+            matches.extend(directory for row in _saved_installations(directory) if row["install_id"] == install)
+        if len(matches) != 1:
+            raise BridgeFault("HISTORY_INSTALLATION_AMBIGUOUS" if matches else "HISTORY_INSTALLATION_NOT_FOUND")
+        return _record_view(_saved_lane_history(matches[0], install, section, offset, limit), section)
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+PAPER_ACTION_TOOLS = {"submit_strategy_plan", "request_paper_activation", "request_stop"}
+APPROVAL_REF_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+
+
+def _paper_lane(params):
+    """Resolve an authorized lane and prove it is PAPER before any local action."""
+    directory, control, summary = _authorized_lane(params.get("lane_id"))
+    if summary.get("mode") != "PAPER":
+        raise BridgeFault("LANE_MODE_NOT_PAPER")
+    service_path = directory / "service.json"
+    try:
+        service = json.loads(service_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as error:
+        raise BridgeFault("PAPER_LANE_CONFIG_INVALID") from error
+    if not isinstance(service, dict) or service.get("mode") != "PAPER":
+        raise BridgeFault("LANE_MODE_NOT_PAPER")
+    return directory, control, summary, service
+
+
+def _paper_mcp(tool, arguments, directory, service, timeout=60):
+    """Call one fixed Paper write tool through the ordinary authenticated MCP facade.
+
+    The tool set and approval store are chosen by the backend, not by the renderer.
+    Existing MCP policy, approval store and durable ledger perform all authorization.
+    """
+    import asyncio
+    if tool not in PAPER_ACTION_TOOLS:
+        raise BridgeFault("PAPER_TOOL_NOT_ALLOWED")
+    management = service.get("strategy_management") if isinstance(service, dict) else None
+    approvals = management.get("approvals_file") if isinstance(management, dict) else None
+    if not isinstance(approvals, str) or not approvals:
+        raise BridgeFault("PAPER_APPROVAL_STORE_MISSING")
+    approval_path = Path(approvals)
+    if not approval_path.is_absolute():
+        approval_path = directory / approval_path
+    if not approval_path.is_file() or approval_path.is_symlink():
+        raise BridgeFault("PAPER_APPROVAL_STORE_MISSING")
+    from mcp import Client, StdioServerParameters
+    from workspace_panel import MCP_DIR, ROOT as PANEL_ROOT, viewer_mcp_env
+
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=[str(MCP_DIR / "myrmeon_mcp_server.py")],
+        cwd=str(PANEL_ROOT),
+        env={**viewer_mcp_env(), "MYRMEON_MCP_CONTROL_CONFIG": str(directory / "control.json"),
+             "MYRMEON_MCP_APPROVAL_FILE": str(approval_path)},
+    )
+
+    async def run():
+        async with asyncio.timeout(timeout), Client(parameters, mode="legacy",
+                                                    read_timeout_seconds=timeout) as client:
+            result = await client.call_tool(tool, arguments)
+            document = result.structured_content
+            if result.is_error or not isinstance(document, dict) or document.get("ok") is not True:
+                failure = document if isinstance(document, dict) else {}
+                code = str(failure.get("error") or "PAPER_TOOL_REFUSED")
+                detail = json.dumps(failure.get("detail"), ensure_ascii=False)[:240] if failure.get("detail") else ""
+                raise BridgeFault(code, detail)
+            return document
+
+    try:
+        return asyncio.run(run())
+    except BridgeFault:
+        raise
+    except TimeoutError as error:
+        raise BridgeFault("PAPER_TOOL_TIMEOUT") from error
+    except Exception as error:  # noqa: BLE001 - surface the existing refusal code
+        stack = [error]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, BridgeFault):
+                raise item
+            if isinstance(item, BaseExceptionGroup):
+                stack.extend(item.exceptions)
+        raise BridgeFault("PAPER_TOOL_UNAVAILABLE", type(error).__name__) from error
+
+
+def _supervisor_bin():
+    explicit = os.environ.get("MYRMEON_MCP_SUPERVISOR_BIN")
+    if explicit:
+        return explicit
+    control = _control_bin()
+    suffix = ".exe" if os.name == "nt" else ""
+    return str(Path(control).with_name("myrmeon-supervisor" + suffix))
+
+
+def paper_approvals(params):
+    """List unused, unexpired operator approvals already written by approve-paper."""
+    try:
+        directory, _, _, service = _paper_lane(params)
+        management = service.get("strategy_management") or {}
+        approvals = management.get("approvals_file")
+        if not isinstance(approvals, str) or not approvals:
+            raise BridgeFault("PAPER_APPROVAL_STORE_MISSING")
+        path = Path(approvals)
+        if not path.is_absolute():
+            path = directory / path
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
+        if document.get("schema") != "myrmeon-mcp-approvals/1" or not isinstance(document.get("approvals"), list):
+            raise BridgeFault("PAPER_APPROVAL_STORE_INVALID")
+        now = time.time_ns()
+        rows = []
+        for row in document["approvals"]:
+            if not isinstance(row, dict) or row.get("used") is True:
+                continue
+            expires = row.get("expires_at_ns")
+            if not isinstance(expires, int) or expires <= now:
+                continue
+            deadline = row.get("deadline_authorization") if isinstance(row.get("deadline_authorization"), dict) else {}
+            rows.append({
+                "approval_ref": row.get("approval_ref"), "action": row.get("action"),
+                "scope": row.get("scope"), "mode": row.get("mode"),
+                "approved_by": row.get("approved_by"), "expires_at_ns": expires,
+                "digest": row.get("digest"), "strategy_id": deadline.get("strategy_id"),
+                "strategy_version": deadline.get("strategy_version"),
+                "manifest_digest": deadline.get("manifest_digest"),
+            })
+        return {"available": True, "approvals": safe(rows)}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def paper_start(params):
+    """Start the existing Supervisor for an authorized PAPER lane. No new service."""
+    import subprocess
+    try:
+        directory, _, _, _ = _paper_lane(params)
+        config = directory / "supervisor.json"
+        if not config.is_file() or config.is_symlink():
+            raise BridgeFault("PAPER_SUPERVISOR_CONFIG_MISSING")
+        binary = _supervisor_bin()
+        if not Path(binary).is_file():
+            raise BridgeFault("PAPER_SUPERVISOR_UNAVAILABLE")
+        log = (directory / "supervisor.console.log").open("ab")
+        process = subprocess.Popen([binary, "--config", str(config)], cwd=str(directory),
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True, creationflags=_no_window())
+        return {"available": True, "started": True, "pid": process.pid, "lane_id": directory.name}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def paper_stop(params):
+    """Lane-level STOP through the existing native control client."""
+    try:
+        directory, control, _, _ = _paper_lane(params)
+        command_id = params.get("command_id")
+        if command_id is None:
+            command_id = "desktop-stop-" + uuid4().hex
+        if not isinstance(command_id, str) or not re.fullmatch(APPROVAL_REF_PATTERN, command_id):
+            raise BridgeFault("PAPER_COMMAND_ID_INVALID")
+        reason = params.get("reason", "desktop operator stop")
+        if not isinstance(reason, str) or not reason or len(reason) > 240:
+            raise BridgeFault("PAPER_REASON_INVALID")
+        reply = _control("--config", str(control), "--action", "stop",
+                         "--command-id", command_id, "--reason", reason, timeout=20)
+        return {"available": True, "reply": safe(reply)}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def paper_shutdown(params):
+    """Stop the existing Supervisor using its existing shutdown-request protocol."""
+    try:
+        directory, _, _, _ = _paper_lane(params)
+        report_path = directory / "supervisor-report.json"
+        if not report_path.is_file():
+            raise BridgeFault("PAPER_SUPERVISOR_NOT_RUNNING")
+        report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(report, dict) or report.get("state") == "EXITED":
+            return {"available": True, "state": "EXITED"}
+        launch_id = report.get("launch_id")
+        if not isinstance(launch_id, str) or not launch_id:
+            raise BridgeFault("PAPER_SUPERVISOR_REPORT_INVALID")
+        request = {"launch_id": launch_id, "command_id": uuid4().hex}
+        temporary = directory / (".shutdown-" + request["command_id"])
+        temporary.write_text(json.dumps(request), encoding="utf-8")
+        os.replace(temporary, directory / "supervisor-shutdown.json")
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                break
+            if report.get("shutdown_command_id") == request["command_id"]:
+                if report.get("state") == "EXITED":
+                    return {"available": True, "state": "EXITED"}
+                raise BridgeFault("PAPER_SHUTDOWN_FAILED", str(report.get("shutdown_reason") or report.get("state")))
+            time.sleep(0.2)
+        return {"available": True, "state": "SHUTDOWN_REQUESTED"}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def paper_strategy_stop(params):
+    """Stop one installed strategy through the existing MCP control-scope tool."""
+    try:
+        directory, _, _, service = _paper_lane(params)
+        strategy = params.get("strategy_id")
+        if not isinstance(strategy, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", strategy):
+            raise BridgeFault("STRATEGY_ID_INVALID")
+        command_id = params.get("command_id") or ("desktop-strategy-stop-" + uuid4().hex)
+        if not isinstance(command_id, str) or not re.fullmatch(APPROVAL_REF_PATTERN, command_id):
+            raise BridgeFault("PAPER_COMMAND_ID_INVALID")
+        reason = params.get("reason", "desktop operator strategy stop")
+        if not isinstance(reason, str) or not reason or len(reason) > 240:
+            raise BridgeFault("PAPER_REASON_INVALID")
+        document = _paper_mcp("request_stop", {
+            "command_id": command_id, "strategy": strategy, "reason": reason,
+        }, directory, service)
+        return {"available": True, "reply": safe(document)}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def paper_install(params):
+    """Submit a composed request using the existing MCP approval and ledger path."""
+    try:
+        directory, _, _, service = _paper_lane(params)
+        request = params.get("request")
+        if not isinstance(request, dict):
+            raise BridgeFault("PAPER_REQUEST_INVALID")
+        if len(canonical_json(request).encode("utf-8")) > 2_000_000:
+            raise BridgeFault("PAPER_REQUEST_TOO_LARGE")
+        approval_ref = params.get("approval_ref")
+        if not isinstance(approval_ref, str) or not re.fullmatch(APPROVAL_REF_PATTERN, approval_ref):
+            raise BridgeFault("PAPER_APPROVAL_REF_INVALID")
+        command_id = params.get("command_id") or ("desktop-install-" + uuid4().hex)
+        if not isinstance(command_id, str) or not re.fullmatch(APPROVAL_REF_PATTERN, command_id):
+            raise BridgeFault("PAPER_COMMAND_ID_INVALID")
+        document = _paper_mcp("submit_strategy_plan", {
+            "command_id": command_id, "request": request, "approval_ref": approval_ref,
+        }, directory, service)
+        return {"available": True, "reply": safe(document)}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def paper_activate(params):
+    """Activate a previously installed Paper task through the existing MCP path."""
+    try:
+        directory, _, _, service = _paper_lane(params)
+        task_id = params.get("task_id")
+        if not isinstance(task_id, str) or not re.fullmatch(r"task-[0-9a-f]{24}", task_id):
+            raise BridgeFault("PAPER_TASK_ID_INVALID")
+        approval_ref = params.get("approval_ref")
+        if not isinstance(approval_ref, str) or not re.fullmatch(APPROVAL_REF_PATTERN, approval_ref):
+            raise BridgeFault("PAPER_APPROVAL_REF_INVALID")
+        command_id = params.get("command_id") or ("desktop-activate-" + uuid4().hex)
+        if not isinstance(command_id, str) or not re.fullmatch(APPROVAL_REF_PATTERN, command_id):
+            raise BridgeFault("PAPER_COMMAND_ID_INVALID")
+        document = _paper_mcp("request_paper_activation", {
+            "command_id": command_id, "task_id": task_id, "approval_ref": approval_ref,
+        }, directory, service)
+        return {"available": True, "reply": safe(document)}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def _saved_live_lane_history(directory, section, offset, limit):
+    import subprocess
+
+    try:
+        reply = subprocess.run([_control_bin(), "history-live", str(directory), section,
+                                str(offset), str(limit)], capture_output=True, text=True,
+                               encoding="utf-8", timeout=100, creationflags=_no_window())
+    except subprocess.TimeoutExpired as error:
+        raise BridgeFault("HISTORY_QUERY_TIMEOUT") from error
+    except OSError as error:
+        raise BridgeFault("HISTORY_COMMAND_UNAVAILABLE") from error
+    if reply.returncode:
+        code = reply.stderr.strip().removeprefix("invalid input: ")
+        if re.fullmatch(r"[A-Z_]+", code):
+            raise BridgeFault(code)
+        raise BridgeFault("HISTORY_VERIFICATION_FAILED")
+    try:
+        data = json.loads(reply.stdout)
+    except ValueError as error:
+        raise BridgeFault("HISTORY_REPLY_INVALID") from error
+    if (not isinstance(data, dict) or data.get("section") != section
+            or data.get("mode") not in ("LIVE", "LIVE_CONTROLLED")
+            or data.get("source") != "journal"):
+        raise BridgeFault("HISTORY_REPLY_IDENTITY_MISMATCH")
+    return data
+
+
+def lanes_live_history(params):
+    """Read a verified Live lane's own Journal stream; no Paper registry/install ID."""
+    section, offset, limit = _record_page(params)
+    try:
+        directory, _, summary = _authorized_lane(params.get("lane_id"))
+        if summary.get("mode") != "LIVE":
+            raise BridgeFault("LANE_MODE_NOT_LIVE")
+        try:
+            service = json.loads((directory / "service.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            raise BridgeFault("LIVE_LANE_CONFIG_INVALID") from error
+        if not isinstance(service, dict) or service.get("mode") not in ("LIVE", "LIVE_CONTROLLED"):
+            raise BridgeFault("LANE_MODE_NOT_LIVE")
+        return _record_view(_saved_live_lane_history(directory, section, offset, limit), section)
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def lanes_versions(params):
+    """Read the current service's strategy versions through the fixed read facade."""
+    strategy = params.get("strategy_id")
+    if not isinstance(strategy, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", strategy):
+        raise BridgeFault("STRATEGY_ID_INVALID")
+    try:
+        _, control, _ = _authorized_lane(params.get("lane_id"))
+        return {"available": True, "data": safe(_lane_read("get_strategy_versions",
+                                                           {"strategy_id": strategy}, control, timeout=20))}
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def lanes_strategy(params):
+    """Read current service state, independent of the saved-installation view."""
+    strategy = params.get("strategy_id")
+    if not isinstance(strategy, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", strategy):
+        raise BridgeFault("STRATEGY_ID_INVALID")
+    section, offset, limit = _record_page(params)
+    try:
+        _, control, _ = _authorized_lane(params.get("lane_id"))
+        request = {"strategy_id": strategy, "section": section, "limit": limit}
+        if section != "decisions" or offset:
+            request["offset"] = offset
+        return _record_view(_lane_read("get_paper_strategy", request, control, timeout=6), section)
+    except BridgeFault as error:
+        return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def research_configured():
+    """True only when a principal and its grant store are actually present."""
+    if not os.environ.get("MYRMEON_MCP_PRINCIPAL"):
+        return False
+    grant = os.environ.get("MYRMEON_MCP_GRANT_FILE")
+    if grant:
+        return Path(grant).is_file()
+    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "Myrmeon" / "mcp"
+    return (base / "grants.json").is_file()
+
+
+# --- Settings: real product facts, no second configuration store -------------
+
+def _env(name, default=None):
+    value = os.environ.get(name)
+    return value if value else default
+
+
+def _user_env_path():
+    return Path(os.environ.get("MYRMEON_DESKTOP_STATE") or
+                Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Myrmeon" / "desktop") / "settings.json"
+
+
+def read_user_settings():
+    path = _user_env_path()
+    if path.is_file():
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    return {}
+
+
+def write_user_settings(values):
+    path = _user_env_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(values, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def effective_proxy():
+    saved = read_user_settings().get("exchange_proxy")
+    if isinstance(saved, str) and saved:
+        return saved, "desktop"
+    return _env("MYRMEON_EXCHANGE_PROXY", "direct"), "process"
+
+
+def proxy_valid(value):
+    if value == "direct":
+        return True
+    return bool(re.fullmatch(r"http://[A-Za-z0-9.-]{1,253}:[0-9]{1,5}", value))
+
+
+def settings_proxy_set(params):
+    value = params.get("value")
+    if not isinstance(value, str) or not proxy_valid(value):
+        raise BridgeFault("PROXY_INVALID", "direct or http://host:port without credentials")
+    values = read_user_settings()
+    values["exchange_proxy"] = value
+    write_user_settings(values)
+    propagated = False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "MYRMEON_EXCHANGE_PROXY", 0, winreg.REG_SZ, value)
+        propagated = True
+    except OSError:
+        propagated = False
+    return {"value": value, "applies": "new-processes", "user_environment": propagated}
+
+
+def settings_snapshot(_params):
+    proxy, source = effective_proxy()
+    grants = {}
+    grant_file = _env("MYRMEON_MCP_GRANT_FILE")
+    if grant_file and Path(grant_file).is_file():
+        try:
+            document = json.loads(Path(grant_file).read_text(encoding="utf-8"))
+            grants = {"principal": document.get("principal"),
+                      "scopes": sorted({scope for grant in document.get("grants", [])
+                                        for scope in grant.get("scopes", [])})}
+        except (OSError, ValueError):
+            grants = {"error": "GRANT_FILE_UNREADABLE"}
+    return {
+        "proxy": {"value": proxy, "source": source},
+        "data_root": str(_install_data_root()) if _install_data_root() else None,
+        "config_root": str(_install_config_root()) if _install_config_root() else None,
+        "capture_roots": [str(Path(item)) for item in (_env("MYRMEON_UI_CAPTURE_ROOTS") or "").split(os.pathsep) if item],
+        "principal": _env("MYRMEON_MCP_PRINCIPAL"),
+        "grants": grants,
+        "control_configured": bool(_env("MYRMEON_MCP_CONTROL_CONFIG") and Path(_env("MYRMEON_MCP_CONTROL_CONFIG")).is_file()),
+        "version": {"mcp": "2.1.0-mcpv2", "api": "workbench-api/1"},
+    }
+
+
+def settings_resources(_params):
+    import shutil
+    cpu = None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    except OSError:
+        cpu = None
+    total = available = None
+    try:
+        import ctypes
+
+        class Memory(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                        ("total", ctypes.c_ulonglong), ("available", ctypes.c_ulonglong),
+                        ("page", ctypes.c_ulonglong), ("virtual", ctypes.c_ulonglong),
+                        ("virtual_available", ctypes.c_ulonglong), ("extended", ctypes.c_ulonglong),
+                        ("extended_available", ctypes.c_ulonglong)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(Memory)]
+        kernel32.GlobalMemoryStatusEx.restype = ctypes.c_int
+        status = Memory()
+        status.length = ctypes.sizeof(Memory)
+        if kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            total, available = int(status.total), int(status.available)
+    except Exception:
+        pass
+    data_root = _install_data_root()
+    probe = data_root if data_root else Path(os.getcwd())
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    disk = shutil.disk_usage(probe)
+    capture_probe = None
+    roots = [Path(item) for item in (_env("MYRMEON_UI_CAPTURE_ROOTS") or "").split(os.pathsep) if item]
+    if roots:
+        capture_probe = roots[0]
+        while not capture_probe.exists() and capture_probe.parent != capture_probe:
+            capture_probe = capture_probe.parent
+    capture_disk = shutil.disk_usage(capture_probe) if capture_probe else None
+    return {"cpu": cpu, "cores": os.cpu_count(),
+            "memory_total": total, "memory_available": available,
+            "disk_total": disk.total, "disk_free": disk.free,
+            "disk_path": str(probe) if data_root else None,
+            "capture_disk_path": str(capture_probe) if capture_probe else None,
+            "capture_disk_total": capture_disk.total if capture_disk else None,
+            "capture_disk_free": capture_disk.free if capture_disk else None,
+            "gpu": {"detected": False, "supported": False, "in_use": False,
+                    "note": "This build reports CPU execution only; no GPU device is declared."}}
+
+
+def settings_activity(_params):
+    client = researcher()
+    try:
+        result = client.request("get_local_activity", {}, timeout=15)
+    except client.BacktestError as error:
+        return {"available": False, "error": error.code, "running": 0, "total": 0}
+    tasks = result.get("tasks") or []
+    running = [row for row in tasks if row.get("state") in ("QUEUED", "RUNNING")]
+    return {"available": True, "total": len(tasks), "running": len(running),
+            "by_state": {state: sum(1 for row in tasks if row.get("state") == state)
+                         for state in sorted({row.get("state") for row in tasks}) if state}}
+
+
+def _install_config_root():
+    """The configuration root actually used by this installation.
+
+    Explicit desktop binding wins, then the same environment the MCP/CLI entry
+    points receive from Use-Myrmeon.ps1. There is deliberately no per-product
+    LOCALAPPDATA fallback: a desktop process started without the installation
+    environment must report that instead of silently reading another profile.
+    """
+    explicit = os.environ.get("MYRMEON_DESKTOP_CONFIG_ROOT")
+    if explicit:
+        return Path(explicit)
+    for name in ("MYRMEON_MCP_CONTROL_CONFIG", "MYRMEON_MCP_GRANT_FILE",
+                 "MYRMEON_MCP_RESEARCH_CATALOG", "MYRMEON_MCP_BACKTEST_PRESETS"):
+        value = os.environ.get(name)
+        if value:
+            return Path(value).parent
+    return None
+
+
+def _install_data_root():
+    explicit = os.environ.get("MYRMEON_DATA_ROOT")
+    if explicit:
+        return Path(explicit)
+    state = os.environ.get("MYRMEON_MCP_STATE_DIR")
+    if state:
+        return Path(state).parent
+    return None
+
+
+def _storage_config_path():
+    configured = os.environ.get("MYRMEON_STORAGE_CONFIG")
+    if configured:
+        return Path(configured)
+    root = _install_config_root()
+    return (root / "storage.json") if root else None
+
+
+def settings_storage(_params):
+    """Resolve the same config file the product uses, then read the real inventory."""
+    path = _storage_config_path()
+    if path is None:
+        return {"available": False, "error": "INSTALL_CONFIG_MISSING", "config_path": None,
+                "config_present": False, "config": None, "categories": [],
+                "detail": "Launch Myrmeon through its launcher (Use-Myrmeon.ps1) so the "
+                          "installation configuration reaches the desktop bridge."}
+    document = None
+    if path.is_file():
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            document = None
+    client = researcher()
+    try:
+        result = client.request("get_storage_usage", {}, timeout=30)
+    except client.BacktestError as error:
+        return {"available": False, "error": error.code, "detail": (error.detail or "")[:240],
+                "config_path": str(path), "config_present": path.is_file(),
+                "config": document, "categories": _storage_categories(document)}
+    usage = result.get("usage") if isinstance(result, dict) else None
+    payload = safe(usage if usage is not None else result)
+    return {"available": True, "usage": payload,
+            "categories": _storage_categories(document, payload),
+            "config_path": str(path), "config_present": path.is_file(), "config": document}
+
+
+def _storage_categories(document, usage=None):
+    """Per-class rows from the existing inventory; retention is shown, never required."""
+    configured = {}
+    if isinstance(document, dict) and isinstance(document.get("roots"), dict):
+        configured = {key: value for key, value in document["roots"].items() if value}
+    rows = {}
+    if isinstance(usage, dict) and isinstance(usage.get("storage"), dict):
+        rows = usage["storage"]
+    categories = []
+    for kind in sorted(set(configured) | set(rows)):
+        row = rows.get(kind) or {}
+        categories.append({
+            "kind": kind,
+            "root": configured.get(kind),
+            "bytes": row.get("bytes"),
+            "files": row.get("files"),
+            "free_bytes": row.get("free_bytes"),
+            "retention_days": row.get("retention_days"),
+            "net_growth_bytes_per_s": row.get("net_growth_bytes_per_s"),
+            "measured": kind in rows,
+        })
+    return categories
+
+
+def settings_update(params):
+    """Only display preferences live here; financial facts never do."""
+    values = read_user_settings()
+    preferences = params.get("preferences")
+    if not isinstance(preferences, dict):
+        raise BridgeFault("PREFERENCES_INVALID")
+    allowed = {"theme", "layout"}
+    if set(preferences) - allowed:
+        raise BridgeFault("PREFERENCES_INVALID", "unknown preference")
+    values["preferences"] = {**values.get("preferences", {}), **preferences}
+    write_user_settings(values)
+    return {"preferences": values["preferences"]}
+
+
+def settings_preferences(_params):
+    return {"preferences": read_user_settings().get("preferences", {})}
+
+
+def settings_probe(_params):
+    """Public market reachability only; never an account or permission check."""
+    import urllib.request
+    proxy, _ = effective_proxy()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if proxy == "direct" else None
+    request = urllib.request.Request("https://api.binance.com/api/v3/ticker/bookTicker?symbol=BTCUSDT",
+                                     headers={"User-Agent": "myrmeon-desktop"})
+    try:
+        with (opener.open(request, timeout=8) if opener else urllib.request.urlopen(request, timeout=8)) as reply:
+            payload = json.loads(reply.read(4096).decode("utf-8"))
+        return {"reachable": True, "route": proxy, "symbol": payload.get("symbol"),
+                "bid": payload.get("bidPrice"), "ask": payload.get("askPrice")}
+    except Exception as error:
+        return {"reachable": False, "route": proxy, "error": type(error).__name__,
+                "detail": str(error)[:200]}
+
+
+
+
+# --- Accounts: native observation, no second ledger -------------------------
+
+def _control_bin():
+    explicit = os.environ.get("MYRMEON_DESKTOP_CONTROL") or os.environ.get("MYRMEON_MCP_CONTROL_BIN")
+    if explicit:
+        return explicit
+    raise BridgeFault("CONTROL_BIN_UNAVAILABLE")
+
+
+def _control(*arguments, timeout=20):
+    import subprocess
+    binary = _control_bin()
+    if not Path(binary).is_file():
+        raise BridgeFault("CONTROL_BIN_UNAVAILABLE", binary)
+    try:
+        process = subprocess.run([binary, *arguments], capture_output=True, text=True, timeout=timeout,
+                                 creationflags=_no_window(),
+                                 env={key: value for key, value in os.environ.items()
+                                      if not key.startswith("MYRMEON_DESKTOP_")})
+    except subprocess.TimeoutExpired as error:
+        raise BridgeFault("ACCOUNT_COMMAND_TIMEOUT", " ".join(arguments[:2])) from error
+    if process.returncode != 0:
+        detail = (process.stderr or process.stdout or "").strip()[:240]
+        raise BridgeFault("ACCOUNT_COMMAND_FAILED", detail or f"exit {process.returncode}")
+    try:
+        return json.loads(process.stdout)
+    except ValueError as error:
+        raise BridgeFault("ACCOUNT_REPLY_INVALID", str(error)) from error
+
+
+def accounts_status(_params):
+    document = _control("credentials", "status")
+    rows = [{
+        "account_id": row.get("account_id"),
+        "venue": row.get("venue"),
+        "product": row.get("product"),
+        "environment": row.get("environment"),
+        "state": row.get("state"),
+        "revision": row.get("revision"),
+        "live_enabled": row.get("live_enabled"),
+        "verification": row.get("verification"),
+        "account_scope": row.get("account_scope"),
+        "last_verified_at_ns": row.get("last_verified_at_ns"),
+    } for row in document.get("accounts", [])]
+    return {"accounts": rows, "at_rest": document.get("at_rest"), "ok": document.get("ok")}
+
+
+def _units(raw, decimals):
+    try:
+        value = int(str(raw))
+        decimals = int(decimals)
+    except (TypeError, ValueError):
+        return None
+    sign = "-" if value < 0 else ""
+    scale = 10 ** max(decimals, 0)
+    whole, fraction = divmod(abs(value), scale)
+    if decimals <= 0:
+        return f"{sign}{whole}"
+    return f"{sign}{whole}.{str(fraction).rjust(decimals, '0').rstrip('0') or '0'}"
+
+
+def _decimal(value):
+    from decimal import Decimal, InvalidOperation
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _summary(collateral, positions, open_orders, balances):
+    """Portfolio, cash, locked and available in the account quote asset."""
+    from decimal import Decimal
+    if collateral is not None and collateral.get("amount") is not None:
+        cash = _decimal(collateral["amount"]) or Decimal("0")
+        locked = Decimal("0")
+        orders = 0
+        for row in (open_orders or {}).get("rows", []):
+            if str(row.get("side", "")).upper() != "BUY":
+                continue
+            price = _decimal(row.get("price"))
+            original = _decimal(row.get("original_size"))
+            matched = _decimal(row.get("size_matched"))
+            if price is None or original is None:
+                continue
+            remaining = original - (matched or Decimal("0"))
+            if remaining <= 0:
+                continue
+            locked += price * remaining
+            orders += 1
+        positions_value = sum((_decimal(row.get("current_value")) or Decimal("0"))
+                              for row in (positions or {}).get("rows", []))
+        return {
+            "asset": "pUSD",
+            "cash": format(cash, "f"),
+            "locked": format(locked, "f"),
+            "available": format(max(cash - locked, Decimal("0")), "f"),
+            "portfolio": format(cash + positions_value, "f"),
+            "positions_value": format(positions_value, "f"),
+            "locked_orders": orders,
+        }
+    if balances is not None:
+        quote_free = Decimal("0")
+        quote_locked = Decimal("0")
+        for row in balances.get("assets", []):
+            if row.get("asset") != "USDT":
+                continue
+            quote_free += _decimal(row.get("free")) or Decimal("0")
+            quote_locked += _decimal(row.get("locked")) or Decimal("0")
+        return {
+            "asset": "USDT",
+            "cash": format(quote_free + quote_locked, "f"),
+            "locked": format(quote_locked, "f"),
+            "available": format(quote_free, "f"),
+            "portfolio": None,
+            "positions_value": None,
+            "locked_orders": None,
+        }
+    return None
+
+
+def _project_observation(record):
+    if not isinstance(record, dict):
+        return None
+    segments = record.get("segments") or {}
+    raw_balances = (segments.get("balances") or {}).get("value") or {}
+    assets = []
+    if isinstance(raw_balances, dict) and isinstance(raw_balances.get("data"), list):
+        for row in raw_balances["data"]:
+            free, locked = str(row.get("free", "0")), str(row.get("locked", "0"))
+            if free.strip("0.") or locked.strip("0."):
+                assets.append({"asset": row.get("asset"), "free": free, "locked": locked})
+
+    collateral = None
+    raw_collateral = (segments.get("polygon_collateral") or {}).get("value")
+    if isinstance(raw_collateral, dict) and isinstance(raw_collateral.get("data"), dict):
+        data = raw_collateral["data"]
+        decimals = data.get("decimals", 6)
+        collateral = {
+            "asset": "pUSD",
+            "amount": _units(data.get("collateral_base_units"), decimals),
+            "raw": data.get("collateral_base_units"),
+            "decimals": decimals,
+            "observed_at_ns": segments["polygon_collateral"].get("observed_at_ns"),
+            "status": segments["polygon_collateral"].get("status"),
+            "error": segments["polygon_collateral"].get("error"),
+        }
+
+    positions = None
+    raw_positions = (segments.get("positions") or {}).get("value")
+    if isinstance(raw_positions, dict) and isinstance(raw_positions.get("data"), list):
+        rows = []
+        for row in raw_positions["data"]:
+            rows.append({
+                "title": row.get("title") or row.get("event_title") or row.get("slug"),
+                "event_slug": row.get("event_slug"),
+                "outcome": row.get("outcome"),
+                "size": row.get("current_size"),
+                "current_value": row.get("current_value"),
+                "entry_cost": row.get("entry_cost_usdc"),
+                "avg_price": row.get("avg_price"),
+                "current_price": row.get("current_price"),
+                "realized_pnl": row.get("realized_pnl"),
+                "unrealized_pnl": row.get("unrealized_pnl"),
+                "total_pnl": row.get("total_pnl"),
+                "percent_pnl": row.get("percent_pnl"),
+                "redeemable": row.get("redeemable"),
+                "archived": row.get("archived"),
+            })
+        positions = {"count": len(rows), "open": sum(1 for row in rows if not row.get("archived")),
+                     "rows": rows, "observed_at_ns": segments["positions"].get("observed_at_ns"),
+                     "status": segments["positions"].get("status"), "error": segments["positions"].get("error")}
+
+    open_orders = None
+    raw_orders = (segments.get("open_orders") or {}).get("value")
+    if isinstance(raw_orders, dict) and isinstance(raw_orders.get("data"), list):
+        rows = []
+        for row in raw_orders["data"]:
+            rows.append({
+                "id": row.get("id"),
+                "status": row.get("status"),
+                "side": row.get("side"),
+                "price": row.get("price"),
+                "original_size": row.get("original_size"),
+                "size_matched": row.get("size_matched"),
+                "outcome": row.get("outcome"),
+                "market": row.get("market"),
+                "order_type": row.get("order_type"),
+            })
+        open_orders = {"count": len(rows), "rows": rows,
+                       "status": segments["open_orders"].get("status"),
+                       "error": segments["open_orders"].get("error"),
+                       "observed_at_ns": segments["open_orders"].get("observed_at_ns")}
+
+    return {
+        "summary": _summary(collateral, positions, open_orders,
+                            {"assets": assets} if assets else None),
+        "open_orders": open_orders,
+        "identity": (record.get("identity") or {}).get("data"),
+        "identity_comparison": record.get("identity_comparison"),
+        "credential_revision": record.get("credential_revision"),
+        "last_attempt_at_ns": record.get("last_attempt_at_ns"),
+        "last_error": record.get("last_error"),
+        "balances": {"observed_at_ns": (segments.get("balances") or {}).get("observed_at_ns"),
+                     "status": (segments.get("balances") or {}).get("status"),
+                     "assets": assets,
+                     "count": len(raw_balances.get("data") or []) if isinstance(raw_balances, dict) else 0},
+        "collateral": collateral,
+        "positions": positions,
+        "segments": {name: {"status": part.get("status"), "observed_at_ns": part.get("observed_at_ns"),
+                            "error": part.get("error")}
+                     for name, part in segments.items() if isinstance(part, dict)},
+    }
+
+
+def accounts_observations(_params):
+    document = _control("credentials", "observations")
+    rows = {key: _project_observation(value) for key, value in (document.get("accounts") or {}).items()}
+    return {"schema": document.get("schema"), "accounts": rows}
+
+
+def accounts_refresh(params):
+    account = params.get("account")
+    if not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", account):
+        raise BridgeFault("ACCOUNT_ID_INVALID")
+    try:
+        receipt = _control("credentials", "observe", account, timeout=90)
+    except BridgeFault as fault:
+        # The native side already stored the failure beside the last success.
+        return {"ok": False, "account": account, "error": fault.code, "detail": fault.detail}
+    return {"ok": True, "account": account, "receipt": safe(receipt)}
+
+
+
+
+def accounts_setup_start(params):
+    """Open the existing trusted credential window; this adapter never sees a secret."""
+    import subprocess
+    venue = params.get("venue")
+    product = params.get("product")
+    allowed = {"binance": {"SPOT", "PERP"}, "polymarket": {"PREDICTION"}}
+    if venue not in allowed or product not in allowed[venue]:
+        raise BridgeFault("ACCOUNT_SETUP_INVALID", "unsupported venue/product")
+    account = params.get("account")
+    if account is not None and (not isinstance(account, str)
+                                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", account)):
+        raise BridgeFault("ACCOUNT_ID_INVALID", "lowercase letters, digits, - and _")
+    binary = _control_bin()
+    if not Path(binary).is_file():
+        raise BridgeFault("CONTROL_BIN_UNAVAILABLE", binary)
+    # "setup" is the launcher that creates a fresh trusted console; "setup-window"
+    # is the process that console runs and must not be spawned without one.
+    command = "setup"
+    native_product = "PREDICTION_CLAIM" if product == "PREDICTION" else product
+    arguments = [binary, "credentials", command, "--venue", venue, "--product", native_product]
+    if account:
+        arguments += ["--account", account]
+    subprocess.Popen(arguments,
+                     env={key: value for key, value in os.environ.items() if not key.startswith("MYRMEON_DESKTOP_")},
+                     close_fds=True)
+    return {"started": True, "venue": venue, "product": product,
+            "note": "The trusted credential window asks for the venue, product, account id and secrets."}
+
+
+METHODS = {
+    "captures.list": captures_list,
+    "captures.history": captures_history,
+    "research.runs": research_runs,
+    "research.report": research_report,
+    "research.reports": research_reports,
+    "research.report_md": research_report_md,
+    "research.report_document": research_report_document,
+    "lanes.list": lanes_list,
+    "lanes.strategy": lanes_strategy,
+    "lanes.live_history": lanes_live_history,
+    "lanes.versions": lanes_versions,
+    "paper.approvals": paper_approvals,
+    "paper.start": paper_start,
+    "paper.stop": paper_stop,
+    "paper.shutdown": paper_shutdown,
+    "paper.strategy_stop": paper_strategy_stop,
+    "paper.install": paper_install,
+    "paper.activate": paper_activate,
+    "lanes.installations": lanes_installations,
+    "lanes.history": lanes_history,
+    "research.prepare_example": research_prepare_example,
+    "research.submit": research_submit,
+    "research.activity": research_activity,
+    "research.pending": research_pending,
+    "research.datasets": research_datasets,
+    "research.dataset_register": research_dataset_register,
+    "research.strategies": research_strategies,
+    "research.strategy_compose": research_strategy_compose,
+    "research.targets": research_targets,
+    "research.target_register": research_target_register,
+    "settings.snapshot": settings_snapshot,
+    "settings.proxy_set": settings_proxy_set,
+    "settings.resources": settings_resources,
+    "settings.activity": settings_activity,
+    "settings.storage": settings_storage,
+    "settings.update": settings_update,
+    "settings.preferences": settings_preferences,
+    "settings.probe": settings_probe,
+    "accounts.status": accounts_status,
+    "accounts.observations": accounts_observations,
+    "accounts.refresh": accounts_refresh,
+    "accounts.setup_start": accounts_setup_start,
+}
+
+
+def hello(_params):
+    roots = os.environ.get("MYRMEON_UI_CAPTURE_ROOTS", "")
+    return {
+        "schema": SCHEMA,
+        "stage": "D3-custom-setup",
+        "methods": sorted(METHODS),
+        "capture_roots": [str(Path(item)) for item in roots.split(os.pathsep) if item],
+        "research_configured": research_configured(),
+    }
+
+
+def handle(line):
+    request_id = None
+    try:
+        request = json.loads(line)
+        if not isinstance(request, dict):
+            raise BridgeFault("REQUEST_INVALID")
+        request_id = request.get("id")
+        method = request.get("method")
+        params = request.get("params") or {}
+        if not isinstance(params, dict):
+            raise BridgeFault("PARAMS_INVALID")
+        if method == "hello":
+            payload = hello(params)
+        elif method in METHODS:
+            payload = METHODS[method](params)
+        else:
+            raise BridgeFault("METHOD_NOT_FOUND", str(method)[:80])
+        return {"id": request_id, "ok": True, "result": safe(payload)}
+    except BridgeFault as fault:
+        return {"id": request_id if isinstance(request, dict) else None, "ok": False,
+                "error": {"code": fault.code, "detail": fault.detail}}
+    except Exception as error:  # Never leak a traceback to the renderer.
+        code = getattr(error, "code", None) or type(error).__name__.upper()[:64]
+        detail = getattr(error, "detail", "") or str(error)
+        print(traceback.format_exc(), file=sys.stderr, flush=True)
+        return {"id": request_id if isinstance(request, dict) else None, "ok": False,
+                "error": {"code": str(code)[:64], "detail": str(detail)[:300]}}
+
+
+def main():
+    try:
+        print(json.dumps({"ok": True, "event": "ready", "schema": SCHEMA}), flush=True)
+        for line in sys.stdin:
+            if len(line) > MAX_INPUT:
+                print(json.dumps({"id": None, "ok": False, "error": {"code": "REQUEST_TOO_LARGE", "detail": ""}}), flush=True)
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            print(json.dumps(handle(line), ensure_ascii=False), flush=True)
+    except (BrokenPipeError, OSError):
+        # The window closed. Queries are read-only, so no product effect is pending.
+        return
+
+
+if __name__ == "__main__":
+    main()

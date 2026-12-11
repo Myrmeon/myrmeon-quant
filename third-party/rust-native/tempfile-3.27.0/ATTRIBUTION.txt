@@ -1,0 +1,9 @@
+Component: tempfile 3.27.0
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: Steven Allen <steven@stebalien.com>; The Rust Project Developers; Ashley Mannix <ashleymannix@live.com.au>; Jason White <me@jasonwhite.io>
+Source: https://github.com/Stebalien/tempfile
+Package: https://crates.io/crates/tempfile/3.27.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

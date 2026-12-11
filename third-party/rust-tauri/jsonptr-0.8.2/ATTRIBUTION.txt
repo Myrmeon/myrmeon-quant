@@ -1,0 +1,9 @@
+Component: jsonptr 0.8.2
+Ecosystem: cargo-tauri-desktop
+License: MIT OR Apache-2.0
+Authors: chance dinkins; André Sá de Mello <codasm@pm.me>; Oliver Wangler <oliver@wngr.de>
+Source: https://github.com/chanced/jsonptr
+Package: https://crates.io/crates/jsonptr/0.8.2
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

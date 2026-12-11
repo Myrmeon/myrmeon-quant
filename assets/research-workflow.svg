@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="386" viewBox="0 0 1240 386" role="img" aria-labelledby="title desc">
+<title id="title">Myrmeon research workflow</title><desc id="desc">Agent research loop from hypothesis and data to experiments, analysis, and persistent reports and memory. Paper and Live are optional steps, with Live requiring authorization.</desc>
+<defs>
+  <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L9 4.5 L0 9 Z" fill="#52657A"/></marker>
+  <marker id="orangeArrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L9 4.5 L0 9 Z" fill="#D96C13"/></marker>
+  <marker id="greenArrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L9 4.5 L0 9 Z" fill="#247D76"/></marker>
+  </defs>
+<rect x="1" y="1" width="1238" height="384" rx="18" fill="#F8FAFC" stroke="#D9E1E9" stroke-width="1.4"/>
+<text x="36" y="46" font-family="Arial, Helvetica, sans-serif" font-size="28" font-weight="700" fill="#172435" text-anchor="start">Research is an iterative process</text>
+<text x="36" y="72" font-family="Arial, Helvetica, sans-serif" font-size="15.5" font-weight="400" fill="#52657A" text-anchor="start">An Agent turns hypotheses and experiments into evidence, models and reusable research knowledge.</text>
+<rect x="36" y="104" width="216" height="94" rx="11" fill="#FFF5E9" stroke="#EAB77C" stroke-width="1.4"/>
+<text x="52" y="130" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#B75609" text-anchor="start">01  Hypothesis</text>
+<text x="52" y="153" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Define a testable question</text>
+<text x="52" y="172" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">State assumptions</text>
+<rect x="274" y="104" width="216" height="94" rx="11" fill="#FFFFFF" stroke="#D7E0E8" stroke-width="1.4"/>
+<text x="290" y="130" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#243448" text-anchor="start">02  Data</text>
+<text x="290" y="153" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Discover and inspect inputs</text>
+<text x="290" y="172" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Check time and coverage</text>
+<rect x="512" y="104" width="216" height="94" rx="11" fill="#FFFFFF" stroke="#D7E0E8" stroke-width="1.4"/>
+<text x="528" y="130" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#243448" text-anchor="start">03  Experiment</text>
+<text x="528" y="153" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Build or update models</text>
+<text x="528" y="172" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Run controlled comparisons</text>
+<rect x="750" y="104" width="216" height="94" rx="11" fill="#FFFFFF" stroke="#D7E0E8" stroke-width="1.4"/>
+<text x="766" y="130" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#243448" text-anchor="start">04  Analysis</text>
+<text x="766" y="153" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Explain results and failures</text>
+<text x="766" y="172" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Test robustness and costs</text>
+<rect x="988" y="104" width="216" height="94" rx="11" fill="#FFF5E9" stroke="#EAB77C" stroke-width="1.4"/>
+<text x="1004" y="130" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#B75609" text-anchor="start">05  Knowledge</text>
+<text x="1004" y="153" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Write analytical reports</text>
+<text x="1004" y="172" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Update research memory</text>
+<path d="M252 150 H274" fill="none" stroke="#D96C13" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#orangeArrow)"/>
+<path d="M490 150 H512" fill="none" stroke="#D96C13" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#orangeArrow)"/>
+<path d="M728 150 H750" fill="none" stroke="#D96C13" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#orangeArrow)"/>
+<path d="M966 150 H988" fill="none" stroke="#D96C13" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#orangeArrow)"/>
+<path d="M858 198 V240 H144 V198" fill="none" stroke="#D96C13" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6 5" marker-end="url(#orangeArrow)"/>
+<rect x="408" y="224" width="206" height="29" rx="6" fill="#F8FAFC" stroke="#F8FAFC" stroke-width="0"/>
+<text x="511" y="243" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#B75609" text-anchor="middle">Refine and test again</text>
+<rect x="36" y="280" width="1168" height="79" rx="12" fill="#FFFFFF" stroke="#D7E0E8" stroke-width="1.4"/>
+<text x="52" y="305" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#607289" text-anchor="start">Optional next step</text>
+<text x="52" y="331" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Only when supported by evidence</text>
+<rect x="356" y="292" width="350" height="55" rx="11" fill="#FFFFFF" stroke="#D7E0E8" stroke-width="1.4"/>
+<text x="372" y="318" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#243448" text-anchor="start">Paper trading</text>
+<text x="372" y="341" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Validate behavior in simulation</text>
+<path d="M706 321 H791" fill="none" stroke="#52657A" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<rect x="791" y="292" width="395" height="55" rx="11" fill="#FFFFFF" stroke="#D7E0E8" stroke-width="1.4"/>
+<text x="807" y="318" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#243448" text-anchor="start">Live trading</text>
+<text x="807" y="341" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="400" fill="#52657A" text-anchor="start">Explicit authorization · read-only desktop</text>
+</svg>

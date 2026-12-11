@@ -1,0 +1,8 @@
+Component: fastrlp 0.3.1
+Ecosystem: cargo-native
+License: MPL-2.0
+Source: https://github.com/vorot93/fastrlp
+Package: https://crates.io/crates/fastrlp/0.3.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

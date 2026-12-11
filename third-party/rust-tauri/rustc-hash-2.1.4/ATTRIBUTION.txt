@@ -1,0 +1,9 @@
+Component: rustc-hash 2.1.4
+Ecosystem: cargo-tauri-desktop
+License: Apache-2.0 OR MIT
+Authors: The Rust Project Developers
+Source: https://github.com/rust-lang/rustc-hash
+Package: https://crates.io/crates/rustc-hash/2.1.4
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

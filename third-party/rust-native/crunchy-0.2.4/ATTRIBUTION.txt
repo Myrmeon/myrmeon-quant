@@ -1,0 +1,9 @@
+Component: crunchy 0.2.4
+Ecosystem: cargo-native
+License: MIT
+Authors: Eira Fransham <jackefransham@gmail.com>
+Source: https://github.com/eira-fransham/crunchy
+Package: https://crates.io/crates/crunchy/0.2.4
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,12 @@
+# Myrmeon build privacy scan allowlist.
+# Format: <pattern-id>|<relative path glob>
+# One entry per line; '#' starts a comment. Empty by default.
+# Only add an entry for content that is deliberately shipped and synthetic.
+#
+# The loopback TLS certificate/key pair below is a declared synthetic test fixture: it is
+# compiled into the test binary with include_bytes!, uses a fixture CA and a localhost
+# hostname only, and cannot authenticate to any venue or account. It is required by the
+# committed Rust tests (see release/BUILD.md) and is not shipped in the release ZIP.
+private-key|native/myrmeon-runtime/tests/binance_fixture/localhost-test-key.pem
+private-key|native/myrmeon-runtime/tests/binance_fixture/localhost.pem
+absolute-drive-path|native/myrmeon-platform/src/proc.rs

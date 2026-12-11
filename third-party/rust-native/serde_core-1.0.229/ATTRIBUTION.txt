@@ -1,0 +1,9 @@
+Component: serde_core 1.0.229
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>; David Tolnay <dtolnay@gmail.com>
+Source: https://github.com/serde-rs/serde
+Package: https://crates.io/crates/serde_core/1.0.229
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,9 @@
+Component: cookie 0.18.3
+Ecosystem: cargo-tauri-desktop
+License: MIT OR Apache-2.0
+Authors: Sergio Benitez <sb@sergio.bz>; Alex Crichton <alex@alexcrichton.com>
+Source: https://github.com/SergioBenitez/cookie-rs
+Package: https://crates.io/crates/cookie/0.18.3
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

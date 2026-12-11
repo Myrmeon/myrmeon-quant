@@ -1,0 +1,98 @@
+{
+  "engine": "component-plan",
+  "component_plan": {
+    "schema": "myrmeon-calculation-plan/1",
+    "plan_id": "p02-loopback-ema",
+    "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "instances": [
+      {
+        "instance_id": "ema",
+        "component_id": "ema.standard",
+        "semantic_version": "1",
+        "parameters": {
+          "period": 5
+        },
+        "inputs": [
+          {
+            "port": "in",
+            "source": {
+              "kind": "SOURCE_FIELD",
+              "alias": "spot-last",
+              "field": "close"
+            }
+          }
+        ]
+      }
+    ],
+    "edges": [],
+    "max_nodes": 8,
+    "max_depth": 4
+  },
+  "source_bindings": [
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-book",
+      "venue": "sim",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "BOOK_SNAPSHOT",
+      "schema_version": "synthetic-spot-book/1",
+      "required_fields": [
+        "bids",
+        "asks",
+        "best_bid",
+        "best_ask"
+      ],
+      "required_depth": 5,
+      "freshness_ns": 0,
+      "authorized_scope": "data:controlled:read"
+    },
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-last",
+      "venue": "sim",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "OBSERVATION",
+      "schema_version": "synthetic-spot-observation/1",
+      "required_fields": [
+        "close"
+      ],
+      "required_depth": 0,
+      "freshness_ns": 500000000,
+      "authorized_scope": "data:controlled:read"
+    }
+  ],
+  "decision_triggers": [
+    "OBSERVATION"
+  ],
+  "authorized_capabilities": [
+    "READ_MARKET",
+    "SPOT_IOC"
+  ],
+  "program": {
+    "schema": "myrmeon-strategy-ir/1",
+    "rules": [
+      {
+        "id": "buy-momentum",
+        "when": {
+          "kind": "COMPARE",
+          "left": {
+            "kind": "COMPONENT",
+            "instance_id": "ema"
+          },
+          "op": "GT",
+          "right": {
+            "kind": "CONST",
+            "value": "0.000001"
+          }
+        },
+        "action": {
+          "kind": "BUY_IOC",
+          "cash_bps": 100,
+          "price_offset_bps": 5
+        }
+      }
+    ]
+  }
+}

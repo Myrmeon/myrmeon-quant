@@ -1,0 +1,9 @@
+Component: percent-encoding 2.3.2
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: The rust-url developers
+Source: https://github.com/servo/rust-url/
+Package: https://crates.io/crates/percent-encoding/2.3.2
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

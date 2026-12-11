@@ -1,0 +1,9 @@
+Component: tokio 1.54.1
+Ecosystem: cargo-tauri-desktop
+License: MIT
+Authors: Tokio Contributors <team@tokio.rs>
+Source: https://github.com/tokio-rs/tokio
+Package: https://crates.io/crates/tokio/1.54.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

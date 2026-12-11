@@ -1,0 +1,80 @@
+{
+  "schema": "myrmeon-lane/1",
+  "mode": "PAPER",
+  "principal": "local-research",
+  "service": {
+    "domain": {
+      "venue": "binance-spot",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "account": ""
+    },
+    "base": "BTC",
+    "quote": "USDT",
+    "fee_bps": 0,
+    "balances": {
+      "BTC": "0",
+      "USDT": "500"
+    },
+    "allocations": [
+      {
+        "strategy": "example-paper",
+        "asset": "USDT",
+        "amount": "500"
+      }
+    ],
+    "inventory": [],
+    "capital": {
+      "policy": "FIXED_CAPITAL",
+      "cap": "500"
+    },
+    "limits": {
+      "min_order_notional": "1",
+      "max_order_notional": "200",
+      "max_in_flight_notional": "400",
+      "max_open_orders": 4,
+      "price_band_bps": 500
+    },
+    "risk_contract_version": "risk/1",
+    "order_deadline_ns": 5000000000,
+    "market_sources": [
+      {
+        "venue": "binance-spot",
+        "product": "SPOT",
+        "instrument": "BTCUSDT",
+        "authorized_scope": "data:controlled:read",
+        "channels": [
+          "BOOK_SNAPSHOT",
+          "BOOK_DELTA",
+          "TRADE",
+          "QUOTE"
+        ]
+      }
+    ],
+    "allow_auto_recovery": false
+  },
+  "reader": {
+    "venue": "binance-spot",
+    "product": "SPOT",
+    "instrument": "BTCUSDT",
+    "authorized_scope": "data:controlled:read",
+    "channels": [
+      "BOOK_SNAPSHOT",
+      "BOOK_DELTA",
+      "TRADE",
+      "QUOTE"
+    ],
+    "feed_mode": "wire",
+    "interval_ms": 100,
+    "publish_depth": 2,
+    "wire_protocol": "binance-spot",
+    "fixture": "spot-depth"
+  },
+  "managed_strategies": [
+    "example-paper"
+  ],
+  "sim_venue": {
+    "base_liquidity": "1000",
+    "quote_liquidity": "1000000"
+  }
+}

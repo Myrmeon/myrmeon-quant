@@ -1,0 +1,141 @@
+{
+  "activate_on_worker_ready": true,
+  "approval_ref_sha256_prefix": "a34c1e9f86dff04a",
+  "artifact": {
+    "execution_scope": {
+      "instrument": "BTCUSDT",
+      "product": "SPOT",
+      "venue": "binance-spot"
+    },
+    "manifest": {
+      "artifact_digest": "4eef96cb72c8d8daa6ed383eb320f45fe1774616191a04e13f5c8f9dcb895acc",
+      "authorized_capabilities": [
+        "READ_MARKET",
+        "SPOT_IOC"
+      ],
+      "calculation_plan": {
+        "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "edges": [],
+        "instances": [],
+        "max_depth": 4,
+        "max_nodes": 8,
+        "plan_id": "raw-only",
+        "schema": "myrmeon-calculation-plan/1"
+      },
+      "decision_triggers": [
+        "BOOK_DELTA"
+      ],
+      "declared_dependencies": [],
+      "engine_compat_version": "myrmeon-engine/2",
+      "feature_requirements": [],
+      "input_schema_version": "myrmeon-input/1",
+      "ir_version": "myrmeon-strategy-ir/1",
+      "mode_compat": [
+        "BACKTEST",
+        "PAPER",
+        "LIVE_CONTROLLED"
+      ],
+      "numeric_context": "exact-fixed-1e-8",
+      "operator_set_version": "myrmeon-ops/2",
+      "order_deadline_ns": 2000000000,
+      "output_schema_version": "myrmeon-output/1",
+      "parameters_digest": "d1120dd7d41f960e23eedaa9141f896a94aed140786231a78d7fa0fa22d0024c",
+      "product_compat": [
+        "SPOT"
+      ],
+      "required_market_depth": 2,
+      "resource_limits": {
+        "max_actions": 4,
+        "max_event_work": 4096,
+        "max_memory_bytes": 4194304,
+        "max_state_bytes": 262144
+      },
+      "schema_version": "myrmeon-strategy-manifest/2",
+      "source_bindings": [
+        {
+          "alias": "spot-book",
+          "authorized_scope": "data:controlled:read",
+          "channel": "BOOK_DELTA",
+          "freshness_ns": 0,
+          "instrument": "BTCUSDT",
+          "product": "SPOT",
+          "required_depth": 2,
+          "required_fields": [
+            "bids",
+            "asks"
+          ],
+          "schema": "myrmeon-source-binding/1",
+          "schema_version": "binance-spot-wire/1",
+          "venue": "binance-spot"
+        }
+      ],
+      "source_build_identity": "myrmeon-core/component-plan-runtime",
+      "state_restore_policy": "EXACT_OR_REWARM",
+      "state_schema_version": "myrmeon-plan-state/1",
+      "strategy_id": "example-paper",
+      "strategy_version": "v1",
+      "warmup_requirements": 0
+    },
+    "program": {
+      "rules": [
+        {
+          "action": {
+            "kind": "TARGET_POSITION_IOC",
+            "price_offset_bps": 0,
+            "quantity": {
+              "kind": "CONST",
+              "value": "1"
+            }
+          },
+          "id": "target-one",
+          "when": {
+            "kind": "COMPARE",
+            "left": {
+              "kind": "BASE_FREE"
+            },
+            "op": "EQ",
+            "right": {
+              "kind": "CONST",
+              "value": "0"
+            }
+          }
+        }
+      ],
+      "schema": "myrmeon-strategy-ir/1"
+    },
+    "schema": "myrmeon-manifest-validation-request/1"
+  },
+  "artifact_digest": "4eef96cb72c8d8daa6ed383eb320f45fe1774616191a04e13f5c8f9dcb895acc",
+  "authorization_ref_sha256_prefix": "c26873066eb84fe2",
+  "component_versions": [],
+  "control_protocol": "myrmeon-strategy-control/1",
+  "data_authorization": [
+    {
+      "alias": "spot-book",
+      "authorized_scope": "data:controlled:read",
+      "channel": "BOOK_DELTA",
+      "instrument": "BTCUSDT",
+      "product": "SPOT",
+      "venue": "binance-spot"
+    }
+  ],
+  "declared_order_deadline_ns": 2000000000,
+  "execution_authorization": {
+    "instrument": "BTCUSDT",
+    "max_order_deadline_ns": 2000000000,
+    "product": "SPOT",
+    "venue": "binance-spot"
+  },
+  "expected_auth_generation": 1,
+  "lifecycle_command_id": "lifecycle:task-16c2ca04609e96ca879cea1f:install",
+  "manifest_digest": "c624e58f47bbe5486195cb0b1c950c79df2312d4aad1b3b9c135aa8dc2f8e3a6",
+  "no_inherited_positions": true,
+  "plan_digest": "4eef96cb72c8d8daa6ed383eb320f45fe1774616191a04e13f5c8f9dcb895acc",
+  "production_execution": false,
+  "request_sha256": "6146c110aab147ea43fe66569680fd2b5e3442168e14779ad736309efd78267a",
+  "schema": "myrmeon-strategy-install-request/1",
+  "state_schema_version": "myrmeon-plan-state/1",
+  "strategy_id": "example-paper",
+  "strategy_version": "v1",
+  "validation_digest": "81e469fdb5df692d3da2495a7f6d3771fcc5735b1bb9387e4f90c88ad4df5ac0"
+}

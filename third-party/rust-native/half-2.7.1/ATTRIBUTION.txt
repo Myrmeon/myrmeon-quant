@@ -1,0 +1,9 @@
+Component: half 2.7.1
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: Kathryn Long <squeeself@gmail.com>
+Source: https://github.com/VoidStarKat/half-rs
+Package: https://crates.io/crates/half/2.7.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

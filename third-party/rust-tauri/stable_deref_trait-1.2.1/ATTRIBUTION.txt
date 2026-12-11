@@ -1,0 +1,9 @@
+Component: stable_deref_trait 1.2.1
+Ecosystem: cargo-tauri-desktop
+License: MIT OR Apache-2.0
+Authors: Robert Grosse <n210241048576@gmail.com>
+Source: https://github.com/storyyeller/stable_deref_trait
+Package: https://crates.io/crates/stable_deref_trait/1.2.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

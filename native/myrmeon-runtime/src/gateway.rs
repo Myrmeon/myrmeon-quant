@@ -1,0 +1,2557 @@
+//! Gateway actual writer: the only place that puts an approved order on the wire.
+//!
+//! The Gateway owns no economic state: it converts a one-shot claim into actual-writer
+//! `TransportFact`s and the Trading Service installs those facts in its single Economic
+//! Core turn. This revision implements the V2.1 directive §16 gateway requirements:
+//!
+//! * **Strategy-tag STOP** (not one global stopped bool). A STOP is a `StopRecord` scoped
+//!   by *target* (whole writer lane **or one real strategy tag**), by *logical session*,
+//!   by *auth generation* and by *writer capability* (the authenticated venue connection
+//!   epoch reported by the transport). `stop_strategy(A)` closes only strategy A: strategy
+//!   B on the same account keeps trading, already-sent requests keep their facts, and
+//!   `UNKNOWN`/fill reports continue to install into the Core. Orders that were already
+//!   handed to the venue before STOP are never "un-sent" by it.
+//! * **No business lock across the network write.** The lane gate mutex is held only for
+//!   the non-blocking final-admission decision (mode, one-shot claim, effective STOP,
+//!   deadline, auth generation, token bucket). The potentially blocking
+//!   `VenueTransport::send_order` runs on the writer thread with no gate mutex held, so a
+//!   slow/hung venue write can never delay `stop`, `resume`, status reads or another
+//!   writer lane. The STOP linearisation point is that final claim: every order dequeued
+//!   *after* STOP observes the stop record and is proved locally-not-sent.
+//! * **Background facts/latency logging.** `WRITER_STARTED`/`HANDED_OFF`/
+//!   `POSSIBLY_SENT`/`PROVEN_NOT_SENT` are still delivered to the Service sink in strictly
+//!   increasing `writer_sequence` order, but the append-only fact log and the latency
+//!   sample log are produced by an independent logger thread through an unbounded,
+//!   non-blocking channel. The order path performs no file I/O; the log backlog
+//!   (`log_backlog()`), written/failed/not-queued counters are observable and no fact is
+//!   silently dropped.
+//! * **Final-write-boundary checks preserved**: one-shot claim, deadline, auth generation,
+//!   per-(account, endpoint) token bucket; `PROVEN_NOT_SENT` with the stable
+//!   `stop-closed`/`deadline`/`auth-generation`/`rate-limit` wire digests for locally
+//!   not sent attempts; `HANDED_OFF` for a returned write; `POSSIBLY_SENT` when the write
+//!   may have failed after handoff (never `PROVEN_NOT_SENT`).
+//! * **Early-report-safe and rejected-keeps-facts**: `WRITER_STARTED` is enqueued to the
+//!   Service after the first positive header write and before the body, so a venue report that races the local return is
+//!   processed after the writer-start install; the post-write outcome fact still installs
+//!   on top of a terminal state (the Core keeps transport facts on terminal orders).
+//!
+//! # Service integration (replaces `GatewayGate` / `GatewayOrder` / `spawn_gateway`)
+//!
+//! ```ignore
+//! // 1. Assembly (once, next to `connect_venue`). `venue_transport` is produced by
+//! //    `adapter::VenueAdapter::transport()`. The writer capability defaults to the
+//! //    transport's capability (endpoint + authenticated venue session); set
+//! //    `config.logical_session` to the service lane's epoch-qualified session identity.
+//! let mut gw_config = gateway::service_writer_config(
+//!     format!("gw-{}-e{epoch}", std::process::id()),
+//!     config.mode,
+//!     config.account.clone(),
+//!     config.venue_addr.clone(),
+//!     config.rate_capacity,
+//!     config.rate_refill_per_second,
+//!     core.auth_generation(),
+//!     management_stopped,
+//!     &config.status_file,
+//! );
+//! gw_config.logical_session = format!("trading-service-{epoch}");
+//! // gw_config.writer_capability stays empty -> adopted from the venue transport.
+//! let gateway = gateway::GatewayWriter::spawn(
+//!     gw_config,
+//!     venue_transport,
+//!     authority.clone(),
+//!     Box::new({
+//!         let tx = tx.clone();
+//!         move |event: gateway::GatewayEvent| match event {
+//!             gateway::GatewayEvent::Fact(fact) => { let _ = tx.send(Event::GatewayFact(fact)); }
+//!             gateway::GatewayEvent::TransportError(detail) => {
+//!                 let _ = tx.send(Event::GatewayError(detail));
+//!             }
+//!         }
+//!     }),
+//! );
+//!
+//! // 2. Lane-wide STOP (existing `handle_stop` call site). `stop()` keeps the trusted
+//! //    in-process signature; the validated control-plane form rejects stale authority.
+//! gateway.stop();
+//! //    Strategy-tag STOP (STOP A must not stop B on the same account):
+//! let authority = gateway.authority(&command.command_id);
+//! gateway.stop_with_authority(
+//!     gateway::StopTarget::strategy(&strategy_id),
+//!     &authority,
+//!     reason,
+//! )?;
+//!
+//! // 3. Recovery: publish the new generation first, then reopen.
+//! gateway.set_auth_generation(core.auth_generation());
+//! gateway.resume();                    // clears every stop record for this lane
+//! gateway.resume_strategy(&strategy_id); // or reopen one strategy only
+//!
+//! // 4. Order handoff (in `handle_proposal`): replaces `gateway_tx.try_send(queued)`.
+//! if !runtime.gateway.submit(order.clone(), queued_mono_ns) {
+//!     runtime.backpressure = true;
+//! }
+//!
+//! // 5. Status: `gateway.sent_count()`, `gateway.is_stopped()`,
+//! //    `gateway.is_strategy_stopped(&strategy)`, `gateway.stop_scope_json()`,
+//! //    `gateway.claimed_count()`, `gateway.in_flight_count()`,
+//! //    `gateway.log_backlog()` / `log_written()` / `log_failures()`.
+//! // 6. Shutdown (end of `run`): `runtime.gateway.shutdown();` (drains the log queue).
+//! ```
+//!
+//! The writer thread is the only sender of `TransportFact`s. Facts are delivered in
+//! strictly increasing `writer_sequence` order, which is what the Core requires.
+
+use crate::market_publication::MarketTicket;
+use crate::protocol;
+use myrmeon_core::cancel::CancelIntent;
+use myrmeon_core::error::{EconError, Result};
+use myrmeon_core::event::{ApprovedOrderRef, TransportFact, TransportKind};
+use myrmeon_core::ids::{Digest, LogicalOrderId, Mode, RiskDomainId, SendAttemptId, StrategyId};
+use myrmeon_core::json::Json;
+use myrmeon_core::risk::TokenBucket;
+use myrmeon_core::time::{AuthorityClock, AuthorityClockHandle, MonoTime};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+
+/// Writer identifier prefix used by the Trading Service (`gw-<pid>`).
+pub const WRITER_ID_PREFIX: &str = "gw";
+
+// ---------------------------------------------------------------------------------------
+// STOP model: strategy tag / logical session / auth generation / writer capability
+// ---------------------------------------------------------------------------------------
+
+/// Why the writer proved that a logical order was never handed to the venue.
+///
+/// These reasons are *locally-not-sent*: no wire bytes exist for the order. They are the
+/// only way the gateway may emit `PROVEN_NOT_SENT`; an order that was actually written is
+/// never "unsent" afterwards, even if the exchange rejects it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSentReason {
+    /// A lane-wide or strategy-tag STOP record blocked the attempt before the claim.
+    StopClosed,
+    /// Reusing a trusted decision key with different content quarantines its owner.
+    DecisionIdentityConflict,
+    /// The final-write-boundary deadline check failed.
+    DeadlineExpired,
+    /// The Parent's absolute authorization for this installed strategy has expired.
+    StrategyAuthorizationExpired,
+    /// The Core's authorization generation advanced after this order was approved.
+    StaleAuthGeneration,
+    /// The per-(account, endpoint) token bucket refused the attempt.
+    RateLimited,
+    /// The order belongs to another execution mode (never claimed by this writer).
+    ModeMismatch,
+    /// The logical order was already claimed by an earlier dequeue (one-shot).
+    DuplicateClaim,
+    /// The exact simulated execution book was not written on this venue connection.
+    MarketNotWritten,
+}
+
+impl NotSentReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotSentReason::StopClosed => "STOP_CLOSED",
+            NotSentReason::DecisionIdentityConflict => "DECISION_IDENTITY_CONFLICT",
+            NotSentReason::DeadlineExpired => "DEADLINE_EXPIRED",
+            NotSentReason::StrategyAuthorizationExpired => "STRATEGY_AUTHORIZATION_EXPIRED",
+            NotSentReason::StaleAuthGeneration => "STALE_AUTH_GENERATION",
+            NotSentReason::RateLimited => "RATE_LIMITED",
+            NotSentReason::ModeMismatch => "MODE_MISMATCH",
+            NotSentReason::DuplicateClaim => "DUPLICATE_CLAIM",
+            NotSentReason::MarketNotWritten => "MARKET_NOT_WRITTEN",
+        }
+    }
+
+    /// Wire digest carried by the locally-not-sent transport fact. Stable values are
+    /// part of the evidence contract (`deadline` and `rate-limit` are unchanged from
+    /// the original `service.rs` writer, `stop-closed` from the task-3 gateway).
+    pub fn wire_digest(self) -> Digest {
+        Digest::of(
+            match self {
+                NotSentReason::StopClosed => b"stop-closed".as_slice(),
+                NotSentReason::DecisionIdentityConflict => b"decision-identity-conflict".as_slice(),
+                NotSentReason::DeadlineExpired => b"deadline".as_slice(),
+                NotSentReason::StrategyAuthorizationExpired => b"strategy-authorization-expired".as_slice(),
+                NotSentReason::StaleAuthGeneration => b"auth-generation".as_slice(),
+                NotSentReason::RateLimited => b"rate-limit".as_slice(),
+                NotSentReason::ModeMismatch => b"mode-mismatch".as_slice(),
+                NotSentReason::DuplicateClaim => b"duplicate-claim".as_slice(),
+                NotSentReason::MarketNotWritten => b"market-not-written".as_slice(),
+            },
+        )
+    }
+}
+
+/// What a management STOP closes.
+///
+/// A STOP is never a bare global boolean: it is a record with a target, and a per-strategy
+/// target closes exactly one real strategy tag. Strategies that share the same account
+/// (and therefore the same writer lane) keep trading.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StopTarget {
+    /// The whole writer lane (all strategies served by this writer).
+    Lane,
+    /// Exactly one real strategy tag (`StrategyId::as_str` of the approved order).
+    Strategy(String),
+}
+
+impl StopTarget {
+    pub fn strategy(strategy: &StrategyId) -> StopTarget {
+        StopTarget::Strategy(strategy.as_str().to_string())
+    }
+
+    pub fn strategy_tag(tag: impl Into<String>) -> StopTarget {
+        StopTarget::Strategy(tag.into())
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StopTarget::Lane => "LANE",
+            StopTarget::Strategy(_) => "STRATEGY",
+        }
+    }
+
+    pub fn strategy_hex(&self) -> Option<&str> {
+        match self {
+            StopTarget::Lane => None,
+            StopTarget::Strategy(tag) => Some(tag.as_str()),
+        }
+    }
+
+    /// True when this target closes orders of `order_strategy`.
+    pub fn matches(&self, order_strategy: &StrategyId) -> bool {
+        match self {
+            StopTarget::Lane => true,
+            StopTarget::Strategy(tag) => tag == order_strategy.as_str(),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("target", Json::str(self.as_str()))
+            .set(
+                "strategy_tag",
+                match self.strategy_hex() {
+                    Some(tag) => Json::str(tag.to_string()),
+                    None => Json::Null,
+                },
+            )
+    }
+}
+
+/// Authority context carried by a management STOP/resume command.
+///
+/// A STOP is accepted only from the live writer session, for the auth generation the Core
+/// is currently authorizing, and addressed to this writer's capability (the authenticated
+/// venue connection epoch). A stale, foreign or superseded STOP is rejected *without*
+/// changing any gate state, so an old command can never close a lane that was re-authorized
+/// by a later generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterAuthority {
+    pub logical_session: String,
+    pub auth_generation: u64,
+    pub writer_capability: String,
+    pub command_id: String,
+}
+
+impl WriterAuthority {
+    pub fn new(
+        logical_session: impl Into<String>,
+        auth_generation: u64,
+        writer_capability: impl Into<String>,
+        command_id: impl Into<String>,
+    ) -> WriterAuthority {
+        WriterAuthority {
+            logical_session: logical_session.into(),
+            auth_generation,
+            writer_capability: writer_capability.into(),
+            command_id: command_id.into(),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("logical_session", Json::str(self.logical_session.clone()))
+            .set("auth_generation", Json::int(self.auth_generation as i64))
+            .set(
+                "writer_capability",
+                Json::str(self.writer_capability.clone()),
+            )
+            .set("command_id", Json::str(self.command_id.clone()))
+    }
+}
+
+/// One recorded stop, part of the gateway's observable gate state (status/evidence).
+///
+/// The record is *scoped*: it blocks only orders whose strategy tag matches the target,
+/// processed by this logical session/writer capability. A lane-wide `resume()` (approved
+/// recovery) clears the records; a generation bump alone never opens the gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopRecord {
+    pub target: StopTarget,
+    pub logical_session: String,
+    pub auth_generation: u64,
+    pub writer_capability: String,
+    pub reason: String,
+    pub command_id: String,
+    pub mono_ns: i64,
+}
+
+impl StopRecord {
+    pub fn to_json(&self) -> Json {
+        let mut value = Json::object()
+            .set("schema", Json::str("myrmeon-gateway-stop/1"))
+            .set("logical_session", Json::str(self.logical_session.clone()))
+            .set("auth_generation", Json::int(self.auth_generation as i64))
+            .set(
+                "writer_capability",
+                Json::str(self.writer_capability.clone()),
+            )
+            .set("reason", Json::str(self.reason.clone()))
+            .set("command_id", Json::str(self.command_id.clone()))
+            .set("mono_ns", Json::int(self.mono_ns));
+        let target = self.target.to_json();
+        value = value
+            .set("target", target.get("target").cloned().unwrap_or(Json::Null))
+            .set(
+                "strategy_tag",
+                target.get("strategy_tag").cloned().unwrap_or(Json::Null),
+            );
+        value
+    }
+
+    /// A record only ever belongs to the lane it was inserted for (defensive re-check so a
+    /// stale/copy-mutated record can never block a different session or capability).
+    pub fn blocks(&self, order: &ApprovedOrderRef, lane: &LaneIdentity) -> bool {
+        self.logical_session == lane.logical_session
+            && self.writer_capability == lane.writer_capability
+            && self.target.matches(&order.strategy_instance)
+    }
+}
+
+/// Typed rejection of a STOP/resume that does not carry this writer's authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopRejected {
+    WriterCapabilityMismatch { expected: String, observed: String },
+    SessionMismatch { expected: String, observed: String },
+    StaleAuthGeneration { current: u64, observed: u64 },
+    EmptyStrategyTag,
+    /// The control command did not present the permission required for this operation.
+    PermissionDenied { expected: String, observed: String },
+    /// The control command named a different risk domain than this writer serves.
+    RiskDomainMismatch { expected: String, observed: String },
+    /// This writer lane has no configured risk-domain identity: scoped control is refused.
+    RiskDomainNotConfigured,
+    /// The strategy tag is not authorized to trade through this lane (fail closed).
+    UnauthorizedStrategy { tag: String },
+}
+
+impl StopRejected {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StopRejected::WriterCapabilityMismatch { .. } => "WRITER_CAPABILITY_MISMATCH",
+            StopRejected::SessionMismatch { .. } => "SESSION_MISMATCH",
+            StopRejected::StaleAuthGeneration { .. } => "STALE_AUTH_GENERATION",
+            StopRejected::EmptyStrategyTag => "EMPTY_STRATEGY_TAG",
+            StopRejected::PermissionDenied { .. } => "PERMISSION_DENIED",
+            StopRejected::RiskDomainMismatch { .. } => "RISK_DOMAIN_MISMATCH",
+            StopRejected::RiskDomainNotConfigured => "RISK_DOMAIN_NOT_CONFIGURED",
+            StopRejected::UnauthorizedStrategy { .. } => "UNAUTHORIZED_STRATEGY",
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        let value = Json::object().set("code", Json::str(self.as_str()));
+        match self {
+            StopRejected::WriterCapabilityMismatch { expected, observed } => value
+                .set("expected", Json::str(expected.clone()))
+                .set("observed", Json::str(observed.clone())),
+            StopRejected::SessionMismatch { expected, observed } => value
+                .set("expected", Json::str(expected.clone()))
+                .set("observed", Json::str(observed.clone())),
+            StopRejected::StaleAuthGeneration { current, observed } => value
+                .set("expected", Json::int(*current as i64))
+                .set("observed", Json::int(*observed as i64)),
+            StopRejected::EmptyStrategyTag => value,
+            StopRejected::PermissionDenied { expected, observed } => value
+                .set("expected", Json::str(expected.clone()))
+                .set("observed", Json::str(observed.clone())),
+            StopRejected::RiskDomainMismatch { expected, observed } => value
+                .set("expected", Json::str(expected.clone()))
+                .set("observed", Json::str(observed.clone())),
+            StopRejected::RiskDomainNotConfigured => value,
+            StopRejected::UnauthorizedStrategy { tag } => {
+                value.set("strategy_tag", Json::str(tag.clone()))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for StopRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StopRejected::WriterCapabilityMismatch { expected, observed } => write!(
+                f,
+                "writer capability mismatch: expected {expected}, got {observed}"
+            ),
+            StopRejected::SessionMismatch { expected, observed } => {
+                write!(f, "logical session mismatch: expected {expected}, got {observed}")
+            }
+            StopRejected::StaleAuthGeneration { current, observed } => write!(
+                f,
+                "stale STOP authority: current auth generation {current}, observed {observed}"
+            ),
+            StopRejected::EmptyStrategyTag => f.write_str("empty strategy tag"),
+            StopRejected::PermissionDenied { expected, observed } => write!(
+                f,
+                "control permission denied: expected {expected}, observed {observed}"
+            ),
+            StopRejected::RiskDomainMismatch { expected, observed } => write!(
+                f,
+                "risk domain mismatch: expected {expected}, observed {observed}"
+            ),
+            StopRejected::RiskDomainNotConfigured => {
+                f.write_str("writer lane has no configured risk-domain identity")
+            }
+            StopRejected::UnauthorizedStrategy { tag } => {
+                write!(f, "strategy {tag} is not authorized to trade through this lane")
+            }
+        }
+    }
+}
+
+/// Identity of the writer lane a stop record belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaneIdentity {
+    logical_session: String,
+    writer_capability: String,
+}
+
+// ---------------------------------------------------------------------------------------
+// I06: control-plane contract (strategy tag + authenticated session + generation +
+// target risk domain + permission) -> durable strategy-scoped revocation
+// ---------------------------------------------------------------------------------------
+
+/// Durable schema of one strategy revocation record.
+pub const STRATEGY_REVOCATION_SCHEMA: &str = "myrmeon-strategy-revocation/1";
+
+/// Permission a control command must present for a scoped writer operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPermission {
+    StopStrategy,
+    StopLane,
+}
+
+impl ControlPermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlPermission::StopStrategy => "STOP_STRATEGY",
+            ControlPermission::StopLane => "STOP_LANE",
+        }
+    }
+
+    pub fn parse(text: &str) -> std::result::Result<ControlPermission, StopRejected> {
+        match text {
+            "STOP_STRATEGY" => Ok(ControlPermission::StopStrategy),
+            "STOP_LANE" => Ok(ControlPermission::StopLane),
+            other => Err(StopRejected::PermissionDenied {
+                expected: "STOP_STRATEGY|STOP_LANE".into(),
+                observed: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// Control-plane-facing strategy STOP request.
+///
+/// The trusted control plane authenticates the session, checks the operator permission
+/// and resolves the *real* target risk domain before this structure is built. The Gateway
+/// then maps `(strategy_tag, authenticated_session, auth_generation, target_risk_domain,
+/// permission)` to an exactly-one-strategy STOP and refuses anything stale, foreign,
+/// mis-scoped or unauthorized without touching gate state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategyStopRequest {
+    pub command_id: String,
+    pub strategy_tag: String,
+    pub authenticated_session: String,
+    pub auth_generation: u64,
+    pub writer_capability: String,
+    pub target_risk_domain: RiskDomainId,
+    pub permission: ControlPermission,
+    pub reason: String,
+}
+
+impl StrategyStopRequest {
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("command_id", Json::str(self.command_id.clone()))
+            .set("strategy_tag", Json::str(self.strategy_tag.clone()))
+            .set(
+                "authenticated_session",
+                Json::str(self.authenticated_session.clone()),
+            )
+            .set("auth_generation", Json::int(self.auth_generation as i64))
+            .set(
+                "writer_capability",
+                Json::str(self.writer_capability.clone()),
+            )
+            .set(
+                "target_risk_domain",
+                Json::str(self.target_risk_domain.as_str()),
+            )
+            .set("permission", Json::str(self.permission.as_str()))
+            .set("reason", Json::str(self.reason.clone()))
+    }
+
+    pub fn from_json(value: &Json) -> Result<StrategyStopRequest> {
+        Ok(StrategyStopRequest {
+            command_id: value.str_field("command_id")?.to_string(),
+            strategy_tag: value.str_field("strategy_tag")?.to_string(),
+            authenticated_session: value.str_field("authenticated_session")?.to_string(),
+            auth_generation: value.int_field("auth_generation")? as u64,
+            writer_capability: value.str_field("writer_capability")?.to_string(),
+            target_risk_domain: RiskDomainId::new(value.str_field("target_risk_domain")?)?,
+            permission: ControlPermission::parse(value.str_field("permission")?)
+                .map_err(|rejected| EconError::InvalidInput(rejected.to_string()))?,
+            reason: value.str_field("reason")?.to_string(),
+        })
+    }
+}
+
+/// Durable revocation record produced by a validated strategy STOP.
+///
+/// The control plane must persist this record (fsync + read-back) **after** the in-memory
+/// send gate is closed and **before** the management ACK is emitted. On restart the record
+/// is re-installed on the new writer session/generation/capability using
+/// [`GatewayWriter::install_durable_revocations`]; the strategy stays revoked while the
+/// rest of the account keeps trading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategyRevocation {
+    pub command_id: String,
+    pub strategy_tag: String,
+    pub risk_domain: RiskDomainId,
+    pub authenticated_session: String,
+    pub auth_generation: u64,
+    pub writer_capability: String,
+    pub writer_id: String,
+    pub reason: String,
+    pub mono_ns: i64,
+}
+
+impl StrategyRevocation {
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("schema", Json::str(STRATEGY_REVOCATION_SCHEMA))
+            .set("command_id", Json::str(self.command_id.clone()))
+            .set("strategy_tag", Json::str(self.strategy_tag.clone()))
+            .set("risk_domain", Json::str(self.risk_domain.as_str()))
+            .set(
+                "authenticated_session",
+                Json::str(self.authenticated_session.clone()),
+            )
+            .set("auth_generation", Json::int(self.auth_generation as i64))
+            .set(
+                "writer_capability",
+                Json::str(self.writer_capability.clone()),
+            )
+            .set("writer_id", Json::str(self.writer_id.clone()))
+            .set("reason", Json::str(self.reason.clone()))
+            .set("mono_ns", Json::int(self.mono_ns))
+    }
+
+    pub fn from_json(value: &Json) -> Result<StrategyRevocation> {
+        if value.str_field("schema")? != STRATEGY_REVOCATION_SCHEMA {
+            return Err(EconError::Unsupported("strategy revocation schema"));
+        }
+        Ok(StrategyRevocation {
+            command_id: value.str_field("command_id")?.to_string(),
+            strategy_tag: value.str_field("strategy_tag")?.to_string(),
+            risk_domain: RiskDomainId::new(value.str_field("risk_domain")?)?,
+            authenticated_session: value.str_field("authenticated_session")?.to_string(),
+            auth_generation: value.int_field("auth_generation")? as u64,
+            writer_capability: value.str_field("writer_capability")?.to_string(),
+            writer_id: value.str_field("writer_id")?.to_string(),
+            reason: value.str_field("reason")?.to_string(),
+            mono_ns: value.int_field("mono_ns")?,
+        })
+    }
+
+    pub fn to_line(&self) -> String {
+        self.to_json().canonical_string()
+    }
+}
+
+/// Result of one validated control-plane strategy STOP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategyStopControlOutcome {
+    pub record: StopRecord,
+    pub revocation: StrategyRevocation,
+}
+
+impl StrategyStopControlOutcome {
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("schema", Json::str("myrmeon-strategy-stop-control/1"))
+            .set("stop_record", self.record.to_json())
+            .set("revocation", self.revocation.to_json())
+    }
+}
+
+/// Append one revocation record durably: append-only line, flush + `sync_all`, then read
+/// the file back and verify the exact line is observable. Returns `Err` on any I/O or
+/// verification failure. The caller keeps the memory gate closed and reports the durable
+/// ACK as DEGRADED (fail closed) when this fails.
+pub fn persist_revocation(
+    path: &Path,
+    revocation: &StrategyRevocation,
+) -> std::result::Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("create dir: {error}"))?;
+    }
+    let line = revocation.to_line();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("open revocation log: {error}"))?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("append revocation: {error}"))?;
+    let readback = std::fs::read_to_string(path)
+        .map_err(|error| format!("read back revocation log: {error}"))?;
+    if !readback.lines().any(|observed| observed == line) {
+        return Err("revocation read-back mismatch".into());
+    }
+    Ok(())
+}
+
+/// Load the append-only revocation log. A missing file is an empty log; a malformed line,
+/// wrong schema or duplicate command is an error so the caller can fail closed (restart
+/// with no trustworthy control state must default to blocked).
+pub fn load_revocations(
+    path: &Path,
+) -> std::result::Result<Vec<StrategyRevocation>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read revocations: {error}")),
+    };
+    let mut records = Vec::new();
+    let mut commands = BTreeSet::new();
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = Json::parse(trimmed)
+            .map_err(|error| format!("revocation line {} is not JSON: {error}", index + 1))?;
+        let record = StrategyRevocation::from_json(&value)
+            .map_err(|error| format!("revocation line {} is invalid: {error}", index + 1))?;
+        if record.strategy_tag.trim().is_empty() {
+            return Err(format!("revocation line {} has an empty strategy tag", index + 1));
+        }
+        if !commands.insert(record.command_id.clone()) {
+            return Err(format!(
+                "revocation line {} repeats command {}",
+                index + 1,
+                record.command_id
+            ));
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+// ---------------------------------------------------------------------------------------
+// I06: writer barrier hooks (verification only)
+// ---------------------------------------------------------------------------------------
+
+/// Observable writer-boundary points an injected barrier can block/inspect.
+///
+/// These hooks exist for verification harnesses (and evidence generation) only; production
+/// writers are spawned without a barrier. They are invoked from the writer thread and never
+/// while the lane-gate mutex is held, so a blocked barrier can never delay STOP, `submit`,
+/// status reads or another writer lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WriterBarrierPoint {
+    /// The order was dequeued; the lane-gate one-shot claim has NOT run yet.
+    ClaimBefore,
+    /// The one-shot claim ran and admitted the attempt to the write path, but the final
+    /// pre-send fence has not run yet and no `WRITER_STARTED` fact exists.
+    ClaimAfterSendBefore,
+    /// The first kernel write returned a positive prefix and WRITER_STARTED was emitted.
+    Sending,
+    /// Candidate is ready, immediately before taking the final syscall fence.
+    BeforeFirstWrite,
+    /// The local write returned and its `HANDED_OFF`/`POSSIBLY_SENT` fact was emitted.
+    HandoffAfter,
+}
+
+impl WriterBarrierPoint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WriterBarrierPoint::ClaimBefore => "CLAIM_BEFORE",
+            WriterBarrierPoint::ClaimAfterSendBefore => "CLAIM_AFTER_SEND_BEFORE",
+            WriterBarrierPoint::Sending => "SENDING",
+            WriterBarrierPoint::BeforeFirstWrite => "BEFORE_FIRST_WRITE",
+            WriterBarrierPoint::HandoffAfter => "HANDOFF_AFTER",
+        }
+    }
+}
+
+/// Test/evidence injection hook at the real writer boundary points.
+pub trait WriterBarrier: Send + Sync {
+    fn reached(&self, point: WriterBarrierPoint, order: &ApprovedOrderRef);
+}
+
+/// One approved order handed to the actual writer.
+#[derive(Debug, Clone)]
+pub struct GatewayOrder {
+    grant: EnqueueGrant,
+    capital_lease: Option<Digest>,
+    cancel: Option<CancelIntent>,
+    market: Option<MarketTicket>,
+    pub order: ApprovedOrderRef,
+    /// Monotonic time stamped by the Service when the order entered the writer queue.
+    /// Used only for the latency sample, never for the deadline decision.
+    pub queued_mono_ns: i64,
+}
+
+/// Events produced by the actual writer thread for the Service's single Core turn.
+#[derive(Debug, Clone)]
+pub enum GatewayEvent {
+    /// Actual-writer transport fact, in strictly increasing `writer_sequence` order.
+    Fact(TransportFact),
+    /// The venue transport is unusable (poisoned/dead). The Service should raise
+    /// backpressure and take the STOP/recovery path; no economic state is mutated here.
+    TransportError(String),
+}
+
+// ---------------------------------------------------------------------------------------
+// I04: typed submit outcome for the trusted Core disposition
+// ---------------------------------------------------------------------------------------
+
+/// Why a bounded writer queue refused an approved order. Both cases prove that the order
+/// never entered the actual send boundary, so the trusted Core may install a local
+/// `PROVEN_NOT_SENT` disposition for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitRefused {
+    /// The bounded FIFO was full: `try_send` refused, nothing was enqueued.
+    QueueFull,
+    /// The writer channel/thread is closed (shutdown or death): nothing was enqueued.
+    WriterClosed,
+}
+
+impl SubmitRefused {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubmitRefused::QueueFull => "QUEUE_FULL",
+            SubmitRefused::WriterClosed => "WRITER_CLOSED",
+        }
+    }
+}
+
+/// Trusted service-facing outcome of one attempt to hand an approved order to the writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitAttemptOutcome {
+    /// The writer FIFO accepted the order: it is now in the legal pending-handoff state.
+    /// Exactly one claim/wire write may follow; the Service must NOT resubmit it.
+    PendingHandoff,
+    /// The order provably never entered the send boundary: install a local
+    /// `PROVEN_NOT_SENT` disposition and seal the identity. Never blind-retry.
+    NeverEnqueued(SubmitRefused),
+    /// The identity was already sealed (finalized locally) by the Service: no wire bytes
+    /// can be produced for it, and no new order identity may be created.
+    Sealed,
+}
+
+impl SubmitAttemptOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubmitAttemptOutcome::PendingHandoff => "PENDING_HANDOFF",
+            SubmitAttemptOutcome::NeverEnqueued(SubmitRefused::QueueFull) => "QUEUE_FULL",
+            SubmitAttemptOutcome::NeverEnqueued(SubmitRefused::WriterClosed) => "WRITER_CLOSED",
+            SubmitAttemptOutcome::Sealed => "SEALED",
+        }
+    }
+}
+
+/// Encloses one nonblocking application write. Transports re-enter on each remaining
+/// fragment and after WouldBlock. Readiness, handshakes and serialization run outside.
+pub type FirstWrite<'a> =
+    dyn FnMut(&mut dyn FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> + 'a;
+
+pub trait VenueTransport: Send + Sync {
+    fn send_order(&self, message: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()>;
+    fn send_cancel(
+        &self,
+        _intent: &CancelIntent,
+        _first: &mut FirstWrite<'_>,
+    ) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Stable diagnostic endpoint, e.g. `tcp://127.0.0.1:51101`.
+    fn endpoint(&self) -> String;
+
+    /// Identity of the writer capability behind this transport: the authenticated venue
+    /// connection/session epoch (not a secret). A management STOP must name this
+    /// capability; a STOP addressed to a superseded capability is rejected. Default
+    /// implementation derives a stable value from the endpoint so simple transports and
+    /// tests need no extra wiring.
+    fn capability(&self) -> String {
+        format!("{}#default", self.endpoint())
+    }
+}
+
+/// Static writer configuration. The rate bucket is scoped by `(account, endpoint)`,
+/// i.e. one bucket per account/IP lane as required for a shared writer fence.
+#[derive(Clone)]
+pub struct GatewayWriterConfig {
+    pub writer_id: String,
+    pub require_simulated_market: bool,
+    pub mode: Mode,
+    /// Account identity of this execution lane (rate-scope key part 1).
+    pub account: String,
+    /// Venue endpoint/IP of this lane (rate-scope key part 2, e.g. `127.0.0.1:51101`).
+    pub endpoint: String,
+    pub rate_capacity: u64,
+    pub rate_refill_per_second: u64,
+    /// Auth generation installed by the Service at start/recovery.
+    pub initial_auth_generation: u64,
+    /// Start with the lane gate closed (durable STOP on disk / restart without restore).
+    pub initial_stopped: bool,
+    pub queue_capacity: usize,
+    /// Epoch-qualified logical session of the trusted service that owns this writer.
+    /// Empty value defaults to `writer_id` (which the Service already qualifies with the
+    /// process epoch). Part of the STOP authority scope.
+    pub logical_session: String,
+    /// Writer capability this writer is authorized for. Empty value adopts
+    /// `VenueTransport::capability()` at spawn (the authenticated venue connection).
+    pub writer_capability: String,
+    /// Append-only actual-writer fact log (canonical JSON lines). Optional.
+    pub fact_log_path: Option<PathBuf>,
+    /// Append-only latency samples (canonical JSON lines). Optional.
+    pub latency_path: Option<PathBuf>,
+    /// Injectable background-log record sink: `(path, canonical_json_line)`. Production
+    /// uses the file appender; tests inject a slow/unavailable sink to prove that logging
+    /// never blocks the order path. The sink runs on the dedicated logger thread only.
+    pub log_writer: Option<Arc<dyn Fn(&Path, &str) + Send + Sync>>,
+    /// Real risk domain this writer lane journals/serves. Required for the scoped
+    /// control-plane STOP contract; `None` refuses domain-scoped control (fail closed).
+    pub risk_domain: Option<RiskDomainId>,
+    /// Strategy tags currently authorized to trade through this lane. The control plane
+    /// registers/updates them from trusted configuration; an empty set refuses every
+    /// strategy-tag STOP (fail closed, never fail-open).
+    pub authorized_strategies: BTreeSet<String>,
+    /// Verification-only writer barrier hook. Production writers leave this `None`.
+    pub test_barrier: Option<Arc<dyn WriterBarrier>>,
+}
+
+impl std::fmt::Debug for GatewayWriterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayWriterConfig")
+            .field("writer_id", &self.writer_id)
+            .field("mode", &self.mode)
+            .field("account", &self.account)
+            .field("endpoint", &self.endpoint)
+            .field("rate_capacity", &self.rate_capacity)
+            .field("rate_refill_per_second", &self.rate_refill_per_second)
+            .field("initial_auth_generation", &self.initial_auth_generation)
+            .field("initial_stopped", &self.initial_stopped)
+            .field("queue_capacity", &self.queue_capacity)
+            .field("logical_session", &self.logical_session)
+            .field("writer_capability", &self.writer_capability)
+            .field("require_simulated_market", &self.require_simulated_market)
+            .field("fact_log_path", &self.fact_log_path)
+            .field("latency_path", &self.latency_path)
+            .field("log_writer", &self.log_writer.is_some())
+            .field("risk_domain", &self.risk_domain)
+            .field("authorized_strategies", &self.authorized_strategies)
+            .field("test_barrier", &self.test_barrier.is_some())
+            .finish()
+    }
+}
+
+impl GatewayWriterConfig {
+    pub fn new(
+        writer_id: impl Into<String>,
+        mode: Mode,
+        account: impl Into<String>,
+        endpoint: impl Into<String>,
+    ) -> GatewayWriterConfig {
+        let writer_id = writer_id.into();
+        GatewayWriterConfig {
+            writer_id: writer_id.clone(),
+            require_simulated_market: false,
+            mode,
+            account: account.into(),
+            endpoint: endpoint.into(),
+            rate_capacity: 50,
+            rate_refill_per_second: 50,
+            initial_auth_generation: 1,
+            initial_stopped: false,
+            queue_capacity: 256,
+            logical_session: writer_id,
+            writer_capability: String::new(),
+            fact_log_path: None,
+            latency_path: None,
+            log_writer: None,
+            risk_domain: None,
+            authorized_strategies: BTreeSet::new(),
+            test_barrier: None,
+        }
+    }
+
+    /// `(account, endpoint)` rate scope key for this writer lane.
+    pub fn rate_scope(&self) -> String {
+        format!("{}@{}", self.account, self.endpoint)
+    }
+
+    /// Builder: exact logical service session the STOP authority must name.
+    pub fn with_logical_session(mut self, logical_session: impl Into<String>) -> GatewayWriterConfig {
+        self.logical_session = logical_session.into();
+        self
+    }
+
+    /// Builder: pin the writer capability (default: adopted from the transport).
+    pub fn with_writer_capability(
+        mut self,
+        writer_capability: impl Into<String>,
+    ) -> GatewayWriterConfig {
+        self.writer_capability = writer_capability.into();
+        self
+    }
+
+    pub fn with_log_paths(mut self, fact_log: PathBuf, latency_log: PathBuf) -> GatewayWriterConfig {
+        self.fact_log_path = Some(fact_log);
+        self.latency_path = Some(latency_log);
+        self
+    }
+
+    /// Builder: bind this lane to the real risk domain its control plane targets.
+    pub fn with_risk_domain(mut self, risk_domain: RiskDomainId) -> GatewayWriterConfig {
+        self.risk_domain = Some(risk_domain);
+        self
+    }
+
+    /// Builder: trusted strategy tags authorized to trade through this lane.
+    pub fn with_authorized_strategies(
+        mut self,
+        strategies: impl IntoIterator<Item = String>,
+    ) -> GatewayWriterConfig {
+        self.authorized_strategies = strategies.into_iter().collect();
+        self
+    }
+
+    /// Builder: verification-only barrier injection.
+    pub fn with_test_barrier(mut self, barrier: Arc<dyn WriterBarrier>) -> GatewayWriterConfig {
+        self.test_barrier = Some(barrier);
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Background logging path (no file I/O on the order path)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct LogCounters {
+    submitted: AtomicU64,
+    written: AtomicU64,
+    failed: AtomicU64,
+    not_queued: AtomicU64,
+}
+
+impl LogCounters {
+    fn pending(&self) -> u64 {
+        let submitted = self.submitted.load(Ordering::Relaxed);
+        let done = self.written.load(Ordering::Relaxed)
+            + self.failed.load(Ordering::Relaxed)
+            + self.not_queued.load(Ordering::Relaxed);
+        submitted.saturating_sub(done)
+    }
+}
+
+struct LogRecord {
+    path: PathBuf,
+    line: String,
+}
+
+/// Non-blocking producer side of the background log. `mpsc::Sender::send` on an unbounded
+/// channel never performs I/O and never blocks; the counters make the backlog observable.
+struct AsyncLogClient {
+    tx: Option<mpsc::Sender<LogRecord>>,
+    counters: Arc<LogCounters>,
+}
+
+impl AsyncLogClient {
+    fn log_line(&self, path: &Path, line: String) {
+        self.counters.submitted.fetch_add(1, Ordering::Relaxed);
+        let Some(tx) = &self.tx else {
+            self.counters.not_queued.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if tx
+            .send(LogRecord {
+                path: path.to_path_buf(),
+                line,
+            })
+            .is_err()
+        {
+            self.counters.not_queued.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Owns the dedicated logger thread. Dropping (`shutdown`) closes the queue and joins the
+/// thread, so a normal service shutdown flushes every queued record.
+struct AsyncLogger {
+    counters: Arc<LogCounters>,
+    tx: Option<mpsc::Sender<LogRecord>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl AsyncLogger {
+    fn spawn(
+        sink: Option<Arc<dyn Fn(&Path, &str) + Send + Sync>>,
+    ) -> AsyncLogger {
+        let (tx, rx) = mpsc::channel::<LogRecord>();
+        let counters = Arc::new(LogCounters::default());
+        let thread_counters = counters.clone();
+        let handle = thread::Builder::new()
+            .name("myrmeon-gateway-log".into())
+            .spawn(move || log_loop(rx, thread_counters, sink));
+        match handle {
+            Ok(join) => AsyncLogger {
+                counters,
+                tx: Some(tx),
+                join: Some(join),
+            },
+            Err(err) => {
+                eprintln!("gateway: cannot start background log thread: {err}");
+                AsyncLogger {
+                    counters,
+                    tx: None,
+                    join: None,
+                }
+            }
+        }
+    }
+
+    fn client(&self) -> AsyncLogClient {
+        AsyncLogClient {
+            tx: self.tx.clone(),
+            counters: self.counters.clone(),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn log_loop(
+    rx: mpsc::Receiver<LogRecord>,
+    counters: Arc<LogCounters>,
+    sink: Option<Arc<dyn Fn(&Path, &str) + Send + Sync>>,
+) {
+    while let Ok(record) = rx.recv() {
+        let ok = match &sink {
+            Some(sink) => {
+                sink(&record.path, &record.line);
+                true
+            }
+            None => append_line(&record.path, &record.line),
+        };
+        if ok {
+            counters.written.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn append_line(path: &Path, line: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                eprintln!("gateway: cannot create log directory {parent:?}: {err}");
+                return false;
+            }
+        }
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(mut file) => writeln!(file, "{line}").is_ok(),
+        Err(err) => {
+            eprintln!("gateway: cannot append log {path:?}: {err}");
+            false
+        }
+    }
+}
+
+fn fact_log_line(
+    fact: &TransportFact,
+    writer_id: &str,
+    account: &str,
+    endpoint: &str,
+) -> String {
+    Json::object()
+        .set("schema", Json::str("myrmeon-gateway-fact-log/1"))
+        .set("writer_id", Json::str(writer_id.to_string()))
+        .set("account", Json::str(account.to_string()))
+        .set("endpoint", Json::str(endpoint.to_string()))
+        .set("fact", fact.to_json())
+        .canonical_string()
+}
+
+fn latency_log_line(
+    order: &ApprovedOrderRef,
+    queued_mono_ns: i64,
+    write_done: &MonoTime,
+    kind: TransportKind,
+    attempt_id: SendAttemptId,
+    writer_id: &str,
+) -> String {
+    Json::object()
+        .set("logical_order_id", Json::str(order.logical_order_id.hex()))
+        .set("client_order_id", Json::str(order.client_order_id.as_str()))
+        .set("queued_mono_ns", Json::int(queued_mono_ns))
+        .set("write_done_mono_ns", Json::int(write_done.ticks_ns))
+        .set(
+            "latency_ns",
+            Json::int(write_done.ticks_ns.saturating_sub(queued_mono_ns)),
+        )
+        .set("kind", Json::str(kind.as_str()))
+        .set("attempt_id", Json::str(attempt_id.hex()))
+        .set("writer_id", Json::str(writer_id.to_string()))
+        .canonical_string()
+}
+
+// ---------------------------------------------------------------------------------------
+// Lane gate: the only shared business state; held only for the non-blocking decision
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Admission {
+    /// Order belongs to another mode: never claimed, never written, no fact.
+    Skip,
+    /// One-shot claim: an earlier dequeue already owns this logical order; no fact.
+    DuplicateClaim,
+    /// Final-boundary verdict: locally not sent, emit `PROVEN_NOT_SENT`.
+    NotSent { reason: NotSentReason, clock: MonoTime },
+    /// Cleared every check; this writer owns the single wire write for this attempt.
+    Send { clock: MonoTime },
+}
+
+/// The lane gate state. STOP records are a *set of scoped records*, never one global bool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EnqueueGrant {
+    lane: u64,
+    strategy: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StrategyLease {
+    approval: Digest,
+    expires_at_ns: i64,
+    expires_mono_ns: i64,
+}
+
+impl StrategyLease {
+    fn expired(&self, wall_ns: i64, mono_ns: i64) -> bool {
+        wall_ns >= self.expires_at_ns || mono_ns >= self.expires_mono_ns
+    }
+}
+
+struct LaneGate {
+    canceled: BTreeSet<SendAttemptId>,
+    lane_grant: u64,
+    strategy_grants: BTreeMap<String,u64>,
+    strategy_leases: BTreeMap<String, StrategyLease>,
+    capital_leases: BTreeMap<StrategyId, Option<StrategyLease>>,
+    capital_risk_blocked: bool,
+    capital_unobserved_attempts: BTreeSet<SendAttemptId>,
+    identity_conflicts: BTreeSet<StrategyId>,
+    stops: Vec<StopRecord>,
+    begun: BTreeSet<LogicalOrderId>,
+    /// I04: logical orders the trusted Service finalized locally (e.g. after a proven
+    /// not-sent disposition). A later handoff attempt for the same identity can never
+    /// produce wire bytes; it is proved locally not sent instead.
+    sealed: BTreeSet<LogicalOrderId>,
+    rate: TokenBucket,
+    /// Attempts between the final claim and their post-write outcome fact. STOP never
+    /// waits for these (the wire write runs without the gate mutex).
+    in_flight: u64,
+    /// Orders that reached the final admission decision (all outcomes, including not-sent).
+    admitted: u64,
+    not_sent: BTreeMap<&'static str, u64>,
+}
+
+impl LaneGate {
+    fn new(config: &GatewayWriterConfig, now_ns: i64) -> LaneGate {
+        LaneGate {
+            canceled: BTreeSet::new(),
+            lane_grant: 0,
+            strategy_grants: BTreeMap::new(),
+            strategy_leases: BTreeMap::new(),
+            capital_leases: BTreeMap::new(),
+            capital_risk_blocked: false,
+            capital_unobserved_attempts: BTreeSet::new(),
+            identity_conflicts: BTreeSet::new(),
+            stops: Vec::new(),
+            begun: BTreeSet::new(),
+            sealed: BTreeSet::new(),
+            rate: TokenBucket::new(
+                config.rate_capacity,
+                config.rate_refill_per_second,
+                now_ns,
+            ),
+            in_flight: 0,
+            admitted: 0,
+            not_sent: BTreeMap::new(),
+        }
+    }
+
+    fn insert_stop(&mut self, record: StopRecord) {
+        // Repeated STOPs for the same scoped target replace the record instead of growing
+        // an unbounded list; the latest reason/generation is the observable state.
+        if let Some(existing) = self.stops.iter_mut().find(|existing| {
+            existing.target == record.target
+                && existing.logical_session == record.logical_session
+                && existing.writer_capability == record.writer_capability
+        }) {
+            *existing = record;
+        } else {
+            self.stops.push(record);
+        }
+    }
+
+    fn grant_for(&self, strategy: &StrategyId) -> EnqueueGrant {
+        EnqueueGrant { lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
+    }
+
+    fn clear_stops(&mut self, lane: &LaneIdentity, target: &StopTarget) -> usize {
+        let before=self.stops.len();
+        self.stops.retain(|record| record.logical_session != lane.logical_session
+            || record.writer_capability != lane.writer_capability || &record.target != target);
+        let cleared=before-self.stops.len();
+        if cleared>0 {
+            let epoch=match target {
+                StopTarget::Lane => &mut self.lane_grant,
+                StopTarget::Strategy(tag) => self.strategy_grants.entry(tag.clone()).or_default(),
+            };
+            *epoch=epoch.checked_add(1).expect("writer grant generation exhausted");
+        }
+        cleared
+    }
+
+    fn is_blocked(&self, order: &ApprovedOrderRef, lane: &LaneIdentity) -> bool {
+        self.stops
+            .iter()
+            .any(|record| record.blocks(order, lane))
+    }
+
+    fn lane_stopped(&self, lane: &LaneIdentity) -> bool {
+        self.stops.iter().any(|record| {
+            record.logical_session == lane.logical_session
+                && record.writer_capability == lane.writer_capability
+                && record.target == StopTarget::Lane
+        })
+    }
+
+    fn strategy_stopped(&self, lane: &LaneIdentity, strategy: &StrategyId) -> bool {
+        self.stops.iter().any(|record| {
+            record.logical_session == lane.logical_session
+                && record.writer_capability == lane.writer_capability
+                && record.target.matches(strategy)
+        })
+    }
+
+    fn lane_records(&self, lane: &LaneIdentity) -> Vec<StopRecord> {
+        let mut records: Vec<StopRecord> = self
+            .stops
+            .iter()
+            .filter(|record| {
+                record.logical_session == lane.logical_session
+                    && record.writer_capability == lane.writer_capability
+            })
+            .cloned()
+            .collect();
+        records.sort_by(|a, b| {
+            a.mono_ns
+                .cmp(&b.mono_ns)
+                .then_with(|| a.target.cmp(&b.target))
+        });
+        records
+    }
+
+    /// The single, non-blocking final-admission decision. Order of checks is the contract:
+    /// sealed -> mode -> one-shot claim -> effective STOP -> deadline -> auth generation ->
+    /// rate.
+    fn decide(
+        &mut self,
+        order: &ApprovedOrderRef,
+        cancel: Option<SendAttemptId>,
+        config: &GatewayWriterConfig,
+        lane: &LaneIdentity,
+        auth_generation: u64,
+        grant: EnqueueGrant,
+        capital_lease: Option<Digest>,
+        clock: MonoTime,
+    ) -> Admission {
+        // A locally finalized identity can never produce wire bytes: prove it not sent
+        // (never hand it to the transport, never create a second identity).
+        if self.sealed.contains(&order.logical_order_id) {
+            *self
+                .not_sent
+                .entry(NotSentReason::DuplicateClaim.as_str())
+                .or_insert(0) += 1;
+            return Admission::NotSent {
+                reason: NotSentReason::DuplicateClaim,
+                clock,
+            };
+        }
+        if order.mode != config.mode {
+            return Admission::Skip;
+        }
+        // One-shot claim: a logical order may begin at most once, ever, on this writer.
+        let new_claim = match cancel {
+            Some(attempt) => self.canceled.insert(attempt),
+            None => self.begun.insert(order.logical_order_id),
+        };
+        if !new_claim {
+            return Admission::DuplicateClaim;
+        }
+        self.admitted += 1;
+        let verdict = if let Some(reason) = self.authority_blocker(order, lane, auth_generation, grant, capital_lease, cancel.is_some(), &clock) {
+            Admission::NotSent { reason, clock }
+        } else if !self.rate.try_acquire(1, clock.ticks_ns) {
+            Admission::NotSent {
+                reason: NotSentReason::RateLimited,
+                clock,
+            }
+        } else {
+            self.in_flight += 1;
+            Admission::Send { clock }
+        };
+        if let Admission::NotSent { reason, .. } = verdict {
+            *self.not_sent.entry(reason.as_str()).or_insert(0) += 1;
+        }
+        verdict
+    }
+
+    fn finish_unsent(&mut self, reason: NotSentReason) {
+        self.finish_write();
+        *self.not_sent.entry(reason.as_str()).or_insert(0) += 1;
+    }
+
+    fn authority_blocker(
+        &self,
+        order: &ApprovedOrderRef,
+        lane: &LaneIdentity,
+        auth_generation: u64,
+        grant: EnqueueGrant,
+        capital_lease: Option<Digest>,
+        cancel: bool,
+        clock: &MonoTime,
+    ) -> Option<NotSentReason> {
+        if self.identity_conflicts.contains(&order.strategy_instance) {
+            Some(NotSentReason::DecisionIdentityConflict)
+        } else if self.grant_for(&order.strategy_instance) != grant || self.is_blocked(order, lane) {
+            Some(NotSentReason::StopClosed)
+        } else if !cancel && !self.capital_lease_matches(&order.strategy_instance, capital_lease, clock.ticks_ns) {
+            Some(NotSentReason::StrategyAuthorizationExpired)
+        } else if self.strategy_leases.get(order.strategy_instance.as_str())
+            .is_some_and(|lease| lease.expired(crate::jsonutil::now_ns(), clock.ticks_ns)) {
+            Some(NotSentReason::StrategyAuthorizationExpired)
+        } else if clock.ticks_ns > order.deadline_mono_ns {
+            Some(NotSentReason::DeadlineExpired)
+        } else if order.auth_generation != auth_generation {
+            Some(NotSentReason::StaleAuthGeneration)
+        } else {
+            None
+        }
+    }
+
+    fn capital_lease_matches(&self, strategy: &StrategyId, expected: Option<Digest>, mono_ns: i64) -> bool {
+        match self.capital_leases.get(strategy) {
+            None => expected.is_none(),
+            Some(Some(lease)) => !self.capital_risk_blocked && self.capital_unobserved_attempts.is_empty()
+                && expected == Some(lease.approval)
+                && !lease.expired(crate::jsonutil::now_ns(), mono_ns),
+            Some(None) => false,
+        }
+    }
+
+    fn seal(&mut self, order: LogicalOrderId) -> bool {
+        self.sealed.insert(order)
+    }
+
+    fn finish_write(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// In-process handle
+// ---------------------------------------------------------------------------------------
+
+/// In-process handle to the Gateway actual writer.
+///
+/// The writer thread owns the wire. Callers only see linearised, scoped gate transitions
+/// (`stop`, `stop_strategy`, `stop_with_authority`, `resume`, `set_auth_generation`) and
+/// the non-blocking `submit`; none of them ever waits for a network write.
+pub struct GatewayWriter {
+    account: String,
+    tx: Option<mpsc::SyncSender<GatewayOrder>>,
+    gate: Arc<Mutex<LaneGate>>,
+    auth_generation: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
+    /// Actual local send starts (post-fence `WRITER_STARTED`), distinct from handoffs.
+    send_started: Arc<AtomicU64>,
+    writer_id: String,
+    logical_session: String,
+    writer_capability: String,
+    risk_domain: Option<RiskDomainId>,
+    authorized_strategies: Arc<Mutex<BTreeSet<String>>>,
+    clock: AuthorityClockHandle,
+    logger: Option<AsyncLogger>,
+    log_counters: Arc<LogCounters>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl GatewayWriter {
+    /// Spawn the single actual-writer thread and its dedicated background logger thread.
+    ///
+    /// `sink` receives every `GatewayEvent` (normally forwarded into the Service event
+    /// loop). `clock` is the Service authority clock: all transport fact timestamps come
+    /// from it, never from the writer thread's wall clock.
+    pub fn spawn(
+        mut config: GatewayWriterConfig,
+        transport: Arc<dyn VenueTransport>,
+        clock: AuthorityClockHandle,
+        sink: Box<dyn Fn(GatewayEvent) + Send>,
+    ) -> GatewayWriter {
+        if config.writer_capability.trim().is_empty() {
+            config.writer_capability = transport.capability();
+        }
+        if config.logical_session.trim().is_empty() {
+            config.logical_session = config.writer_id.clone();
+        }
+        let lane = LaneIdentity {
+            logical_session: config.logical_session.clone(),
+            writer_capability: config.writer_capability.clone(),
+        };
+        let now_ns = clock.now().ticks_ns;
+        let mut gate = LaneGate::new(&config, now_ns);
+        if config.initial_stopped {
+            gate.insert_stop(StopRecord {
+                target: StopTarget::Lane,
+                logical_session: lane.logical_session.clone(),
+                auth_generation: config.initial_auth_generation,
+                writer_capability: lane.writer_capability.clone(),
+                reason: "INITIAL_STOP".into(),
+                command_id: "startup".into(),
+                mono_ns: now_ns,
+            });
+        }
+        let gate = Arc::new(Mutex::new(gate));
+        let (sender, receiver) = mpsc::sync_channel::<GatewayOrder>(config.queue_capacity.max(1));
+        let auth_generation = Arc::new(AtomicU64::new(config.initial_auth_generation));
+        let sent = Arc::new(AtomicU64::new(0));
+        let send_started = Arc::new(AtomicU64::new(0));
+        let writer_id = config.writer_id.clone();
+        let account = config.account.clone();
+        let risk_domain = config.risk_domain.clone();
+        let authorized_strategies = Arc::new(Mutex::new(config.authorized_strategies.clone()));
+
+        let logger = AsyncLogger::spawn(config.log_writer.clone());
+        let log_client = logger.client();
+        let counters = logger.counters.clone();
+
+        let thread_gate = gate.clone();
+        let thread_auth = auth_generation.clone();
+        let thread_sent = sent.clone();
+        let thread_started = send_started.clone();
+        let thread_clock = clock.clone();
+        let join = thread::Builder::new()
+            .name(format!("myrmeon-gateway-{writer_id}"))
+            .spawn(move || {
+                writer_loop(
+                    config,
+                    transport,
+                    thread_clock,
+                    sink,
+                    thread_gate,
+                    thread_auth,
+                    thread_sent,
+                    thread_started,
+                    log_client,
+                    receiver,
+                );
+            })
+            .expect("gateway writer thread");
+
+        GatewayWriter {
+            account,
+            tx: Some(sender),
+            gate,
+            auth_generation,
+            sent,
+            send_started,
+            writer_id,
+            logical_session: lane.logical_session,
+            writer_capability: lane.writer_capability,
+            risk_domain,
+            authorized_strategies,
+            clock,
+            logger: Some(logger),
+            log_counters: counters,
+            join: Some(join),
+        }
+    }
+
+    pub fn writer_id(&self) -> &str {
+        &self.writer_id
+    }
+
+    #[cfg(feature = "polymarket-native")]
+    pub(crate) fn redemption_write_fence(
+        &self, owners: &[StrategyId], generation: u64, deadline_ns: i64,
+    ) -> std::io::Result<impl FnMut(&mut dyn FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> + Send + 'static> {
+        let refuse = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        if owners.is_empty() || owners.iter().any(|owner| !self.strategy_authorized(owner.as_str())) {
+            return Err(refuse());
+        }
+        let lane = LaneIdentity { logical_session: self.logical_session.clone(), writer_capability: self.writer_capability.clone() };
+        let gate = self.gate.clone();
+        let clock = self.clock.clone();
+        let generation_owner = self.auth_generation.clone();
+        let grants = {
+            let state = gate.lock().map_err(|_| refuse())?;
+            if state.lane_stopped(&lane) {
+                return Err(refuse());
+            }
+            owners.iter().map(|owner| (owner.clone(), state.grant_for(owner))).collect::<Vec<_>>()
+        };
+        let mut charged = false;
+        Ok(move |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            let mut state = gate.lock().map_err(|_| refuse())?;
+            let now = clock.now().ticks_ns;
+            if now > deadline_ns || generation_owner.load(Ordering::Acquire) != generation
+                || grants.iter().any(|(owner, grant)|
+                    state.grant_for(owner) != *grant || state.strategy_stopped(&lane, owner)
+                    || state.identity_conflicts.contains(owner)
+                    || state.strategy_leases.get(owner.as_str())
+                        .is_some_and(|lease| lease.expired(crate::jsonutil::now_ns(), now)))
+            {
+                return Err(refuse());
+            }
+            if !charged {
+                if !state.rate.try_acquire(1, now) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                charged = true;
+            }
+            write()
+        })
+    }
+
+    /// Real risk domain this writer lane serves (control-plane STOP scope).
+    pub fn risk_domain(&self) -> Option<&RiskDomainId> {
+        self.risk_domain.as_ref()
+    }
+
+    /// Control plane: register one trusted strategy tag as authorized for this lane. Only
+    /// authorized tags can be the target of a scoped strategy STOP (fail closed).
+    pub fn authorize_strategy(&self, strategy_tag: impl Into<String>) {
+        let tag = strategy_tag.into();
+        if tag.trim().is_empty() {
+            return;
+        }
+        self.authorized_strategies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(tag);
+    }
+
+    /// Whether a tag is currently authorized for this lane.
+    pub fn strategy_authorized(&self, strategy_tag: &str) -> bool {
+        self.authorized_strategies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(strategy_tag)
+    }
+
+    /// Epoch-qualified logical session this writer belongs to (STOP authority scope).
+    pub fn logical_session(&self) -> &str {
+        &self.logical_session
+    }
+
+    /// Writer capability this writer is authorized for (venue connection epoch).
+    pub fn writer_capability(&self) -> &str {
+        &self.writer_capability
+    }
+
+    /// Build the authority context for a management command against this live writer.
+    pub fn authority(&self, command_id: impl Into<String>) -> WriterAuthority {
+        WriterAuthority {
+            logical_session: self.logical_session.clone(),
+            auth_generation: self.auth_generation(),
+            writer_capability: self.writer_capability.clone(),
+            command_id: command_id.into(),
+        }
+    }
+
+    /// Enqueue an approved order. Returns `false` when the bounded queue is full or the
+    /// writer thread is gone: the Service must treat that as backpressure (it then
+    /// rejects new risk instead of dropping the order silently).
+    pub fn submit(&self, order: ApprovedOrderRef, queued_mono_ns: i64) -> bool {
+        let Some(tx) = &self.tx else { return false };
+        tx.try_send(GatewayOrder {
+            cancel: None,
+            market: None,
+            capital_lease: None,
+            grant: self.lock_gate().grant_for(&order.strategy_instance),
+            order,
+            queued_mono_ns,
+        })
+        .is_ok()
+    }
+
+    /// I04: typed submit attempt used by the trusted Service disposition path.
+    ///
+    /// Unlike [`Self::submit`], the caller learns *why* a refusal happened:
+    /// * `PendingHandoff` — the FIFO accepted the order; exactly one legal claim/write may
+    ///   follow and the same identity must not be submitted again.
+    /// * `NeverEnqueued(..)` — the order provably never entered the send boundary; the
+    ///   Service installs a local `PROVEN_NOT_SENT` disposition in the Core and seals the
+    ///   identity (`seal_order`) so no later blind retry can produce wire bytes.
+    /// * `Sealed` — the identity is already locally finalized; no wire bytes are possible.
+    pub fn submit_checked(
+        &self,
+        order: ApprovedOrderRef,
+        queued_mono_ns: i64,
+    ) -> SubmitAttemptOutcome {
+        self.submit_for_market(order, None, queued_mono_ns)
+    }
+
+    pub(crate) fn submit_for_market(
+        &self,
+        order: ApprovedOrderRef,
+        market: Option<MarketTicket>,
+        queued_mono_ns: i64,
+    ) -> SubmitAttemptOutcome {
+        self.submit_with_capital_lease(order, market, queued_mono_ns, None)
+    }
+
+    pub(crate) fn submit_with_capital_lease(
+        &self,
+        order: ApprovedOrderRef,
+        market: Option<MarketTicket>,
+        queued_mono_ns: i64,
+        capital_lease: Option<Digest>,
+    ) -> SubmitAttemptOutcome {
+        if self.is_sealed(&order.logical_order_id) {
+            return SubmitAttemptOutcome::Sealed;
+        }
+        self.enqueue(order, None, market, queued_mono_ns, capital_lease)
+    }
+
+    pub fn submit_cancel(&self, cancel: CancelIntent, queued_mono_ns: i64) -> SubmitAttemptOutcome {
+        if cancel.account().as_str() != self.account
+            || self.risk_domain.as_ref() != Some(&cancel.target().domain)
+            || self.is_sealed(&cancel.target().logical_order_id)
+        {
+            return SubmitAttemptOutcome::Sealed;
+        }
+        self.enqueue(cancel.target().clone(), Some(cancel), None, queued_mono_ns, None)
+    }
+
+    fn enqueue(
+        &self,
+        order: ApprovedOrderRef,
+        cancel: Option<CancelIntent>,
+        market: Option<MarketTicket>,
+        queued_mono_ns: i64,
+        capital_lease: Option<Digest>,
+    ) -> SubmitAttemptOutcome {
+        let kind = match &self.tx {
+            None => return SubmitAttemptOutcome::NeverEnqueued(SubmitRefused::WriterClosed),
+            Some(tx) => tx.try_send(GatewayOrder {
+                cancel,
+                market,
+                capital_lease,
+                grant: self.lock_gate().grant_for(&order.strategy_instance),
+                order,
+                queued_mono_ns,
+            }),
+        };
+        match kind {
+            Ok(()) => SubmitAttemptOutcome::PendingHandoff,
+            Err(mpsc::TrySendError::Full(_)) => {
+                SubmitAttemptOutcome::NeverEnqueued(SubmitRefused::QueueFull)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                SubmitAttemptOutcome::NeverEnqueued(SubmitRefused::WriterClosed)
+            }
+        }
+    }
+
+    /// Seal a logical order identity after the Core proved it locally not sent. Any later
+    /// handoff attempt of the same identity is answered with `PROVEN_NOT_SENT` and never
+    /// reaches the transport. Returns `true` when this call newly sealed the identity.
+    pub fn seal_order(&self, order: LogicalOrderId) -> bool {
+        self.lock_gate().seal(order)
+    }
+
+    pub fn is_sealed(&self, order: &LogicalOrderId) -> bool {
+        self.lock_gate().sealed.contains(order)
+    }
+
+    /// Actual local send starts (post-fence `WRITER_STARTED`), distinct from handoffs.
+    pub fn send_started_count(&self) -> u64 {
+        self.send_started.load(Ordering::Relaxed)
+    }
+
+    fn lock_gate(&self) -> std::sync::MutexGuard<'_, LaneGate> {
+        // Recovery of a poisoned mutex would be wrong for the writer thread, but control
+        // reads must remain available: the data is still structurally valid.
+        self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Preserve the Core's quarantine through normal STOP, resume and lease transitions.
+    pub(crate) fn fence_identity_conflict(&self, strategy: &StrategyId) {
+        self.lock_gate().identity_conflicts.insert(strategy.clone());
+    }
+
+    pub(crate) fn identity_conflicted(&self, strategy: &StrategyId) -> bool {
+        self.lock_gate().identity_conflicts.contains(strategy)
+    }
+
+    /// Bind an installation once. An idempotent activation cannot extend its deadline.
+    pub(crate) fn bind_strategy_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64) {
+        let mut gate = self.lock_gate();
+        let tag = strategy.as_str();
+        if gate.strategy_leases.get(tag).is_some_and(|lease| lease.approval == approval) {
+            return;
+        }
+        let mono = self.clock.now().ticks_ns;
+        let remaining = expires_at_ns.saturating_sub(crate::jsonutil::now_ns()).max(0);
+        gate.strategy_leases.insert(tag.to_owned(), StrategyLease {
+            approval, expires_at_ns, expires_mono_ns: mono.saturating_add(remaining),
+        });
+        let revision = gate.strategy_grants.entry(tag.to_owned()).or_default();
+        *revision = revision.checked_add(1).expect("writer grant generation exhausted");
+    }
+
+    pub(crate) fn strategy_lease_active(&self, strategy: &StrategyId) -> bool {
+        self.lock_gate().strategy_leases.get(strategy.as_str())
+            .is_some_and(|lease| !lease.expired(crate::jsonutil::now_ns(), self.clock.now().ticks_ns))
+    }
+
+    pub(crate) fn close_capital_lease(&self, strategy: &StrategyId) {
+        self.lock_gate().capital_leases.insert(strategy.clone(), None);
+    }
+
+    pub(crate) fn set_capital_risk_blocked(&self, blocked: bool) {
+        self.lock_gate().capital_risk_blocked = blocked;
+    }
+
+    pub(crate) fn record_capital_attempt_observed(&self, attempt: SendAttemptId) {
+        self.lock_gate().capital_unobserved_attempts.remove(&attempt);
+    }
+
+    pub(crate) fn bind_capital_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64, scope_deadline: Option<std::time::Instant>) {
+        let mut gate = self.lock_gate();
+        if gate.capital_leases.get(strategy).and_then(Option::as_ref)
+            .is_some_and(|lease| lease.approval == approval && lease.expires_at_ns == expires_at_ns) {
+            return;
+        }
+        let mono = self.clock.now().ticks_ns;
+        let mut remaining = expires_at_ns.saturating_sub(crate::jsonutil::now_ns()).max(0);
+        if let Some(deadline) = scope_deadline {
+            let scope_remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_nanos().min(i64::MAX as u128) as i64;
+            remaining = remaining.min(scope_remaining);
+        }
+        gate.capital_leases.insert(strategy.clone(), Some(StrategyLease {
+            approval,
+            expires_at_ns,
+            expires_mono_ns: mono.saturating_add(remaining),
+        }));
+    }
+
+    fn lane(&self) -> LaneIdentity {
+        LaneIdentity {
+            logical_session: self.logical_session.clone(),
+            writer_capability: self.writer_capability.clone(),
+        }
+    }
+
+    fn record_stop(
+        &self,
+        target: StopTarget,
+        authority: &WriterAuthority,
+        reason: &str,
+    ) -> StopRecord {
+        let mut gate = self.lock_gate();
+        self.record_stop_locked(&mut gate, target, authority, reason)
+    }
+
+    fn record_stop_locked(
+        &self,
+        gate: &mut LaneGate,
+        target: StopTarget,
+        authority: &WriterAuthority,
+        reason: &str,
+    ) -> StopRecord {
+        let record = StopRecord {
+            target,
+            logical_session: authority.logical_session.clone(),
+            auth_generation: authority.auth_generation,
+            writer_capability: authority.writer_capability.clone(),
+            reason: reason.to_string(),
+            command_id: authority.command_id.clone(),
+            mono_ns: self.clock.now().ticks_ns,
+        };
+        gate.insert_stop(record.clone());
+        record
+    }
+
+    /// Lane-wide STOP (trusted in-process path; the caller already owns the service lane).
+    ///
+    /// This is the only STOP entry point the legacy Service needs: it records a lane-wide
+    /// stop for the current logical session/auth-generation/writer capability and returns
+    /// immediately. An in-flight network write is never awaited (it keeps its
+    /// `HANDED_OFF`/`POSSIBLY_SENT` outcome); every order dequeued afterwards is proved
+    /// locally-not-sent.
+    pub fn stop(&self) {
+        let authority = self.authority("in-process-stop");
+        self.record_stop(StopTarget::Lane, &authority, "MANAGEMENT_STOP");
+    }
+
+    /// Strategy-tag STOP: closes exactly one real strategy on this account/lane.
+    ///
+    /// Other strategies sharing the same writer keep trading. Returns the scoped record
+    /// for status/evidence.
+    pub fn stop_strategy(&self, strategy: &StrategyId, reason: &str) -> StopRecord {
+        let authority = self.authority("in-process-stop-strategy");
+        self.record_stop(StopTarget::strategy(strategy), &authority, reason)
+    }
+
+    /// Validate and apply a stop record scoped by strategy tag/lane, logical session,
+    /// auth generation and writer capability. A stale/foreign command is rejected without
+    /// touching the gate.
+    pub fn stop_with_authority(
+        &self,
+        target: StopTarget,
+        authority: &WriterAuthority,
+        reason: &str,
+    ) -> std::result::Result<StopRecord, StopRejected> {
+        let mut gate = self.lock_gate();
+        self.validate_authority(authority)?;
+        if let StopTarget::Strategy(tag) = &target {
+            if tag.trim().is_empty() {
+                return Err(StopRejected::EmptyStrategyTag);
+            }
+        }
+        Ok(self.record_stop_locked(&mut gate, target, authority, reason))
+    }
+
+    /// I06 control-plane contract: map (strategy tag, authenticated session, auth
+    /// generation, target risk domain, permission) to exactly-one-strategy STOP.
+    ///
+    /// Validation runs before any gate mutation, so a wrong tag, a foreign/stale session or
+    /// generation, a different risk domain or a missing permission cannot clear or weaken
+    /// an existing revocation. On success the in-memory gate is closed first and the
+    /// durable [`StrategyRevocation`] record is returned for the control plane to persist
+    /// (fsync + read-back) before it emits the management ACK.
+    pub fn stop_strategy_control(
+        &self,
+        request: &StrategyStopRequest,
+    ) -> std::result::Result<StrategyStopControlOutcome, StopRejected> {
+        if request.permission != ControlPermission::StopStrategy {
+            return Err(StopRejected::PermissionDenied {
+                expected: ControlPermission::StopStrategy.as_str().to_string(),
+                observed: request.permission.as_str().to_string(),
+            });
+        }
+        let tag = request.strategy_tag.trim();
+        if tag.is_empty() {
+            return Err(StopRejected::EmptyStrategyTag);
+        }
+        let configured_domain = self
+            .risk_domain
+            .as_ref()
+            .ok_or(StopRejected::RiskDomainNotConfigured)?;
+        if configured_domain != &request.target_risk_domain {
+            return Err(StopRejected::RiskDomainMismatch {
+                expected: configured_domain.as_str().to_string(),
+                observed: request.target_risk_domain.as_str().to_string(),
+            });
+        }
+        if !self.strategy_authorized(tag) {
+            return Err(StopRejected::UnauthorizedStrategy {
+                tag: tag.to_string(),
+            });
+        }
+        let authority = WriterAuthority {
+            logical_session: request.authenticated_session.clone(),
+            auth_generation: request.auth_generation,
+            writer_capability: request.writer_capability.clone(),
+            command_id: request.command_id.clone(),
+        };
+        let mut gate = self.lock_gate();
+        self.validate_authority(&authority)?;
+        let record = self.record_stop_locked(
+            &mut gate,
+            StopTarget::strategy_tag(tag),
+            &authority,
+            &request.reason,
+        );
+        let revocation = StrategyRevocation {
+            command_id: request.command_id.clone(),
+            strategy_tag: tag.to_string(),
+            risk_domain: request.target_risk_domain.clone(),
+            authenticated_session: request.authenticated_session.clone(),
+            auth_generation: request.auth_generation,
+            writer_capability: record.writer_capability.clone(),
+            writer_id: self.writer_id.clone(),
+            reason: request.reason.clone(),
+            mono_ns: record.mono_ns,
+        };
+        Ok(StrategyStopControlOutcome { record, revocation })
+    }
+
+    /// Re-install durable strategy revocations on a restarted writer.
+    ///
+    /// Historical revocations are facts: they are re-applied to the **current** lane
+    /// identity/generation (a restart changes the venue connection epoch and generation),
+    /// so a durable STOP survives restart, generation bumps and configuration updates.
+    /// Records that do not belong to this lane's risk domain are skipped. Returns the
+    /// number of records applied.
+    pub fn install_durable_revocations(&self, revocations: &[StrategyRevocation]) -> usize {
+        self.install_revocations_with_tags(revocations).0
+    }
+
+    pub fn install_revocations_with_tags(&self,revocations:&[StrategyRevocation])->(usize,BTreeSet<String>) {
+        let mut tags=BTreeSet::new();
+        let Some(configured_domain) = self.risk_domain.as_ref() else {
+            return (0,tags);
+        };
+        let lane = self.lane();
+        let now = self.clock.now().ticks_ns;
+        let mut applied = 0;
+        {
+            let mut gate = self.lock_gate();
+            for revocation in revocations {
+                if &revocation.risk_domain != configured_domain {
+                    continue;
+                }
+                let tag = revocation.strategy_tag.trim();
+                if tag.is_empty() {
+                    continue;
+                }
+                gate.insert_stop(StopRecord {
+                    target: StopTarget::strategy_tag(tag),
+                    logical_session: lane.logical_session.clone(),
+                    auth_generation: self.auth_generation(),
+                    writer_capability: lane.writer_capability.clone(),
+                    reason: format!("DURABLE_REVOCATION:{}", revocation.reason),
+                    command_id: revocation.command_id.clone(),
+                    mono_ns: now,
+                });
+                tags.insert(tag.to_string());
+                applied += 1;
+            }
+        }
+        (applied,tags)
+    }
+
+    fn validate_authority(
+        &self,
+        authority: &WriterAuthority,
+    ) -> std::result::Result<(), StopRejected> {
+        if authority.writer_capability != self.writer_capability {
+            return Err(StopRejected::WriterCapabilityMismatch {
+                expected: self.writer_capability.clone(),
+                observed: authority.writer_capability.clone(),
+            });
+        }
+        if authority.logical_session != self.logical_session {
+            return Err(StopRejected::SessionMismatch {
+                expected: self.logical_session.clone(),
+                observed: authority.logical_session.clone(),
+            });
+        }
+        let current = self.auth_generation();
+        if authority.auth_generation != current {
+            return Err(StopRejected::StaleAuthGeneration {
+                current,
+                observed: authority.auth_generation,
+            });
+        }
+        Ok(())
+    }
+
+    /// Re-open the whole lane: clear every stop record of this logical session/writer
+    /// capability. Only the approved recovery path may call this (it must publish the new
+    /// auth generation first).
+    pub fn resume(&self) {
+        self.lock_gate()
+            .clear_stops(&self.lane(), &StopTarget::Lane);
+    }
+
+    /// Re-open exactly one strategy tag, leaving a lane-wide STOP (if any) in force.
+    pub fn resume_strategy(&self, strategy: &StrategyId) -> usize {
+        self.lock_gate()
+            .clear_stops(&self.lane(), &StopTarget::strategy(strategy))
+    }
+
+    /// Validate and clear records for one scoped target (see [`Self::resume`] semantics).
+    pub fn resume_with_authority(
+        &self,
+        target: StopTarget,
+        authority: &WriterAuthority,
+    ) -> std::result::Result<usize, StopRejected> {
+        let mut gate = self.lock_gate();
+        self.validate_authority(authority)?;
+        Ok(gate.clear_stops(&self.lane(), &target))
+    }
+
+    /// Lane-wide gate state (legacy status field `gateway_stopped`). A per-strategy STOP
+    /// does not flip this; see [`Self::is_strategy_stopped`].
+    pub fn is_stopped(&self) -> bool {
+        let lane = self.lane();
+        self.lock_gate().lane_stopped(&lane)
+    }
+
+    /// True when an order of `strategy` is blocked right now (lane STOP or its own stop).
+    pub fn is_strategy_stopped(&self, strategy: &StrategyId) -> bool {
+        let lane = self.lane();
+        self.lock_gate().strategy_stopped(&lane, strategy)
+    }
+
+    /// Scoped STOP records for this lane, oldest first (status / evidence).
+    pub fn stop_records(&self) -> Vec<StopRecord> {
+        let lane = self.lane();
+        self.lock_gate().lane_records(&lane)
+    }
+
+    /// Compact JSON snapshot of the scoped gate state for the Service status/report file.
+    pub fn stop_scope_json(&self) -> Json {
+        let records = self.stop_records();
+        let strategies: Vec<Json> = records
+            .iter()
+            .filter_map(|record| match &record.target {
+                StopTarget::Strategy(tag) => Some(Json::str(tag.clone())),
+                StopTarget::Lane => None,
+            })
+            .collect();
+        Json::object()
+            .set("schema", Json::str("myrmeon-gateway-stop-scope/1"))
+            .set(
+                "lane_stopped",
+                Json::Bool(records.iter().any(|r| r.target == StopTarget::Lane)),
+            )
+            .set("stopped_strategy_tags", Json::array(strategies))
+            .set(
+                "records",
+                Json::array(records.iter().map(StopRecord::to_json).collect()),
+            )
+            .set("writer_id", Json::str(self.writer_id.clone()))
+            .set(
+                "logical_session",
+                Json::str(self.logical_session.clone()),
+            )
+            .set(
+                "writer_capability",
+                Json::str(self.writer_capability.clone()),
+            )
+            .set(
+                "auth_generation",
+                Json::int(self.auth_generation() as i64),
+            )
+            .set("claimed", Json::int(self.claimed_count() as i64))
+            .set("in_flight", Json::int(self.in_flight_count() as i64))
+            .set("sent", Json::int(self.sent_count() as i64))
+            .set(
+                "send_started",
+                Json::int(self.send_started_count() as i64),
+            )
+            .set("log_backlog", Json::int(self.log_backlog() as i64))
+    }
+
+    /// Number of logical orders claimed by this writer (one-shot set size).
+    pub fn claimed_count(&self) -> usize {
+        self.lock_gate().begun.len()
+    }
+
+    /// Attempts whose wire write is still in progress (never awaited by STOP).
+    pub fn in_flight_count(&self) -> u64 {
+        self.lock_gate().in_flight
+    }
+
+    /// Orders that reached the final admission decision (sent + locally-not-sent).
+    pub fn attempted_count(&self) -> u64 {
+        self.lock_gate().admitted
+    }
+
+    /// Locally-not-sent counts by reason (`STOP_CLOSED`, `DEADLINE_EXPIRED`, ...).
+    pub fn not_sent_counts(&self) -> Vec<(String, u64)> {
+        self.lock_gate()
+            .not_sent
+            .iter()
+            .map(|(reason, count)| (reason.to_string(), *count))
+            .collect()
+    }
+
+    /// Publish the Core's current auth generation. The writer compares it with
+    /// `ApprovedOrderRef::auth_generation` at the final write boundary and proves
+    /// stale-authorization orders not sent without touching the wire.
+    pub fn set_auth_generation(&self, generation: u64) {
+        let _gate = self.lock_gate();
+        self.auth_generation.fetch_max(generation, Ordering::AcqRel);
+    }
+
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation.load(Ordering::Acquire)
+    }
+
+    /// Successful `HANDED_OFF` writes since start (Service status `gateway_sent`).
+    pub fn sent_count(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Records queued for the background logger but not yet written (observable backlog).
+    pub fn log_backlog(&self) -> u64 {
+        self.log_counters.pending()
+    }
+
+    /// Log records accepted by the order path since start (facts + latency samples).
+    pub fn log_submitted(&self) -> u64 {
+        self.log_counters.submitted.load(Ordering::Relaxed)
+    }
+
+    /// Log records successfully written by the logger thread.
+    pub fn log_written(&self) -> u64 {
+        self.log_counters.written.load(Ordering::Relaxed)
+    }
+
+    /// Log records whose file append failed (I/O error; the fact itself was still
+    /// delivered to the Core and counted here, never silently lost from the Core path).
+    pub fn log_failures(&self) -> u64 {
+        self.log_counters.failed.load(Ordering::Relaxed)
+    }
+
+    /// Log records the non-blocking producer could not hand to its queue (queue closed).
+    pub fn log_not_queued(&self) -> u64 {
+        self.log_counters.not_queued.load(Ordering::Relaxed)
+    }
+
+    /// Close the queue, drain the writer thread, then drain and join the background logger.
+    /// Idempotent.
+    pub fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+        if let Some(mut logger) = self.logger.take() {
+            logger.shutdown();
+        }
+    }
+}
+
+impl Drop for GatewayWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Writer thread
+// ---------------------------------------------------------------------------------------
+
+struct FactEmitter {
+    writer_id: String,
+    account: String,
+    endpoint: String,
+    sequence: u64,
+    fact_log_path: Option<PathBuf>,
+    latency_path: Option<PathBuf>,
+    log: AsyncLogClient,
+}
+
+impl FactEmitter {
+    fn new(config: &GatewayWriterConfig, log: AsyncLogClient) -> FactEmitter {
+        FactEmitter {
+            writer_id: config.writer_id.clone(),
+            account: config.account.clone(),
+            endpoint: config.endpoint.clone(),
+            sequence: 0,
+            fact_log_path: config.fact_log_path.clone(),
+            latency_path: config.latency_path.clone(),
+            log,
+        }
+    }
+
+    fn emit(
+        &mut self,
+        order: &ApprovedOrderRef,
+        cancel: Option<&CancelIntent>,
+        kind: TransportKind,
+        wire_digest: Digest,
+        clock: MonoTime,
+        sink: &(dyn Fn(GatewayEvent) + Send),
+    ) {
+        self.sequence += 1;
+        let fact = TransportFact {
+            writer_id: self.writer_id.clone(),
+            writer_sequence: self.sequence,
+            attempt_id: cancel.map(CancelIntent::attempt).unwrap_or_else(|| {
+                SendAttemptId::derive(order.logical_order_id, order.auth_generation, 0)
+            }),
+            logical_order_id: order.logical_order_id,
+            kind: match (cancel, kind) {
+                (Some(_), TransportKind::ProvenNotSent) => TransportKind::CancelProvenNotSent,
+                (Some(_), TransportKind::WriterStarted) => TransportKind::CancelWriterStarted,
+                (Some(_), TransportKind::HandedOff) => TransportKind::CancelHandedOff,
+                (Some(_), TransportKind::PossiblySent) => TransportKind::CancelPossiblySent,
+                _ => kind,
+            },
+            wire_digest,
+            clock,
+            causal_ref: None,
+        };
+        // Queue the durable writer trace first (non-blocking; the dedicated logger thread
+        // performs the file I/O), then hand the fact to the Service in sequence order.
+        if let Some(path) = &self.fact_log_path {
+            self.log.log_line(
+                path,
+                fact_log_line(&fact, &self.writer_id, &self.account, &self.endpoint),
+            );
+        }
+        sink(GatewayEvent::Fact(fact));
+    }
+
+    fn latency(
+        &self,
+        order: &ApprovedOrderRef,
+        queued_mono_ns: i64,
+        write_done: &MonoTime,
+        kind: TransportKind,
+        attempt_id: SendAttemptId,
+    ) {
+        if let Some(path) = &self.latency_path {
+            self.log.log_line(
+                path,
+                latency_log_line(order, queued_mono_ns, write_done, kind, attempt_id, &self.writer_id),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn writer_loop(
+    config: GatewayWriterConfig,
+    transport: Arc<dyn VenueTransport>,
+    clock: AuthorityClockHandle,
+    sink: Box<dyn Fn(GatewayEvent) + Send>,
+    gate: Arc<Mutex<LaneGate>>,
+    auth_generation: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
+    send_started: Arc<AtomicU64>,
+    log: AsyncLogClient,
+    receiver: mpsc::Receiver<GatewayOrder>,
+) {
+    let lane = LaneIdentity {
+        logical_session: config.logical_session.clone(),
+        writer_capability: config.writer_capability.clone(),
+    };
+    let barrier = config.test_barrier.clone();
+    let market_session = config
+        .require_simulated_market
+        .then(|| transport.capability());
+    let mut facts = FactEmitter::new(&config, log);
+    while let Ok(queued) = receiver.recv() {
+        let GatewayOrder {
+            cancel,
+            market,
+            grant,
+            capital_lease,
+            order,
+            queued_mono_ns,
+        } = queued;
+        if let Some(barrier) = &barrier {
+            barrier.reached(WriterBarrierPoint::ClaimBefore, &order);
+        }
+        let now = clock.now();
+        // ---- short lane-gate critical section: decision only, no I/O of any kind ----
+        let admission = {
+            let mut gate = match gate.lock() {
+                Ok(gate) => gate,
+                Err(_) => {
+                    sink(GatewayEvent::TransportError(
+                        "gateway gate mutex poisoned".into(),
+                    ));
+                    break;
+                }
+            };
+            let current_generation = auth_generation.load(Ordering::Acquire);
+            gate.decide(
+                &order,
+                cancel.as_ref().map(CancelIntent::attempt),
+                &config,
+                &lane,
+                current_generation,
+                grant,
+                capital_lease,
+                now,
+            )
+        };
+        match admission {
+            Admission::Skip => continue,
+            Admission::DuplicateClaim => continue,
+            Admission::NotSent { reason, clock } => {
+                facts.emit(
+                    &order,
+                    cancel.as_ref(),
+                    TransportKind::ProvenNotSent,
+                    reason.wire_digest(),
+                    clock,
+                    &sink,
+                );
+                continue;
+            }
+            Admission::Send { .. } => {
+                // Verification hook: the one-shot claim ran, but no irrevocable local send
+                // state exists yet (no WRITER_STARTED). A STOP recorded from here on is
+                // still caught by the final pre-send fence below.
+                if let Some(barrier) = &barrier {
+                    barrier.reached(WriterBarrierPoint::ClaimAfterSendBefore, &order);
+                }
+                let attempt =
+                    SendAttemptId::derive(order.logical_order_id, order.auth_generation, 0);
+                let mut message = protocol::approved_venue_order(&order, &attempt.hex());
+                if let (Some(session), None) = (&market_session, &cancel) {
+                    let published = market
+                        .as_ref()
+                        .ok_or(NotSentReason::MarketNotWritten)
+                        .and_then(|ticket| {
+                            ticket.wait(session, &order.instrument, || {
+                                gate.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .authority_blocker(
+                                        &order,
+                                        &lane,
+                                        auth_generation.load(Ordering::Acquire),
+                                        grant,
+                                        capital_lease,
+                                        false,
+                                        &clock.now(),
+                                    )
+                            })?;
+                            Ok(ticket.reference())
+                        });
+                    match published {
+                        Ok(reference) => {
+                            message =
+                                message.set("execution_market_ref", Json::str(reference.hex()));
+                        }
+                        Err(reason) => {
+                            gate.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .finish_unsent(reason);
+                            facts.emit(
+                                &order,
+                                cancel.as_ref(),
+                                TransportKind::ProvenNotSent,
+                                reason.wire_digest(),
+                                clock.now(),
+                                &sink,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let mut denied = None;
+                let mut started = false;
+                let mut first = |try_write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                    if !started {
+                        if let Some(barrier) = &barrier {
+                            barrier.reached(WriterBarrierPoint::BeforeFirstWrite, &order);
+                        }
+                    }
+                    let state = gate
+                        .lock()
+                        .map_err(|_| std::io::Error::other("poisoned writer gate"))?;
+                    let now = clock.now();
+                    if let Some(reason) = state.authority_blocker(
+                        &order,
+                        &lane,
+                        auth_generation.load(Ordering::Acquire),
+                        grant,
+                        capital_lease,
+                        cancel.is_some(),
+                        &now,
+                    ) {
+                        denied = Some(reason);
+                        return Err(std::io::ErrorKind::PermissionDenied.into());
+                    }
+                    // Only the nonblocking syscall is under the lane lock. STOP and a
+                    // positive prefix have an unambiguous order, including on retry.
+                    let n = try_write()?;
+                    drop(state);
+                    if n == 0 {
+                        return Err(std::io::ErrorKind::WriteZero.into());
+                    }
+                    if started { return Ok(n); }
+                    started = true;
+                    if cancel.is_none() {
+                        send_started.fetch_add(1, Ordering::Relaxed);
+                    }
+                    facts.emit(
+                        &order,
+                        cancel.as_ref(),
+                        TransportKind::WriterStarted,
+                        Digest::of(b"writer-start"),
+                        now,
+                        &sink,
+                    );
+                    if let Some(barrier) = &barrier {
+                        barrier.reached(WriterBarrierPoint::Sending, &order);
+                    }
+                    Ok(n)
+                };
+                let write_result = match &cancel {
+                    Some(intent) => transport.send_cancel(intent, &mut first),
+                    None => transport.send_order(&message, &mut first),
+                };
+                let write_done = clock.now();
+                {
+                    let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if started && write_result.is_err() && !state.capital_leases.is_empty() {
+                        state.capital_unobserved_attempts.insert(cancel.as_ref().map_or(attempt, CancelIntent::attempt));
+                    }
+                    match (started, denied) {
+                        (false, Some(reason)) => state.finish_unsent(reason),
+                        _ => state.finish_write(),
+                    }
+                }
+                if !started {
+                    let digest = denied
+                        .map(|reason| reason.wire_digest())
+                        .unwrap_or_else(|| Digest::of(b"transport-zero-prefix"));
+                    facts.emit(
+                        &order,
+                        cancel.as_ref(),
+                        TransportKind::ProvenNotSent,
+                        digest,
+                        write_done,
+                        &sink,
+                    );
+                    continue;
+                }
+                let kind = if write_result.is_ok() {
+                    if cancel.is_none() {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    TransportKind::HandedOff
+                } else {
+                    TransportKind::PossiblySent
+                };
+                if cancel.is_none() {
+                    facts.latency(&order, queued_mono_ns, &write_done, kind, attempt);
+                }
+                let outcome_digest = cancel
+                    .as_ref()
+                    .map(|intent| intent.attempt().0)
+                    .unwrap_or_else(|| Digest::of(message.canonical_string().as_bytes()));
+                facts.emit(
+                    &order,
+                    cancel.as_ref(),
+                    kind,
+                    outcome_digest,
+                    write_done,
+                    &sink,
+                );
+                if let Some(barrier) = &barrier {
+                    barrier.reached(WriterBarrierPoint::HandoffAfter, &order);
+                }
+            }
+        }
+    }
+    // When the Service drops the sender we exit after draining the queue; any order we
+    // never dequeued was never claimed and never written.
+}
+
+#[cfg(test)]
+#[path = "service/capital_gateway_tests.rs"]
+mod capital_gateway_tests;
+
+// ---------------------------------------------------------------------------------------
+// Service helper constructors
+// ---------------------------------------------------------------------------------------
+
+/// Helper for building a writer with the Service's conventional file layout.
+pub fn service_paths(status_file: &Path) -> (PathBuf, PathBuf) {
+    (
+        status_file.with_extension("facts.log"),
+        status_file.with_extension("latency.jsonl"),
+    )
+}
+
+/// Convenience constructor: a `GatewayWriterConfig` for a Service lane.
+pub fn service_writer_config(
+    writer_id: impl Into<String>,
+    mode: Mode,
+    account: impl Into<String>,
+    endpoint: impl Into<String>,
+    rate_capacity: u64,
+    rate_refill_per_second: u64,
+    auth_generation: u64,
+    stopped: bool,
+    status_file: &Path,
+) -> GatewayWriterConfig {
+    let (fact_log_path, latency_path) = service_paths(status_file);
+    let mut config = GatewayWriterConfig::new(writer_id, mode, account, endpoint);
+    config.rate_capacity = rate_capacity;
+    config.rate_refill_per_second = rate_refill_per_second;
+    config.initial_auth_generation = auth_generation;
+    config.initial_stopped = stopped;
+    config.fact_log_path = Some(fact_log_path);
+    config.latency_path = Some(latency_path);
+    config
+}
+
+/// Validate that a config can be used to build a writer.
+pub fn validate_config(config: &GatewayWriterConfig) -> Result<()> {
+    if config.writer_id.trim().is_empty() {
+        return Err(EconError::InvalidInput("gateway writer_id is empty".into()));
+    }
+    if config.queue_capacity == 0 {
+        return Err(EconError::InvalidInput(
+            "gateway queue_capacity must be positive".into(),
+        ));
+    }
+    if config.rate_refill_per_second == 0 && config.rate_capacity > 0 {
+        return Err(EconError::InvalidInput(
+            "gateway token bucket would never refill".into(),
+        ));
+    }
+    Ok(())
+}

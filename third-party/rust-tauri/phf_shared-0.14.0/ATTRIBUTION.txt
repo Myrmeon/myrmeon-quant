@@ -1,0 +1,9 @@
+Component: phf_shared 0.14.0
+Ecosystem: cargo-tauri-desktop
+License: MIT
+Authors: Steven Fackler <sfackler@gmail.com>
+Source: https://github.com/rust-phf/rust-phf
+Package: https://crates.io/crates/phf_shared/0.14.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

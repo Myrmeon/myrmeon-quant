@@ -1,0 +1,8 @@
+Component: webpki-roots 1.0.12
+Ecosystem: cargo-native
+License: CDLA-Permissive-2.0
+Source: https://github.com/rustls/webpki-roots
+Package: https://crates.io/crates/webpki-roots/1.0.12
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

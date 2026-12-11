@@ -1,0 +1,9 @@
+Component: moxcms 0.8.1
+Ecosystem: cargo-tauri-desktop
+License: BSD-3-Clause OR Apache-2.0
+Authors: Radzivon Bartoshyk
+Source: https://github.com/awxkee/moxcms.git
+Package: https://crates.io/crates/moxcms/0.8.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

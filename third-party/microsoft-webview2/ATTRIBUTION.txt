@@ -1,0 +1,10 @@
+Component: Microsoft.WebView2LoaderStatic x64 loader from webview2-com-sys 0.39.1
+Ecosystem: bundled-binary
+License: BSD-3-Clause
+Copyright: Copyright (C) Microsoft Corporation. All rights reserved.
+Authors: Microsoft Corporation
+Source: https://github.com/wravery/webview2-rs
+Package: https://learn.microsoft.com/microsoft-edge/webview2/
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

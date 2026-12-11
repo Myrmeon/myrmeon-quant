@@ -1,0 +1,115 @@
+{
+  "logical_run": "mc-pit",
+  "timeline": "mc-replay-timeline-pit",
+  "mode": "BACKTEST",
+  "include_semantic_trace": true,
+  "strategy": {
+    "id": "mc-pit-visibility",
+    "version": "1.0.0",
+    "component_plan": {
+      "schema": "myrmeon-calculation-plan/1",
+      "plan_id": "mc-pit-visibility",
+      "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "instances": [
+        {
+          "instance_id": "funding",
+          "component_id": "funding_rate",
+          "semantic_version": "1",
+          "parameters": {},
+          "inputs": []
+        }
+      ],
+      "edges": [],
+      "max_nodes": 4,
+      "max_depth": 2
+    },
+    "decision_triggers": ["BOOK_SNAPSHOT"],
+    "authorized_capabilities": ["READ_MARKET", "SPOT_IOC"],
+    "program": {
+      "schema": "myrmeon-strategy-ir/1",
+      "rules": [
+        {
+          "id": "buy-on-positive-funding",
+          "when": {
+            "kind": "AND",
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "funding"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "BASE_FREE"},
+                "op": "EQ",
+                "right": {"kind": "CONST", "value": "0"}
+              }
+            ]
+          },
+          "action": {"kind": "BUY_IOC", "cash_bps": 1000, "price_offset_bps": 5}
+        }
+      ]
+    }
+  },
+  "source_bindings": [
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-book",
+      "venue": "sim-spot",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "BOOK_SNAPSHOT",
+      "schema_version": "synthetic-spot-book/1",
+      "required_fields": ["bids", "asks", "best_bid", "best_ask"],
+      "required_depth": 1,
+      "freshness_ns": 0,
+      "authorized_scope": "data:spot:read"
+    },
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "perp-funding",
+      "venue": "binance-perp",
+      "product": "PERP",
+      "instrument": "BTCUSDT",
+      "channel": "PERP_FUNDING",
+      "schema_version": "usdm-funding-observation/2",
+      "required_fields": ["rate"],
+      "required_depth": 0,
+      "freshness_ns": 60000000000,
+      "authorized_scope": "data:perp:read"
+    }
+  ],
+  "historical_feeds": [
+    {
+      "format": "SYNTHETIC_SPOT_BOOK_JSONL",
+      "path": "../fixtures/pit-spot-visibility.jsonl",
+      "source": "spot-book",
+      "provenance": "mc-replay-pit-visibility/1",
+      "rules_version": "synthetic-rules/1"
+    },
+    {
+      "format": "B13_FUNDING_OBSERVATION_JSONL",
+      "path": "../fixtures/pit-funding-visibility.jsonl",
+      "source": "perp-funding",
+      "provenance": "b13:usdm-funding-observation/2:SYNTHETIC_FIXTURE",
+      "rules_version": "funding-observation/2"
+    }
+  ],
+  "domain": {
+    "domain_id": "mc-replay-pit-domain",
+    "risk_domain": "mc-replay-pit-risk",
+    "venue": "sim-spot",
+    "account": "mc-replay-account",
+    "instrument": "BTCUSDT"
+  },
+  "product": "SPOT",
+  "base": "BTC",
+  "quote": "USDT",
+  "fee_bps": 10,
+  "balances": {"USDT": "10000", "BTC": "0"},
+  "allocations": [{"strategy": "mc-pit-visibility", "asset": "USDT", "amount": "5000"}],
+  "inventory": [],
+  "max_events": 100,
+  "runs": 2
+}

@@ -1,0 +1,27 @@
+[package]
+name = "myrmeon-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "myrmeon_core"
+path = "src/lib.rs"
+
+[features]
+default = []
+candle = ["dep:candle-core", "dep:candle-nn", "dep:serde", "dep:serde_json"]
+candle-cuda = ["candle", "candle-core/cuda", "candle-nn/cuda"]
+
+[dependencies]
+candle-core = { version = "=0.11.1", optional = true, default-features = false }
+candle-nn = { version = "=0.11.1", optional = true, default-features = false }
+serde = { version = "1", optional = true, features = ["derive", "rc"] }
+serde_json = { version = "1", optional = true, features = ["float_roundtrip"] }
+# R08: mature RustCrypto primitives (versions/licenses in native/Cargo.toml and
+# evidence/crypto/). They replace the hand-written SHA-256/HMAC/PBKDF2;
+# the public API and every output byte stay unchanged (tests/crypto_compat.rs).
+sha2 = { workspace = true }
+hmac = { workspace = true }
+pbkdf2 = { workspace = true }

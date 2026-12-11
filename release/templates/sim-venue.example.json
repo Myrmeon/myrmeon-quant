@@ -1,0 +1,8 @@
+{
+  "product":"SPOT","bind":"127.0.0.1:18523",
+  "token":"<same local IPC secret>","boot_file":"<external data directory>/lane/boot",
+  "ready_file":"<external data directory>/lane/sim-ready.json","tape_path":"<external data directory>/lane/sim-tape.jsonl",
+  "timeline":"<matching lane timeline>",
+  "venue":"binance-spot","account":"<synthetic account ID>","instrument":"BTCUSDT","base":"BTC","quote":"USDT",
+  "base_liquidity":"0","quote_liquidity":"0","fee_bps":0
+}

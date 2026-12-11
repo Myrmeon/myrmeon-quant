@@ -1,0 +1,137 @@
+# Exact paths from the committed source.
+AGENTS.md
+RSI-CHARTER.md
+RSI-WORKSPACE.md
+README.md
+README_CN.md
+assets/architecture.svg
+assets/market-data-flow.svg
+assets/myrmeon-logo-dark.svg
+assets/myrmeon-logo.svg
+assets/research-workflow.svg
+assets/01-research-workflow.svg
+assets/01-research-workflow-cn.svg
+assets/02-continuous-improvement.svg
+assets/02-continuous-improvement-cn.svg
+assets/03-capital-management.svg
+assets/03-capital-management-cn.svg
+assets/04-system-architecture.svg
+assets/04-system-architecture-cn.svg
+assets/05-local-performance.svg
+assets/05-local-performance-cn.svg
+mcp/myrmeon_rsi.py
+mcp/skills/myrmeon-context-management/SKILL.md
+mcp/skills/myrmeon-strategy-operations/SKILL.md
+mcp/skills/myrmeon-parent-entry/SKILL.md
+docs/runtime-options.md
+START-HERE.md
+REQUIREMENTS.md
+INSTALL.md
+TROUBLESHOOTING.md
+RELEASE-NOTES.md
+CAPABILITIES.md
+docs/MIGRATION.md
+docs/command-reference.md
+docs/cpu-affinity.md
+docs/credentials.md
+docs/lane-operations.md
+docs/fault-observations.md
+docs/research-parameters.md
+docs/research-workflow.md
+docs/capabilities/Market-data.md
+docs/capabilities/Strategy-and-learning.md
+docs/capabilities/Modes-and-operations.md
+docs/capabilities/Workbench.md
+docs/capabilities/Baseline-evidence.md
+mcp/README.md
+docs/research-rolling.md
+mcp/examples/rolling-spot-flow.json
+mcp/CANDLE.md
+mcp/LIFECYCLE.md
+mcp/POLYMARKET.md
+mcp/requirements.lock.txt
+mcp/myrmeon_mcp_env.py
+mcp/myrmeon_mcp_ledger.py
+mcp/myrmeon_worker_checkpoint.py
+mcp/myrmeon_mcp_lifecycle.py
+mcp/myrmeon_mcp_policy.py
+mcp/myrmeon_mcp_polymarket.py
+mcp/myrmeon_mcp_proc.py
+mcp/myrmeon_mcp_product.py
+mcp/myrmeon_mcp_workbench.py
+mcp/myrmeon_mcp_reports.py
+mcp/myrmeon_mcp_rustbridge.py
+mcp/myrmeon_mcp_schema.py
+mcp/myrmeon_mcp_server.py
+mcp/myrmeon_raw_io.py
+mcp/myrmeon_storage.py
+src/myrmeon/runtime/mcp_server.py
+ui/.streamlit/config.toml
+ui/README.md
+ui/Start-Myrmeon.ps1
+ui/backtest_client.py
+ui/backtest_panel.py
+ui/backtest_setup.py
+ui/candles.py
+ui/dashboard.py
+ui/localization.py
+ui/market_capture.py
+ui/market_capture_panel.py
+ui/observatory_panel.py
+ui/operator_panel.py
+ui/order_events.py
+ui/research_panel.py
+ui/requirements.lock.txt
+ui/run_instances.py
+ui/trade_workbench.py
+ui/workbench_common.py
+ui/workspace_panel.py
+ui/obsidian/__init__.py
+ui/obsidian/layout.css
+ui/obsidian/myrmeon-ant.png
+ui/obsidian/presentation.py
+ui/obsidian/terminal.css
+ui/obsidian/tokens.css
+ui/trade_workbench_assets/workbench.css
+ui/trade_workbench_assets/workbench.js
+# Release-specific assets are mapped to the runtime paths.
+release/templates/research-catalog.json => mcp/research-catalog.json
+release/templates/backtest-presets.json => mcp/backtest-presets.json
+release/templates/storage.example.json => config/storage.example.json
+release/templates/approvals.example.json => config/approvals.example.json
+release/templates/grants.example.json => config/grants.example.json
+release/templates/journal.example.json => config/journal.example.json
+release/templates/control.example.json => config/control.example.json
+release/templates/reader-binance-spot.example.json => config/reader-binance-spot.example.json
+release/templates/service.example.json => config/service.example.json
+release/templates/sim-venue.example.json => config/sim-venue.example.json
+release/templates/supervisor.example.json => config/supervisor.example.json
+release/sql/001-journal.sql => sql/001-journal.sql
+release/runtime/Use-Myrmeon.ps1 => scripts/Use-Myrmeon.ps1
+release/runtime/Prepare-MyrmeonPython.ps1 => scripts/Prepare-MyrmeonPython.ps1
+release/runtime/probe_python_dependencies.py => scripts/probe_python_dependencies.py
+release/runtime/Test-Myrmeon.py => scripts/Test-Myrmeon.py
+release/runtime/Myrmeon.py => scripts/Myrmeon.py
+release/runtime/myrmeon_upgrade.py => scripts/myrmeon_upgrade.py
+release/templates/pg.example.json => config/pg.example.json
+release/templates/paper-spot.lane.json => config/paper-spot.lane.json
+release/templates/controlled-binance-spot.lane.json => config/controlled-binance-spot.lane.json
+release/templates/live-binance-spot.lane.json => config/live-binance-spot.lane.json
+release/templates/live-binance-usdm.lane.json => config/live-binance-usdm.lane.json
+release/templates/live-polymarket.lane.json => config/live-polymarket.lane.json
+release/runtime/Verify-Myrmeon.py => scripts/Verify-Myrmeon.py
+release/runtime/myrmeon_release_fixture.py => scripts/myrmeon_release_fixture.py
+release/templates/paper-install-request.schema.json => interfaces/paper-install-request.schema.json
+release/templates/paper-install-request.example.json => interfaces/paper-install-request.example.json
+mcp/skills/myrmeon-parent/SKILL.md
+mcp/templates/research-report.md
+desktop/bridge/workbench_bridge.py => desktop/bridge/workbench_bridge.py
+release/runtime/Start-Myrmeon-Desktop.ps1 => scripts/Start-Myrmeon-Desktop.ps1
+docs/benchmarks/ema-paper-20261210/summary.json
+docs/benchmarks/ema-paper-20261210/fixed-5ms-orders-88.csv
+docs/benchmarks/ema-paper-20261210/market-fixture.jsonl
+docs/benchmarks/ema-paper-20261210/random-1-5ms-orders-264.csv
+docs/benchmarks/ema-paper-20261210/scored-orders.csv
+docs/benchmarks/ema-paper-20261210.md
+native/myrmeon-runtime/sql/myrmeon-identity-index-1.up.sql => sql/myrmeon-identity-index-1.up.sql
+native/myrmeon-runtime/sql/myrmeon-journal-prefix-1.up.sql => sql/myrmeon-journal-prefix-1.up.sql

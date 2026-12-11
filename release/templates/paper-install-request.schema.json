@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paper strategy install document emitted by MCP for native Control",
+  "type": "object",
+  "properties": {
+    "activate_on_worker_ready": {
+      "type": "boolean"
+    },
+    "approval_ref_sha256_prefix": {
+      "type": "string"
+    },
+    "artifact": {
+      "type": "object"
+    },
+    "artifact_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "authorization_ref_sha256_prefix": {
+      "type": "string"
+    },
+    "component_versions": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "control_protocol": {
+      "const": "myrmeon-strategy-control/1"
+    },
+    "data_authorization": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "declared_order_deadline_ns": {
+      "type": "integer"
+    },
+    "execution_authorization": {
+      "type": "object"
+    },
+    "expected_auth_generation": {
+      "type": "integer"
+    },
+    "lifecycle_command_id": {
+      "type": "string"
+    },
+    "manifest_digest": {
+      "type": "string"
+    },
+    "no_inherited_positions": {
+      "const": true
+    },
+    "plan_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "production_execution": {
+      "const": false
+    },
+    "request_sha256": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "myrmeon-strategy-install-request/1"
+    },
+    "state_schema_version": {
+      "type": "string"
+    },
+    "strategy_id": {
+      "type": "string"
+    },
+    "strategy_version": {
+      "type": "string"
+    },
+    "validation_digest": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "activate_on_worker_ready",
+    "approval_ref_sha256_prefix",
+    "artifact",
+    "artifact_digest",
+    "authorization_ref_sha256_prefix",
+    "component_versions",
+    "control_protocol",
+    "data_authorization",
+    "execution_authorization",
+    "expected_auth_generation",
+    "lifecycle_command_id",
+    "manifest_digest",
+    "no_inherited_positions",
+    "plan_digest",
+    "production_execution",
+    "request_sha256",
+    "schema",
+    "state_schema_version",
+    "strategy_id",
+    "strategy_version",
+    "validation_digest"
+  ]
+}

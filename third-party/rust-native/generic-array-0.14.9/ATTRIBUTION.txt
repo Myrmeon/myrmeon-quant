@@ -1,0 +1,9 @@
+Component: generic-array 0.14.9
+Ecosystem: cargo-native
+License: MIT
+Authors: Bartłomiej Kamiński <fizyk20@gmail.com>; Aaron Trent <novacrazy@gmail.com>
+Source: https://github.com/fizyk20/generic-array.git
+Package: https://crates.io/crates/generic-array/0.14.9
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

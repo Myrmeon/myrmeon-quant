@@ -1,0 +1,95 @@
+[package]
+name = "myrmeon-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "myrmeon_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "myrmeon-trading-service"
+path = "src/bin/myrmeon-trading-service.rs"
+
+[[bin]]
+name = "myrmeon-strategy-worker"
+path = "src/bin/myrmeon-strategy-worker.rs"
+
+[[bin]]
+name = "myrmeon-journal"
+path = "src/bin/myrmeon-journal.rs"
+
+[[bin]]
+name = "myrmeon-sim-venue"
+path = "src/bin/myrmeon-sim-venue.rs"
+
+[[bin]]
+name = "myrmeon-reader"
+path = "src/bin/myrmeon-reader.rs"
+
+[[bin]]
+name = "myrmeon-supervisor"
+path = "src/bin/myrmeon-supervisor.rs"
+
+[[bin]]
+name = "myrmeon-replay"
+path = "src/bin/myrmeon-replay.rs"
+
+[[bin]]
+name = "myrmeon-control"
+path = "src/bin/myrmeon-control.rs"
+
+[features]
+default = []
+candle = ["myrmeon-core/candle"]
+candle-cuda = ["candle", "myrmeon-core/candle-cuda"]
+capital-controlled-fixtures = []
+polymarket-native = ["dep:alloy-primitives", "dep:alloy-sol-types", "dep:alloy-rlp", "dep:k256", "dep:base64"]
+
+[dependencies]
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+# The signer uses the same typed EIP-712 implementation as the venue SDK. Socket
+# ownership and retry decisions stay inside Gateway.
+alloy-primitives = { version = "1", optional = true }
+alloy-rlp = { version = "0.3.17", optional = true }
+alloy-sol-types = { version = "1", optional = true }
+k256 = { version = "0.13.4", features = ["ecdsa"], optional = true }
+base64 = { version = "0.22.1", optional = true }
+getrandom = "0.4.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time"] }
+myrmeon-core = { workspace = true }
+myrmeon-platform = { workspace = true }
+# Real paged copy-on-write market-state ladder (MC-W2/R05): the Reader applies wire
+# book updates to this authoritative state and publishes pinned compact cuts.
+myrmeon-market-state = { path = "../myrmeon-market-state" }
+# R1 I07 (approved addition): mature Rust WS/HTTP/TLS crates for real, read-only Binance
+# public market feeds. tungstenite is the blocking WebSocket client with rustls TLS
+# (webpki-roots trust anchors); ureq is the blocking HTTPS client with rustls. No private
+# keys, no order endpoints, no new service. Exact versions/licenses are recorded in
+# evidence/r1-market/dependencies.md (cargo metadata + Cargo.lock).
+tungstenite = { version = "0.30.0", default-features = false, features = [
+    "handshake",
+    "rustls-tls-webpki-roots",
+] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+# Use the existing TLS and HTTP/1.1 implementations directly so Gateway can fence the
+# first encrypted order byte written to the actual socket. No retrying HTTP client.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+ureq-proto = { version = "0.7.1", features = ["client"] }
+percent-encoding = "2.3.2"
+# Offline historical storage. The row API avoids the Arrow compute dependency tree.
+zstd = "0.13"
+parquet = { version = "=60.2.0", default-features = false, features = ["snap"] }
+# Read a single official Binance CSV directly from its verified ZIP.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zeroize = "1"
+rpassword = "7.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Security", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO"] }
+
+[dev-dependencies]
+socket2 = "0.6.5"

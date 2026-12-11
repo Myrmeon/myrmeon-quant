@@ -1,0 +1,75 @@
+{
+  "schema": "myrmeon-lane/1",
+  "mode": "LIVE_CONTROLLED",
+  "principal": "local-research",
+  "service": {
+    "domain": {
+      "venue": "binance",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "account": "replace-with-vault-account"
+    },
+    "base": "BTC",
+    "quote": "USDT",
+    "fee_bps": 0,
+    "balances": {
+      "BTC": "0",
+      "USDT": "500"
+    },
+    "allocations": [],
+    "inventory": [],
+    "capital": {
+      "policy": "FIXED_CAPITAL",
+      "cap": "500"
+    },
+    "limits": {
+      "min_order_notional": "1",
+      "max_order_notional": "200",
+      "max_in_flight_notional": "400",
+      "max_open_orders": 4,
+      "price_band_bps": 500
+    },
+    "risk_contract_version": "risk/1",
+    "order_deadline_ns": 5000000000,
+    "market_sources": [
+      {
+        "venue": "binance-spot",
+        "product": "SPOT",
+        "instrument": "BTCUSDT",
+        "authorized_scope": "data:controlled:read",
+        "channels": [
+          "BOOK_SNAPSHOT",
+          "BOOK_DELTA",
+          "TRADE",
+          "QUOTE"
+        ]
+      }
+    ],
+    "allow_auto_recovery": false,
+    "venue": {
+      "adapter": "BINANCE_NATIVE_LOOPBACK",
+      "addr": "127.0.0.1:18443",
+      "ca_der": "approved-loopback-peer.der",
+      "credential_ref": "replace-with-vault-account",
+      "credential_revision": 1
+    }
+  },
+  "reader": {
+    "venue": "binance-spot",
+    "product": "SPOT",
+    "instrument": "BTCUSDT",
+    "authorized_scope": "data:controlled:read",
+    "channels": [
+      "BOOK_SNAPSHOT",
+      "BOOK_DELTA",
+      "TRADE",
+      "QUOTE"
+    ],
+    "feed_mode": "wire",
+    "interval_ms": 100,
+    "publish_depth": 2,
+    "wire_protocol": "binance-spot",
+    "fixture": "spot-depth"
+  },
+  "worker_request": null
+}

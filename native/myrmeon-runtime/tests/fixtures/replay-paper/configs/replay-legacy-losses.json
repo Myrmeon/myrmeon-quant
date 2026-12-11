@@ -1,0 +1,109 @@
+{
+  "logical_run": "rp2-legacy-losses",
+  "timeline": "rp2-timeline-legacy",
+  "dataset": "../fixtures/losing-period-dataset.jsonl",
+  "strategy": {
+    "id": "rp2-legacy-ema",
+    "fast_period": 3,
+    "slow_period": 8,
+    "program": {
+      "schema": "myrmeon-strategy-ir/1",
+      "rules": [
+        {
+          "id": "buy-on-cross-up",
+          "when": {
+            "kind": "AND",
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {
+                  "kind": "EMA_FAST"
+                },
+                "op": "GT",
+                "right": {
+                  "kind": "EMA_SLOW"
+                }
+              },
+              {
+                "kind": "COMPARE",
+                "left": {
+                  "kind": "BASE_FREE"
+                },
+                "op": "EQ",
+                "right": {
+                  "kind": "CONST",
+                  "value": "0"
+                }
+              }
+            ]
+          },
+          "action": {
+            "kind": "BUY_IOC",
+            "cash_bps": 2000,
+            "price_offset_bps": 5
+          }
+        },
+        {
+          "id": "sell-on-cross-down",
+          "when": {
+            "kind": "AND",
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {
+                  "kind": "EMA_FAST"
+                },
+                "op": "LT",
+                "right": {
+                  "kind": "EMA_SLOW"
+                }
+              },
+              {
+                "kind": "COMPARE",
+                "left": {
+                  "kind": "BASE_FREE"
+                },
+                "op": "GT",
+                "right": {
+                  "kind": "CONST",
+                  "value": "0"
+                }
+              }
+            ]
+          },
+          "action": {
+            "kind": "SELL_ALL_IOC",
+            "price_offset_bps": 5
+          }
+        }
+      ]
+    }
+  },
+  "domain": {
+    "domain_id": "rp2-legacy-domain",
+    "risk_domain": "rp2-legacy-risk",
+    "venue": "sim",
+    "account": "rp2-legacy-account",
+    "instrument": "BTCUSDT"
+  },
+  "product": "SPOT",
+  "base": "BTC",
+  "quote": "USDT",
+  "fee_bps": 10,
+  "balances": {
+    "USDT": "10000",
+    "BTC": "0"
+  },
+  "allocations": [
+    {
+      "strategy": "rp2-legacy-ema",
+      "asset": "USDT",
+      "amount": "5000"
+    }
+  ],
+  "inventory": [],
+  "send_delay_ns": 2000000,
+  "fill_visibility_ns": 1000000,
+  "max_events": 100000,
+  "runs": 2
+}

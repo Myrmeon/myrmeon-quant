@@ -1,0 +1,9 @@
+Component: unicode-ident 1.0.27
+Ecosystem: cargo-tauri-desktop
+License: (MIT OR Apache-2.0) AND Unicode-3.0
+Authors: David Tolnay <dtolnay@gmail.com>
+Source: https://github.com/dtolnay/unicode-ident
+Package: https://crates.io/crates/unicode-ident/1.0.27
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

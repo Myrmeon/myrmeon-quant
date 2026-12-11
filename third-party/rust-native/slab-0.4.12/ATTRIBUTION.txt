@@ -1,0 +1,9 @@
+Component: slab 0.4.12
+Ecosystem: cargo-native
+License: MIT
+Authors: Carl Lerche <me@carllerche.com>
+Source: https://github.com/tokio-rs/slab
+Package: https://crates.io/crates/slab/0.4.12
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

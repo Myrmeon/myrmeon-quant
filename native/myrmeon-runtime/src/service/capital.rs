@@ -1,0 +1,2448 @@
+//! Service-owned Live capital management projection. All economic state and command
+//! receipts are replayed by Core from the same verified Journal as orders and fills.
+use super::*;
+use crate::credentials::capital_access::Capability;
+use lifecycle::{OfflineWorker, RecoveryPhase};
+use myrmeon_core::capital::{
+    CapitalAction, CapitalCommand, CapitalContract, CapitalContractKind, CapitalReceipt,
+    CapitalSubmission,
+};
+use myrmeon_core::multidomain::StrategyDomainAuthorization;
+use myrmeon_core::strategy::{
+    ExecutionAuthorization, Expr, Operand, Program, RuleAction, StrategyManifest,
+};
+use std::process::Child;
+
+pub(super) struct Owner {
+    addr: String,
+    tx: mpsc::Sender<Event>,
+    venue_funding_verified: bool,
+    usdm_scope: Option<WalletScopeDeadline>,
+    credential_binding: Option<Digest>,
+    verifying: bool,
+    pending_session: Option<u64>,
+    pending_activation: Option<(StrategyId, bool)>,
+    deferred_revoke: Option<Verified>,
+    preflights: BTreeMap<Digest, u64>,
+    next_settlement_poll: Instant,
+    usdm_transport: Option<Arc<crate::binance::BinanceTransport>>,
+    usdm_funding_in_flight: bool,
+    usdm_funding_available: bool,
+    next_usdm_funding_poll: Instant,
+    settlement_after: Option<(u64, String)>,
+    settlement_refusals: BTreeMap<String, (Digest, u64)>,
+    risk_blocked: bool,
+    workers: BTreeMap<StrategyId, Worker>,
+    offline: BTreeMap<StrategyId, OfflineWorker>,
+    pending_sends: BTreeMap<StrategyId, PendingSend>,
+}
+
+struct Worker {
+    lease: Digest,
+    send_lease: Digest,
+    authorization: ExecutionAuthorization,
+    ticket: String,
+    child: Option<Child>,
+    ready: Option<u64>,
+    single: bool,
+    receipt: Option<DecisionReceipt>,
+    restart_release: bool,
+    resume_allowed: bool,
+    ordered: bool,
+    ordered_ready: bool,
+    recovery: Option<OrderedRecovery>,
+    error: Option<&'static str>,
+}
+
+struct OrderedRecovery {
+    phase: RecoveryPhase,
+    started: Instant,
+}
+
+struct PendingSend {
+    order: myrmeon_core::event::ApprovedOrderRef,
+    ticket: Option<MarketTicket>,
+    lease: Digest,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WalletScopeDeadline {
+    at: Instant,
+    utc_ns: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WalletScopeTiming {
+    pub(super) refresh: Duration,
+    pub(super) retry: Duration,
+    pub(super) validity: Duration,
+}
+
+impl WalletScopeTiming {
+    pub(super) fn for_lane(config: &ServiceConfig) -> Self {
+        #[cfg(feature = "capital-controlled-fixtures")]
+        if config.mode == Mode::LiveControlled && config.capital_fixture.is_some()
+            && std::env::var_os("MYRMEON_CAPITAL_FIXTURE_WALLET_TTL").is_some() {
+            return Self { refresh: Duration::from_millis(900), retry: Duration::from_millis(250), validity: Duration::from_secs(3) };
+        }
+        let _ = config;
+        Self { refresh: Duration::from_secs(300), retry: Duration::from_secs(5), validity: Duration::from_secs(360) }
+    }
+
+    pub(super) fn deadline(self) -> WalletScopeDeadline {
+        WalletScopeDeadline {
+            at: Instant::now() + self.validity,
+            utc_ns: jsonutil::now_ns().saturating_add(self.validity.as_nanos() as i64),
+        }
+    }
+}
+
+pub(super) struct Verified {
+    session: u64,
+    principal: String,
+    request: CapitalCommand,
+    preflight: bool,
+    binding: Result<Digest>,
+    capability: Option<Capability>,
+}
+
+impl Owner {
+    pub(super) fn new(
+        addr: String,
+        tx: mpsc::Sender<Event>,
+        venue_funding_verified: bool,
+        usdm_scope: Option<WalletScopeDeadline>,
+        credential_binding: Option<Digest>,
+        usdm_transport: Option<Arc<crate::binance::BinanceTransport>>,
+    ) -> Self {
+        Self {
+            addr,
+            tx,
+            venue_funding_verified,
+            usdm_scope,
+            credential_binding,
+            verifying: false,
+            pending_session: None,
+            pending_activation: None,
+            deferred_revoke: None,
+            risk_blocked: false,
+            preflights: BTreeMap::new(),
+            next_settlement_poll: Instant::now(),
+            usdm_transport,
+            usdm_funding_in_flight: false,
+            usdm_funding_available: false,
+            next_usdm_funding_poll: Instant::now(),
+            settlement_after: None,
+            settlement_refusals: BTreeMap::new(),
+            workers: BTreeMap::new(),
+            offline: BTreeMap::new(),
+            pending_sends: BTreeMap::new(),
+        }
+    }
+}
+
+pub(super) fn owner_credential_binding(config: &ServiceConfig) -> Option<Digest> {
+    #[cfg(feature = "capital-controlled-fixtures")]
+    if config.mode == Mode::LiveControlled {
+        return config.capital_fixture.as_ref().map(|(digest, _)| *digest);
+    }
+    crate::credentials::capital_credential_binding(config).ok()
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        for child in self
+            .workers
+            .values_mut()
+            .filter_map(|worker| worker.child.take())
+        {
+            reap(child);
+        }
+    }
+}
+
+fn reap(mut child: Child) {
+    thread::spawn(move || {
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
+fn invalid(reason: &'static str) -> EconError {
+    EconError::InvalidInput(reason.into())
+}
+
+fn now_ms() -> u64 {
+    (jsonutil::now_ns().max(0) / 1_000_000) as u64
+}
+
+fn result(status: &str) -> Json {
+    protocol::message("CAPITAL_RESULT").set("status", Json::str(status))
+}
+
+fn send_error(rt: &Runtime, sid: u64, error: EconError) {
+    let _ = send_to_id(
+        &rt.sessions,
+        sid,
+        &result("BLOCKED").set("reason", Json::str(error.to_string())),
+    );
+}
+
+fn sends_open(rt: &Runtime) -> bool {
+    rt.economic_restore_complete
+        && !rt.stopped
+        && !rt.core().is_stopped()
+        && !rt.gateway_disconnected
+        && !rt.backpressure
+        && !rt.historical_read_pending
+        && matches!(rt.send_control, "AUTHORIZED" | "SCOPED_RESTART_AUTHORIZED")
+}
+
+fn wallet_scope_valid(owner: &Owner) -> bool {
+    owner.venue_funding_verified && owner.usdm_scope.is_none_or(|scope| Instant::now() < scope.at)
+}
+
+fn close_usd_m_wallet_scope(rt: &mut Runtime, reason: &'static str) {
+    if let Some(owner) = rt.capital_owner.as_mut() {
+        if !owner.venue_funding_verified {
+            return;
+        }
+        owner.venue_funding_verified = false;
+        owner.usdm_scope = None;
+        owner.usdm_funding_available = false;
+    }
+    for contract in rt.core().capital().contracts() {
+        rt.gateway.close_capital_lease(&contract.strategy);
+    }
+    write_fault(rt, rt.faults.observe("GATEWAY", "CAPITAL_USDM_WALLET_BINDING", "BLOCKED", reason));
+}
+
+pub(super) fn usd_m_wallet_scope_checked(
+    rt: &mut Runtime,
+    deadline: WalletScopeDeadline,
+    evidence: std::result::Result<(), crate::binance::CapitalWalletEvidenceError>,
+) {
+    use crate::binance::CapitalWalletEvidenceError::{Contradiction, Unavailable};
+    match evidence {
+        Err(Contradiction(reason)) => close_usd_m_wallet_scope(rt, reason),
+        Err(Unavailable { reason, .. }) => {
+            let retained = rt.capital_owner.as_ref().is_some_and(wallet_scope_valid);
+            rt.diagnostics.append(rt.config.status_file.with_extension("management.log"),
+                &Json::object().set("type", Json::str("CAPITAL_USDM_WALLET_REFRESH_UNAVAILABLE"))
+                    .set("reason", Json::str(reason)).set("prior_scope_still_valid", Json::Bool(retained)));
+        }
+        Ok(()) if Instant::now() < deadline.at => {
+            let Some(owner) = rt.capital_owner.as_mut() else { return; };
+            let reopening = !wallet_scope_valid(owner);
+            if reopening {
+                let mut nonce = [0_u8; 32];
+                if getrandom::fill(&mut nonce).is_err() {
+                    close_usd_m_wallet_scope(rt, "CAPITAL_WORKER_ENTROPY_UNAVAILABLE");
+                    return;
+                }
+                for worker in owner.workers.values_mut() {
+                    worker.send_lease = Digest::of_json(&Json::array(vec![
+                        Json::str(worker.send_lease.hex()), Json::str(myrmeon_core::sha256::hex(&nonce)),
+                    ]));
+                }
+            }
+            owner.usdm_scope = Some(deadline);
+            owner.venue_funding_verified = true;
+            let books: Vec<_> = owner.workers.keys().cloned().collect();
+            for book in books {
+                open_lease(rt, &book);
+            }
+            rt.diagnostics.append(rt.config.status_file.with_extension("management.log"),
+                &Json::object().set("type", Json::str("CAPITAL_USDM_WALLET_QUALIFIED"))
+                    .set("valid_until_ns", Json::int(deadline.utc_ns))
+                    .set("reopened", Json::Bool(reopening)));
+        }
+        Ok(()) => {}
+    }
+    write_status(rt);
+}
+
+fn expire_usd_m_wallet_scope(rt: &mut Runtime) {
+    if rt.capital_owner.as_ref().is_some_and(|owner| owner.usdm_scope.is_some_and(|scope| Instant::now() >= scope.at)) {
+        close_usd_m_wallet_scope(rt, "CAPITAL_USDM_MODE_PROOF_EXPIRED");
+        write_status(rt);
+    }
+}
+
+fn management_ready(rt: &Runtime) -> bool {
+    sends_open(rt)
+        || (rt.economic_restore_complete
+            && rt.send_control == "AWAITING_SEND_GRANT"
+            && !rt.core().is_stopped()
+            && !rt.gateway_disconnected
+            && !rt.backpressure
+            && !rt.historical_read_pending)
+}
+
+fn verified_binding(
+    config: &ServiceConfig,
+    request: &CapitalCommand,
+    raw: &Json,
+) -> Result<Digest> {
+    #[cfg(feature = "capital-controlled-fixtures")]
+    if config.mode == Mode::LiveControlled {
+        let (digest, witness_dir) = config
+            .capital_fixture
+            .as_ref()
+            .ok_or_else(|| invalid("CAPITAL_CONTROLLED_AUTHORITY_REQUIRED"))?;
+        if request.is_operator_command() {
+            if crate::credentials::verify_capital_operator(
+                config,
+                raw.str_field("action")?,
+                &request.command_id,
+                raw,
+            )
+            .is_ok()
+            {
+                return Ok(*digest);
+            }
+            let file = witness_dir.join(format!(
+                "{}.json",
+                Digest::of(request.command_id.as_bytes()).hex()
+            ));
+            let witness = jsonutil::load(&file)?;
+            if witness
+                != Json::object()
+                    .set("lane_digest", Json::str(digest.hex()))
+                    .set("request", raw.clone())
+            {
+                return Err(invalid("CAPITAL_CONTROLLED_AUTHORITY_REQUIRED"));
+            }
+        }
+        return Ok(*digest);
+    }
+    if request.is_operator_command() {
+        return crate::credentials::verify_capital_operator(
+            config,
+            raw.str_field("action")?,
+            &request.command_id,
+            raw,
+        );
+    }
+    crate::credentials::capital_credential_binding(config)
+}
+
+pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
+    if rt.capital_owner.is_none() {
+        send_error(rt, sid, invalid("CAPITAL_MANAGEMENT_UNAVAILABLE"));
+        return true;
+    }
+    let capability = rt
+        .sessions
+        .get(&sid)
+        .and_then(|session| session.capital_capability.clone());
+    let operator = message
+        .get("control_token")
+        .and_then(Json::as_str)
+        .is_some_and(|token| {
+            myrmeon_core::sha256::constant_time_eq(
+                token.as_bytes(),
+                rt.config.control_token.as_bytes(),
+            )
+        });
+    let principal = capability.as_ref().map_or_else(
+        || message.str_field("principal").unwrap_or(""),
+        |cap| cap.principal.as_str(),
+    );
+    let authenticated = if capability.is_some() {
+        message.get("principal").is_none() && message.get("control_token").is_none()
+    } else {
+        operator
+    };
+    if !authenticated
+        || principal.is_empty()
+        || principal.len() > 128
+        || message.str_field("scope") != Ok(rt.config.scope.as_str())
+        || message.str_field("mode") != Ok(rt.config.mode.as_str())
+    {
+        send_error(rt, sid, invalid("CAPITAL_CONTROL_AUTHORITY_REQUIRED"));
+        return true;
+    }
+    let Some(raw) = message.get("request") else {
+        send_error(rt, sid, invalid("CAPITAL_COMMAND_REQUIRED"));
+        return true;
+    };
+    let action = raw.str_field("action");
+    if action == Ok("STATUS") {
+        let reply = query(rt, principal, raw, capability.as_ref());
+        return send_to_id(&rt.sessions, sid, &reply);
+    }
+    let preflight = action == Ok("PREFLIGHT");
+    let Some(raw) = (if preflight {
+        raw.get("command")
+    } else {
+        Some(raw)
+    }) else {
+        send_error(rt, sid, invalid("CAPITAL_COMMAND_REQUIRED"));
+        return true;
+    };
+    let request = match CapitalCommand::from_json(raw) {
+        Ok(request)
+            if !preflight || matches!(&request.action, CapitalAction::ActivateContract { .. }) =>
+        {
+            request
+        }
+        Ok(_) => {
+            send_error(rt, sid, invalid("CAPITAL_PREFLIGHT_CONTRACT_REQUIRED"));
+            return true;
+        }
+        Err(error) => {
+            send_error(rt, sid, error);
+            return true;
+        }
+    };
+    if capability
+        .as_ref()
+        .is_some_and(|cap| !capability_allows(rt, cap, &request))
+    {
+        send_error(rt, sid, invalid("CAPITAL_CAPABILITY_SCOPE_DENIED"));
+        return true;
+    }
+    let owner = rt.capital_owner.as_mut().expect("checked owner");
+    if owner.verifying {
+        send_error(rt, sid, invalid("CAPITAL_VERIFICATION_BUSY"));
+        return true;
+    }
+    owner.verifying = true;
+    let tx = owner.tx.clone();
+    let config = rt.config.clone();
+    let principal = principal.to_owned();
+    let raw = raw.clone();
+    thread::spawn(move || {
+        let binding = verified_binding(&config, &request, &raw).and_then(|binding| {
+            if let CapitalAction::ActivateContract { contract, .. } = &request.action {
+                check_definition(&config, contract)?;
+            }
+            Ok(binding)
+        });
+        let _ = tx.send(Event::CapitalVerified(Verified {
+            session: sid,
+            principal,
+            request,
+            preflight,
+            binding,
+            capability,
+        }));
+    });
+    true
+}
+
+fn has_venue_funding_proof(config: &ServiceConfig) -> bool {
+    match config.product {
+        Product::Spot => {
+            config.binance.is_some()
+                && matches!(
+                    config.spot_fees,
+                    myrmeon_core::event::SpotFeePolicy::Quote
+                        | myrmeon_core::event::SpotFeePolicy::Base
+                )
+        }
+        Product::PredictionClaim => {
+            config.polymarket.is_some()
+                && config.quote == "pUSD"
+                && config.spot_fees == myrmeon_core::event::SpotFeePolicy::Quote
+        }
+        Product::Perpetual => config.binance.is_some(),
+    }
+}
+
+fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Result<()> {
+    if !has_venue_funding_proof(config) {
+        return Err(invalid("CAPITAL_FEE_AND_FUNDING_SCOPE_UNVERIFIED"));
+    }
+    if config
+        .allocations
+        .iter()
+        .any(|(id, _, _)| id == contract.strategy.as_str())
+        || config
+            .single_contract
+            .as_ref()
+            .is_some_and(|single| single.strategy == contract.strategy)
+    {
+        return Err(invalid("CAPITAL_LEGACY_BOOK_AUTHORITY_CONFLICT"));
+    }
+    let doc = contract
+        .definition
+        .as_object()
+        .ok_or_else(|| invalid("CAPITAL_DEFINITION_REQUIRED"))?;
+    if doc.len() != 3
+        || !["instrument", "manifest", "program"]
+            .iter()
+            .all(|key| doc.contains_key(*key))
+        || Digest::of_json(&contract.definition) != contract.config_digest
+    {
+        return Err(invalid("CAPITAL_WORKER_DEFINITION_MISMATCH"));
+    }
+    let instrument = contract.definition.str_field("instrument")?;
+    if instrument != config.instrument && !config.spot_instruments.contains_key(instrument) {
+        return Err(invalid("CAPITAL_EXECUTION_ROUTE_UNAUTHORIZED"));
+    }
+    let manifest_doc = &doc["manifest"];
+    let program_doc = &doc["program"];
+    let manifest = StrategyManifest::from_json(manifest_doc)?;
+    let program = Program::from_json(program_doc)?;
+    if manifest.strategy_id != contract.strategy
+        || manifest.digest() != contract.manifest_digest
+        || !manifest
+            .mode_compat
+            .iter()
+            .any(|mode| mode == config.mode.as_str())
+        || Digest::of_json(program_doc) != contract.program_digest
+        || manifest
+            .order_deadline_ns
+            .is_none_or(|window| window > config.order_deadline_ns)
+    {
+        return Err(invalid("CAPITAL_WORKER_ARTIFACT_MISMATCH"));
+    }
+    let ordered = crate::worker::paper_recovery_policy(&manifest) == "CANDLE_CPU_ASYNC_ADOPTION";
+    if ordered != manifest.requires_managed_ordered_candle() || ordered && !cfg!(feature = "candle") {
+        return Err(invalid("CAPITAL_CANDLE_ORDERED_DEPLOYMENT_REQUIRED"));
+    }
+    if manifest
+        .source_bindings
+        .iter()
+        .any(|binding| authorize_binding_in(&config.market_sources, binding).is_err())
+    {
+        return Err(invalid("CAPITAL_READER_SOURCE_UNAUTHORIZED"));
+    }
+    let validation = myrmeon_core::manifest_validation::validate(
+        &Json::object()
+            .set("manifest", manifest_doc.clone())
+            .set("program", program_doc.clone())
+            .set(
+                "execution_scope",
+                Json::object()
+                    .set("venue", Json::str(&config.venue_name))
+                    .set("product", Json::str(config.product.as_str()))
+                    .set("instrument", Json::str(instrument)),
+            ),
+    );
+    if validation.bool_field("ok") != Ok(true) {
+        return Err(invalid("CAPITAL_NATIVE_MANIFEST_VALIDATION_FAILED"));
+    }
+    if contract.kind == CapitalContractKind::SingleExecution {
+        let [rule] = program.rules.as_slice() else {
+            return Err(invalid("CAPITAL_SINGLE_FIXED_INTENT_REQUIRED"));
+        };
+        let RuleAction::PlaceNative {
+            price,
+            quantity,
+            total_pusd,
+            native_order,
+            ..
+        } = &rule.action
+        else {
+            return Err(invalid("CAPITAL_SINGLE_FIXED_INTENT_REQUIRED"));
+        };
+        if rule.when != Expr::Always
+            || native_order.exchange_order_count() != 1
+            || !price
+                .iter()
+                .chain(quantity)
+                .chain(total_pusd)
+                .all(|operand| matches!(operand, Operand::Const(_)))
+        {
+            return Err(invalid("CAPITAL_SINGLE_FIXED_INTENT_REQUIRED"));
+        }
+    }
+    Ok(())
+}
+
+fn scoped_allocation(rt: &Runtime, cap: &Capability, id: &str) -> bool {
+    cap.permits_allocation(id)
+        && rt.core().capital().allocation(id).is_some_and(|book| {
+            book.task_id == cap.task_id
+                && book
+                    .bound_instrument
+                    .as_ref()
+                    .is_none_or(|instrument| cap.permits_instrument(instrument.as_str()))
+        })
+}
+
+fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -> bool {
+    if request.grant_ref() != &cap.grant
+        || !rt
+            .core()
+            .capital()
+            .grant()
+            .is_some_and(|grant| cap.covers(grant))
+    {
+        return false;
+    }
+    match &request.action {
+        CapitalAction::Allocate {
+            task_id,
+            allocation,
+            ..
+        } => {
+            cap.manage
+                && *task_id == cap.task_id
+                && cap.permits_allocation(&allocation.allocation_id)
+        }
+        CapitalAction::Split {
+            source_allocation_id,
+            allocations,
+            ..
+        } => {
+            cap.manage
+                && scoped_allocation(rt, cap, source_allocation_id)
+                && allocations
+                    .iter()
+                    .all(|book| cap.permits_allocation(&book.allocation_id))
+        }
+        CapitalAction::AddPrincipal { allocation_id, .. }
+        | CapitalAction::SetProfitPolicy { allocation_id, .. }
+        | CapitalAction::SettleProfit { allocation_id, .. } => {
+            cap.manage && scoped_allocation(rt, cap, allocation_id)
+        }
+        CapitalAction::ActivateContract { contract, .. } => {
+            cap.use_contracts
+                && scoped_allocation(rt, cap, &contract.allocation_id)
+                && contract
+                    .definition
+                    .str_field("instrument")
+                    .is_ok_and(|instrument| cap.permits_instrument(instrument))
+        }
+        CapitalAction::Authorize(_) | CapitalAction::Revoke(_) => false,
+    }
+}
+
+fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capability>) -> Json {
+    let capital = rt.core().capital();
+    match rt.core().capital().grant() {
+        Some(grant)
+            if grant.principal == principal
+                && capability
+                    .is_none_or(|cap| cap.covers(grant) && (cap.use_contracts || cap.manage))
+                && request
+                    .get("grant_id")
+                    .is_none_or(|id| id.as_str() == Some(grant.grant_id.as_str()))
+                && request.get("grant_generation").is_none_or(|generation| {
+                    generation.as_i64() == Some(grant.generation as i64)
+                }) => {}
+        Some(_) => return result("BLOCKED").set("reason", Json::str("CAPITAL_PRINCIPAL_MISMATCH")),
+        None => return result("UNBOUND"),
+    }
+    if let Some(execution) = request.get("execution_id").and_then(Json::as_str) {
+        if let Some(contract) = rt
+            .core()
+            .capital()
+            .contracts()
+            .find(|contract| contract.execution_id.as_deref() == Some(execution))
+            .filter(|contract| {
+                capability.is_none_or(|cap| {
+                    cap.use_contracts && scoped_allocation(rt, cap, &contract.allocation_id)
+                })
+            })
+        {
+            let worker = rt
+                .capital_owner
+                .as_ref()
+                .and_then(|owner| owner.workers.get(&contract.strategy))
+                .filter(|worker| worker.lease == lease_id(contract));
+            let receipt = worker
+                .and_then(|worker| worker.receipt.clone())
+                .or_else(|| recovered_single(rt, contract));
+            let state =
+                if let Some(receipt) = &receipt {
+                    if receipt.disposition == Disposition::Accepted
+                        && receipt.accepted_cursor > rt.journal.durable_prefix()
+                    {
+                        "AWAITING_JOURNAL"
+                    } else {
+                        "DECIDED"
+                    }
+                } else if rt.core().pending_capital_receipt().is_some_and(|pending| {
+                    pending.effect.str_field("execution_id") == Ok(execution)
+                }) {
+                    "AWAITING_JOURNAL"
+                } else if rt
+                    .core()
+                    .capital()
+                    .active_contract(&contract.strategy, now_ms())
+                    .is_none()
+                {
+                    "SEND_GATE_CLOSED"
+                } else if rt.capital_owner.as_ref().is_none_or(|owner| !owner.venue_funding_verified) {
+                    "SEND_GATE_CLOSED"
+                } else if worker.is_some_and(|worker| {
+                    worker.ready.is_some() && worker.restart_release && worker.resume_allowed
+                }) && sends_open(rt)
+                {
+                    "ARMED"
+                } else {
+                    "AWAITING_SEND_GRANT_OR_WORKER"
+                };
+            return result("OK")
+                .set("execution_id", Json::str(execution))
+                .set("state", Json::str(state))
+                .set(
+                    "receipt",
+                    receipt
+                        .as_ref()
+                        .map_or(Json::Null, DecisionReceipt::to_json),
+                );
+        }
+        if let Some(receipt) = rt
+            .core()
+            .capital()
+            .execution_consumed_by(execution)
+            .and_then(|key| rt.core().decision(key))
+            .map(|record| &record.receipt)
+            .filter(|receipt| {
+                capability.is_none_or(|cap| {
+                    cap.use_contracts
+                        && !receipt.order_refs.is_empty()
+                        && receipt.order_refs.iter().all(|order| {
+                            capital
+                                .order_owner(&order.logical_order_id)
+                                .is_some_and(|owner| {
+                                    scoped_allocation(rt, cap, &owner.allocation_id)
+                                })
+                        })
+                })
+            })
+        {
+            return result("OK")
+                .set("execution_id", Json::str(execution))
+                .set("state", Json::str("DECIDED"))
+                .set("receipt", receipt.to_json());
+        }
+        return result("NOT_FOUND").set("execution_id", Json::str(execution));
+    }
+    let marks = inventory_marks(rt);
+    let books = Json::array(
+        capital
+            .allocations()
+            .filter(|book| {
+                capability.is_none_or(|cap| scoped_allocation(rt, cap, &book.allocation_id))
+            })
+            .map(
+                |book| match rt.core().capital_book_view(&book.strategy, &marks) {
+                    Ok(view) => view,
+                    Err(error) => book.to_json().set(
+                        "financial_view_unavailable_reason",
+                        Json::str(error.to_string()),
+                    ),
+                },
+            )
+            .collect(),
+    );
+    let projection_status = if rt.core().pending_capital_receipt().is_some() {
+        "AWAITING_JOURNAL"
+    } else {
+        "DURABLE"
+    };
+    if let Some(cap) = capability {
+        let grant = capital.grant().expect("checked capability grant");
+        let limit = &grant.task_limits[&cap.task_id];
+        let projection = Json::object()
+            .set("grant_id", Json::str(&cap.grant.grant_id))
+            .set("grant_generation", Json::int(cap.grant.generation as i64))
+            .set("task_id", Json::str(&cap.task_id))
+            .set("expires_at_ms", Json::int(grant.expires_at_ms as i64))
+            .set("revoked", Json::Bool(grant.revoked))
+            .set("account_liability", Json::str(grant.account_liability.as_str()))
+            .set(
+                "max_principal",
+                Json::str(limit.max_principal.to_canonical()),
+            )
+            .set("allocations", books)
+            .set("projection", Json::str(projection_status))
+            .set(
+                "contracts",
+                Json::array(
+                    capital
+                        .contracts()
+                        .filter(|contract| scoped_allocation(rt, cap, &contract.allocation_id))
+                        .map(CapitalContract::to_json)
+                        .collect(),
+                ),
+            );
+        let workers = worker_status(rt)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|worker| {
+                worker
+                    .str_field("strategy_id")
+                    .ok()
+                    .and_then(|id| StrategyId::new(id).ok())
+                    .and_then(|strategy| capital.allocation_for_strategy(&strategy))
+                    .is_some_and(|book| {
+                        book.task_id == cap.task_id && cap.permits_allocation(&book.allocation_id)
+                    })
+            })
+            .cloned()
+            .collect();
+        return result("OK")
+            .set("capital", projection)
+            .set("workers", Json::array(workers));
+    }
+    result("OK")
+        .set(
+            "capital",
+            capital
+                .to_json()
+                .set("allocations", books)
+                .set("projection", Json::str(projection_status)),
+        )
+        .set("workers", worker_status(rt))
+}
+
+pub(super) fn worker_status(rt: &Runtime) -> Json {
+    Json::array(
+        rt.capital_owner
+            .iter()
+            .flat_map(|owner| owner.workers.iter())
+            .map(|(id, worker)| {
+                Json::object()
+                    .set("strategy_id", Json::str(id.as_str()))
+                    .set("worker_ready", Json::Bool(worker.ready.is_some()))
+                    .set("ordered_input", Json::Bool(worker.ordered))
+                    .set(
+                        "worker_recovery",
+                        worker.recovery.as_ref().map_or(Json::Null, |state| {
+                            Json::str(match state.phase {
+                                RecoveryPhase::Launching => "LAUNCHING",
+                                RecoveryPhase::Replaying { .. } => "RESTORING",
+                                RecoveryPhase::Draining { .. } => "CATCHING_UP",
+                                RecoveryPhase::Recovered => "PROGRESS_CONFIRMED",
+                                RecoveryPhase::Blocked(_) => "BLOCKED",
+                            })
+                        }),
+                    )
+                    .set(
+                        "worker_pid",
+                        worker
+                            .child
+                            .as_ref()
+                            .map_or(Json::Null, |child| Json::int(i64::from(child.id()))),
+                    )
+                    .set("error", worker.error.map_or(Json::Null, Json::str))
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn verified(rt: &mut Runtime, verified: Verified) {
+    rt.capital_owner.as_mut().expect("enabled owner").verifying = false;
+    let sid = verified.session;
+    match apply(rt, verified) {
+        Ok(Some(reply)) => {
+            send_to_id(&rt.sessions, sid, &reply);
+        }
+        Ok(None) => {}
+        Err(error) => send_error(rt, sid, error),
+    }
+}
+
+fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
+    let Verified {
+        session,
+        principal,
+        request,
+        preflight,
+        binding,
+        capability,
+    } = verified;
+    let binding = binding?;
+    if capability
+        .as_ref()
+        .is_some_and(|cap| !capability_allows(rt, cap, &request))
+    {
+        return Err(invalid("CAPITAL_CAPABILITY_SCOPE_DENIED"));
+    }
+    match &request.action {
+        CapitalAction::Authorize(grant)
+            if grant.principal == principal && grant.credential_binding == binding => {}
+        CapitalAction::Authorize(_) => {
+            return Err(invalid("CAPITAL_CREDENTIAL_OR_PRINCIPAL_MISMATCH"));
+        }
+        _ if rt.core().capital().grant().is_some_and(|grant| {
+            grant.principal == principal && grant.credential_binding == binding
+        }) => {}
+        _ => return Err(invalid("CAPITAL_CREDENTIAL_OR_PRINCIPAL_MISMATCH")),
+    }
+    if !preflight {
+        if let Some(previous) = rt.core().capital_command_receipt(&request)? {
+            if let (
+                CapitalSubmission::Durable(receipt),
+                CapitalAction::ActivateContract { contract, .. },
+            ) = (&previous, &request.action)
+            {
+                retry_failed_worker(rt, contract, receipt.epoch);
+            }
+            return Ok(Some(submission_json(&previous)));
+        }
+    }
+    if !matches!(&request.action, CapitalAction::Revoke(_))
+        && (!management_ready(rt)
+            || journal_admission_blocked(rt)
+            || rt.core().capital_domain_uncertain())
+    {
+        return Err(invalid("CAPITAL_OWNER_NOT_READY"));
+    }
+    if !rt.economic_restore_complete {
+        return Err(invalid("CAPITAL_ECONOMIC_RESTORE_REQUIRED"));
+    }
+    if matches!(request.action, CapitalAction::SettleProfit { .. }) && !settlement_funding_ready(rt, now_ms()) {
+        return Err(invalid("CAPITAL_USDM_FUNDING_CUT_UNVERIFIED"));
+    }
+    if matches!(&request.action, CapitalAction::Revoke(_))
+        && rt.core().pending_capital_receipt().is_some()
+    {
+        if !rt
+            .core()
+            .capital()
+            .grant()
+            .is_some_and(|grant| &grant.grant == request.grant_ref())
+        {
+            return Err(invalid("CAPITAL_GRANT_IDENTITY_MISMATCH"));
+        }
+        let owner = rt.capital_owner.as_mut().expect("enabled owner");
+        if let Some(waiting) = &owner.deferred_revoke {
+            if waiting.request != request {
+                return Err(invalid("CAPITAL_REVOCATION_WAITING_FOR_JOURNAL"));
+            }
+            return Ok(Some(
+                result("AWAITING_JOURNAL").set("command_id", Json::str(&request.command_id)),
+            ));
+        }
+        owner.deferred_revoke = Some(Verified {
+            session,
+            principal,
+            request,
+            preflight,
+            binding: Ok(binding),
+            capability: None,
+        });
+        for contract in rt.core().capital().contracts() {
+            rt.gateway.close_capital_lease(&contract.strategy);
+        }
+        return Ok(None);
+    }
+    if let CapitalAction::ActivateContract { contract, .. } = &request.action {
+        if rt.config.product == Product::Perpetual
+            && rt.core().capital().grant().is_none_or(|grant| {
+                grant.account_liability
+                    != myrmeon_core::capital::CapitalAccountLiability::FullUsdMWallet
+            })
+        {
+            return Err(invalid("CAPITAL_USDM_FULL_WALLET_APPROVAL_REQUIRED"));
+        }
+        if !rt
+            .capital_owner
+            .as_ref()
+            .is_some_and(|owner| owner.venue_funding_verified)
+        {
+            return Err(invalid("CAPITAL_FEE_AND_FUNDING_SCOPE_UNVERIFIED"));
+        }
+        let manifest = contract_manifest(contract)?;
+        if rt.stopped_strategies.contains(&contract.strategy)
+            || rt.gateway.identity_conflicted(&contract.strategy)
+            || rt
+                .core()
+                .worker_decision_history(&contract.strategy, &manifest.strategy_version)
+                .next()
+                .is_some()
+            || rt
+                .core()
+                .capital()
+                .contract(&contract.strategy)
+                .is_some_and(|old| {
+                    contract_manifest(old)
+                        .ok()
+                        .is_some_and(|prior| prior.strategy_version == manifest.strategy_version)
+                })
+        {
+            return Err(invalid("CAPITAL_WORKER_VERSION_ALREADY_USED_OR_FENCED"));
+        }
+        if rt
+            .core()
+            .capital()
+            .contract(&contract.strategy)
+            .is_some_and(|old| {
+                old.definition.get("instrument") != contract.definition.get("instrument")
+            })
+        {
+            return Err(invalid("CAPITAL_STABLE_BOOK_ROUTE_MISMATCH"));
+        }
+    }
+    if preflight {
+        rt.core().preflight_capital_command(&request, now_ms())?;
+        let digest = Digest::of_json(&request.to_json());
+        let now = now_ms();
+        let preflights = &mut rt.capital_owner.as_mut().expect("enabled owner").preflights;
+        preflights.retain(|_, expiry| *expiry > now);
+        if preflights.len() >= 128 && !preflights.contains_key(&digest) {
+            return Err(invalid("CAPITAL_PREFLIGHT_CAPACITY"));
+        }
+        let expiry = now.saturating_add(60_000);
+        preflights.insert(digest, expiry);
+        return Ok(Some(
+            result("PREFLIGHTED")
+                .set("command_id", Json::str(&request.command_id))
+                .set("command_digest", Json::str(digest.hex()))
+                .set("expires_at_ms", Json::int(expiry as i64)),
+        ));
+    }
+    let activation_digest = if matches!(&request.action, CapitalAction::ActivateContract { .. }) {
+        let digest = Digest::of_json(&request.to_json());
+        if rt
+            .capital_owner
+            .as_ref()
+            .and_then(|owner| owner.preflights.get(&digest))
+            .is_none_or(|expiry| *expiry <= now_ms())
+        {
+            return Err(invalid("CAPITAL_MATCHING_PREFLIGHT_REQUIRED"));
+        }
+        Some(digest)
+    } else {
+        None
+    };
+    let activation = match &request.action {
+        CapitalAction::ActivateContract { contract, .. } => {
+            let strategy = &contract.strategy;
+            let historical =
+                rt.restore.epoch > 1 && rt.core().capital().contract(strategy).is_some();
+            let released = !historical
+                || rt
+                    .capital_owner
+                    .as_ref()
+                    .and_then(|owner| owner.workers.get(strategy))
+                    .is_some_and(|worker| worker.restart_release);
+            Some((strategy.clone(), released))
+        }
+        _ => None,
+    };
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let submission = rt
+        .core_mut()
+        .propose_capital_command(&request, now_ms(), &logical, &mono)?;
+    if matches!(submission, CapitalSubmission::Pending(_)) {
+        match &request.action {
+            CapitalAction::ActivateContract { contract, .. } => {
+                rt.gateway.close_capital_lease(&contract.strategy)
+            }
+            CapitalAction::Authorize(_) | CapitalAction::Revoke(_) => {
+                for contract in rt.core().capital().contracts() {
+                    rt.gateway.close_capital_lease(&contract.strategy);
+                }
+            }
+            _ => {}
+        }
+        let owner = rt.capital_owner.as_mut().expect("enabled owner");
+        if let Some(digest) = activation_digest {
+            owner.preflights.remove(&digest);
+        }
+        owner.pending_session = Some(session);
+        owner.pending_activation = activation;
+        flush_core_events(rt);
+        return Ok(None);
+    }
+    Ok(Some(submission_json(&submission)))
+}
+
+fn submission_json(submission: &CapitalSubmission) -> Json {
+    match submission {
+        CapitalSubmission::Pending(receipt) => {
+            result("AWAITING_JOURNAL").set("receipt", receipt.to_json())
+        }
+        CapitalSubmission::Durable(receipt) => durable_json(receipt),
+    }
+}
+
+fn durable_json(receipt: &CapitalReceipt) -> Json {
+    result("DURABLE").set("receipt", receipt.to_json())
+}
+
+pub(super) fn acknowledged(rt: &mut Runtime, released: &[DomainEvent]) {
+    if rt.capital_owner.is_none() {
+        return;
+    }
+    if let Some(pending) = rt.core().pending_capital_receipt() {
+        let event = released.iter().find(|event| {
+            event.stream_epoch == pending.epoch
+                && event.sequence == pending.sequence
+                && event.event_id == pending.event_id
+        });
+        if let Some(event) = event {
+            match rt.core_mut().ack_capital_command(
+                event.stream_epoch,
+                event.sequence,
+                event.event_id,
+            ) {
+                Ok(Some(receipt)) => {
+                    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+                    let session = owner.pending_session.take();
+                    let activated = owner.pending_activation.take();
+                    let deferred_revoke = owner.deferred_revoke.take();
+                    if let Some(revoke) = deferred_revoke {
+                        let sid = revoke.session;
+                        match apply(rt, revoke) {
+                            Err(error) => send_error(rt, sid, error),
+                            Ok(Some(reply)) => {
+                                send_to_id(&rt.sessions, sid, &reply);
+                            }
+                            Ok(None) => {}
+                        }
+                    } else if let Some((id, released)) = activated {
+                        if let Some(contract) =
+                            rt.core().capital().active_contract(&id, now_ms()).cloned()
+                        {
+                            launch_and_log(rt, &contract, released && sends_open(rt), true);
+                        }
+                    }
+                    if let Some(session) = session {
+                        send_to_id(&rt.sessions, session, &durable_json(&receipt));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    rt.backpressure = true;
+                    rt.gateway.set_capital_risk_blocked(true);
+                    rt.diagnostics.append(
+                        rt.config.status_file.with_extension("install-errors.log"),
+                        &protocol::error_message("CAPITAL_ACK_INSTALL_FAILED", &error.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    let durable = rt.journal.durable_prefix();
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    let ready: Vec<_> = owner
+        .pending_sends
+        .iter()
+        .filter(|(_, pending)| pending.sequence <= durable)
+        .map(|(strategy, _)| strategy.clone())
+        .collect();
+    for strategy in ready {
+        let pending = rt
+            .capital_owner
+            .as_mut()
+            .expect("enabled owner")
+            .pending_sends
+            .remove(&strategy)
+            .expect("pending send");
+        let now = rt.authority.now().ticks_ns;
+        submit_placement_with_capital(rt, &pending.order, pending.ticket, now, Some(pending.lease));
+        flush_core_events(rt);
+    }
+}
+
+fn recovered_single(rt: &Runtime, contract: &CapitalContract) -> Option<DecisionReceipt> {
+    let execution = contract.execution_id.as_deref()?;
+    if let Some(receipt) = rt
+        .core()
+        .capital()
+        .execution_consumed_by(execution)
+        .and_then(|key| rt.core().decision(key))
+        .map(|record| record.receipt.clone())
+    {
+        return Some(receipt);
+    }
+    let manifest = contract_manifest(contract).ok()?;
+    let receipt = rt
+        .core()
+        .worker_decision_history(&contract.strategy, &manifest.strategy_version)
+        .find(|record| {
+            record
+                .original_proposal
+                .as_ref()
+                .is_some_and(|proposal| proposal.actions.iter().any(Action::is_placement))
+        })
+        .map(|record| record.receipt.clone());
+    receipt
+}
+
+fn contract_manifest(contract: &CapitalContract) -> Result<StrategyManifest> {
+    StrategyManifest::from_json(
+        contract
+            .definition
+            .get("manifest")
+            .ok_or_else(|| invalid("CAPITAL_MANIFEST_REQUIRED"))?,
+    )
+}
+
+fn lease_id(contract: &CapitalContract) -> Digest {
+    Digest::of_json(
+        &Json::object()
+            .set("book", Json::str(contract.strategy.as_str()))
+            .set("contract", Json::str(&contract.contract_id))
+            .set("generation", Json::int(contract.generation as i64))
+            .set("configuration", Json::str(contract.config_digest.hex())),
+    )
+}
+
+pub(super) fn restore_workers(rt: &mut Runtime) {
+    if rt.capital_owner.is_none() {
+        return;
+    }
+    let contracts: Vec<_> = rt.core().capital().contracts().cloned().collect();
+    for contract in contracts {
+        let strategy = &contract.strategy;
+        rt.gateway.authorize_strategy(strategy.as_str());
+        let ready_for_launch = rt
+            .core()
+            .capital()
+            .active_contract(strategy, now_ms())
+            .is_some()
+            && rt.economic_restore_complete
+            && !rt.stopped_strategies.contains(strategy);
+        if ready_for_launch
+            && !rt
+                .capital_owner
+                .as_ref()
+                .expect("enabled owner")
+                .workers
+                .contains_key(strategy)
+        {
+            if contract_manifest(&contract).ok().is_some_and(|manifest| {
+                crate::worker::paper_recovery_policy(&manifest) == "CANDLE_CPU_ASYNC_ADOPTION"
+            }) {
+                rt.gateway.close_capital_lease(strategy);
+                if rt
+                    .durable_fences
+                    .insert(
+                        strategy.clone(),
+                        "CAPITAL_ORDERED_CROSS_SERVICE_PROOF_REQUIRED",
+                    )
+                    .is_none()
+                {
+                    write_fault(
+                        rt,
+                        rt.faults
+                            .observe(
+                                "WORKER",
+                                "CAPITAL_ORDERED_WORKER",
+                                "BLOCKED",
+                                "CAPITAL_ORDERED_CROSS_SERVICE_PROOF_REQUIRED",
+                            )
+                            .set(
+                                "evidence",
+                                Json::object().set("strategy_id", Json::str(strategy.as_str())),
+                            ),
+                    );
+                }
+                continue;
+            }
+            let resume_allowed = contract.kind == CapitalContractKind::Continuous;
+            launch_and_log(rt, &contract, false, resume_allowed);
+        }
+    }
+}
+
+fn launch_and_log(
+    rt: &mut Runtime,
+    contract: &CapitalContract,
+    restart_release: bool,
+    resume_allowed: bool,
+) {
+    if let Err(error) = launch(rt, contract, restart_release, resume_allowed) {
+        rt.diagnostics.append(
+            rt.config.status_file.with_extension("install-errors.log"),
+            &protocol::error_message("CAPITAL_WORKER_START_FAILED", &error.to_string()),
+        );
+    }
+}
+
+fn retry_failed_worker(rt: &mut Runtime, contract: &CapitalContract, installed_epoch: u64) {
+    let strategy = &contract.strategy;
+    if !management_ready(rt)
+        || rt.stopped_strategies.contains(strategy)
+        || rt.gateway.identity_conflicted(strategy)
+        || rt.durable_fences.contains_key(strategy)
+        || rt.core().capital().active_contract(strategy, now_ms()) != Some(contract)
+    {
+        return;
+    }
+    let Some(owner) = rt.capital_owner.as_ref() else {
+        return;
+    };
+    let (restart_release, resume_allowed) = match owner.workers.get(strategy) {
+        Some(worker)
+            if worker.error.is_some()
+                && worker.child.is_none()
+                && (!worker.ordered || !worker.ordered_ready && worker.recovery.is_none()) =>
+        {
+            (worker.restart_release, worker.resume_allowed)
+        }
+        None => (
+            rt.restore.epoch <= 1,
+            installed_epoch == rt.restore.epoch || contract.kind == CapitalContractKind::Continuous,
+        ),
+        _ => return,
+    };
+    launch_and_log(rt, contract, restart_release, resume_allowed);
+}
+
+fn launch(
+    rt: &mut Runtime,
+    contract: &CapitalContract,
+    restart_release: bool,
+    resume_allowed: bool,
+) -> Result<()> {
+    let strategy = &contract.strategy;
+    let lease = lease_id(contract);
+    let manifest = contract_manifest(contract)?;
+    let ordered = crate::worker::paper_recovery_policy(&manifest) == "CANDLE_CPU_ASYNC_ADOPTION";
+    if rt.stopped_strategies.contains(strategy) {
+        return Err(invalid("CAPITAL_WORKER_STRATEGY_STOPPED"));
+    }
+    let execution_authorization = ExecutionAuthorization::new(
+        lease.hex(),
+        strategy.clone(),
+        manifest.strategy_version,
+        contract.manifest_digest,
+        rt.config.order_deadline_ns,
+        rt.core().auth_generation(),
+    )?;
+    rt.gateway.close_capital_lease(strategy);
+    rt.gateway.authorize_strategy(strategy.as_str());
+    let instrument = InstrumentId::new(contract.definition.str_field("instrument")?)?;
+    let authorization = StrategyDomainAuthorization {
+        strategy: strategy.clone(),
+        products: BTreeSet::from([rt.config.product]),
+        instruments: BTreeSet::from([instrument]),
+        can_trade: true,
+    };
+    if rt
+        .domains
+        .authorization(&rt.risk_domain, strategy)
+        .is_none()
+    {
+        rt.domains
+            .install_strategy_authorization(&rt.risk_domain, authorization)?;
+    } else if rt.domains.authorization(&rt.risk_domain, strategy) != Some(&authorization) {
+        return Err(invalid("CAPITAL_STABLE_BOOK_ROUTE_MISMATCH"));
+    }
+    let receipt = recovered_single(rt, contract);
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    let mut old_child = None;
+    if let Some(old) = owner.workers.remove(strategy) {
+        if old.authorization.manifest_digest != contract.manifest_digest {
+            rt.worker_inputs
+                .remove(&(strategy.clone(), old.authorization.manifest_digest));
+            rt.durable_workers.retain(|key, _| {
+                key.strategy != strategy.as_str()
+                    || key.manifest != old.authorization.manifest_digest.hex()
+            });
+            rt.durable_fences.remove(strategy);
+        }
+        old_child = old.child;
+    }
+    owner.offline.remove(strategy);
+    if rt.durable_fences.get(strategy) == Some(&"CAPITAL_ORDERED_CROSS_SERVICE_PROOF_REQUIRED") {
+        rt.durable_fences.remove(strategy);
+    }
+    if let Some(id) = rt.worker_by_strategy.remove(strategy) {
+        if let Some(session) = rt.sessions.get_mut(&id) {
+            let _ = session
+                .writer
+                .close_with_reason("CAPITAL_CONTRACT_SUPERSEDED");
+        }
+    }
+    let mut token = [0_u8; 32];
+    getrandom::fill(&mut token).map_err(|_| invalid("CAPITAL_WORKER_ENTROPY_UNAVAILABLE"))?;
+    let ticket = myrmeon_core::sha256::hex(&token);
+    let worker = Worker {
+        lease,
+        send_lease: Digest::of(ticket.as_bytes()),
+        authorization: execution_authorization,
+        ticket: ticket.clone(),
+        child: None,
+        ready: None,
+        single: contract.kind == CapitalContractKind::SingleExecution,
+        receipt,
+        restart_release,
+        resume_allowed,
+        ordered,
+        ordered_ready: false,
+        recovery: None,
+        error: None,
+    };
+    if worker.single && worker.receipt.is_some() {
+        owner.workers.insert(strategy.clone(), worker);
+        if let Some(child) = old_child {
+            reap(child);
+        }
+        return Ok(());
+    }
+    owner.workers.insert(strategy.clone(), worker);
+    let tx = owner.tx.clone();
+    let id = strategy.clone();
+    let root = worker_root(&rt.config, lease);
+    let worker_path = root.join("worker.json");
+    let instrument = contract.definition.str_field("instrument")?;
+    let worker_cfg = Json::object()
+        .set("service_addr", Json::str(&owner.addr))
+        .set("token", Json::str(&rt.config.token))
+        .set(
+            "boot_file",
+            Json::str(rt.config.boot_file.to_string_lossy()),
+        )
+        .set("strategy_id", Json::str(id.as_str()))
+        .set("venue", Json::str(&rt.config.venue_name))
+        .set("instrument", Json::str(instrument))
+        .set("product", Json::str(rt.config.product.as_str()))
+        .set("logical_run", Json::str(&rt.config.logical_run))
+        .set("mode", Json::str(rt.config.mode.as_str()))
+        .set(
+            "manifest",
+            contract
+                .definition
+                .get("manifest")
+                .cloned()
+                .ok_or_else(|| invalid("CAPITAL_MANIFEST_REQUIRED"))?,
+        )
+        .set(
+            "program",
+            contract
+                .definition
+                .get("program")
+                .cloned()
+                .ok_or_else(|| invalid("CAPITAL_PROGRAM_REQUIRED"))?,
+        )
+        .set(
+            "state_path",
+            Json::str(
+                root.join(if ordered {
+                    crate::worker_checkpoint::MANAGED_PRIVATE_STATE_FILE
+                } else {
+                    "worker.json.state"
+                })
+                .to_string_lossy(),
+            ),
+        )
+        .set(
+            "log_path",
+            Json::str(root.join("worker.log").to_string_lossy()),
+        )
+        .set(
+            "ready_file",
+            Json::str(root.join("worker.ready").to_string_lossy()),
+        );
+    thread::spawn(move || {
+        if let Some(mut child) = old_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let child = jsonutil::save_durable(&worker_path, &worker_cfg)
+            .map_err(|error| std::io::Error::other(error.to_string()))
+            .and_then(|_| lifecycle::spawn_worker(&worker_path, &ticket));
+        if let Err(error) = tx.send(Event::CapitalWorkerLaunched(id, ticket, child)) {
+            if let Event::CapitalWorkerLaunched(_, _, Ok(child)) = error.0 {
+                reap(child);
+            }
+        }
+    });
+    Ok(())
+}
+
+pub(super) fn launched(
+    rt: &mut Runtime,
+    id: StrategyId,
+    ticket: String,
+    child: std::io::Result<Child>,
+) {
+    let worker = rt
+        .capital_owner
+        .as_mut()
+        .and_then(|owner| owner.workers.get_mut(&id))
+        .filter(|worker| worker.ticket == ticket);
+    match (worker, child) {
+        (Some(worker), Ok(child)) => {
+            worker.child = Some(child);
+        }
+        (Some(worker), Err(_)) => {
+            worker.error = Some("CAPITAL_WORKER_START_FAILED");
+        }
+        (None, Ok(child)) => reap(child),
+        (None, Err(_)) => {}
+    }
+}
+
+pub(super) fn maintenance(rt: &mut Runtime) {
+    if rt.capital_owner.is_none() {
+        return;
+    }
+    expire_usd_m_wallet_scope(rt);
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    for (id, worker) in &mut owner.workers {
+        if !worker.ordered
+            && worker
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().flatten().is_some())
+        {
+            worker.child = None;
+            worker.ready = None;
+            worker.error = Some("CAPITAL_WORKER_EXITED");
+            if !worker.single || worker.receipt.is_none() {
+                rt.gateway.close_capital_lease(id);
+            }
+        }
+    }
+    poll_ordered_workers(rt);
+    derive_restart_authority(rt);
+    schedule_usdm_funding(rt);
+    schedule_profit_settlement(rt);
+}
+
+pub(super) fn managed(rt: &Runtime, strategy: &StrategyId) -> bool {
+    rt.capital_owner.is_some() && rt.core().capital().contract(strategy).is_some()
+}
+
+pub(super) fn requires_dispatch_release(rt: &Runtime) -> bool {
+    rt.capital_owner.is_some() && (rt.restore.epoch > 1 || rt.config.product == Product::Perpetual)
+}
+
+fn settlement_funding_ready(rt: &Runtime, now: u64) -> bool {
+    rt.config.product != Product::Perpetual || rt.capital_owner.as_ref().is_some_and(|owner|
+        owner.venue_funding_verified && owner.usdm_funding_available
+            && rt.core().usdm_profit_funding_ready(rt.journal.durable_prefix(), now))
+}
+
+fn schedule_usdm_funding(rt: &mut Runtime) {
+    let Some(owner) = rt.capital_owner.as_ref() else { return };
+    let Some(transport) = owner.usdm_transport.as_ref() else { return };
+    if owner.usdm_funding_in_flight || !owner.venue_funding_verified || Instant::now() < owner.next_usdm_funding_poll
+        || !rt.economic_restore_complete || journal_admission_blocked(rt) || rt.core().pending_capital_receipt().is_some()
+    { return; }
+    let Some((from, through)) = rt.core().usdm_funding_window(now_ms()) else { return };
+    let economic_sequence = rt.core().usdm_funding_economic_sequence();
+    let transport = Arc::clone(transport);
+    let owner = rt.capital_owner.as_mut().expect("enabled USD-M owner");
+    owner.usdm_funding_in_flight = true;
+    let period = if cfg!(feature = "capital-controlled-fixtures") && rt.config.mode == Mode::LiveControlled {
+        Duration::from_secs(1)
+    } else { Duration::from_secs(300) };
+    owner.next_usdm_funding_poll = Instant::now() + period;
+    let tx = owner.tx.clone();
+    thread::spawn(move || {
+        let _ = tx.send(Event::CapitalUsdMFunding(economic_sequence, transport.capital_usdm_funding(from, through)));
+    });
+}
+
+pub(super) fn usd_m_funding_result(rt: &mut Runtime, economic_sequence: u64, evidence: Result<Json>) {
+    let Some(owner) = rt.capital_owner.as_mut() else { return };
+    owner.usdm_funding_in_flight = false;
+    owner.usdm_funding_available = false;
+    if !owner.venue_funding_verified || journal_admission_blocked(rt) { return; }
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    match evidence.and_then(|window| rt.core_mut().observe_usdm_funding_window(economic_sequence, window, &logical, &mono)) {
+        Ok(()) => {
+            rt.capital_owner.as_mut().expect("enabled USD-M owner").usdm_funding_available = true;
+            flush_core_events(rt);
+        }
+        Err(error) => rt.diagnostics.append(rt.config.status_file.with_extension("management.log"), &Json::object()
+            .set("type", Json::str("CAPITAL_USDM_FUNDING_DEFERRED"))
+            .set("reason", Json::str(error.to_string()))),
+    }
+}
+
+fn schedule_profit_settlement(rt: &mut Runtime) {
+    let Some(owner) = rt.capital_owner.as_ref() else {
+        return;
+    };
+    if Instant::now() < owner.next_settlement_poll
+        || owner.verifying
+        || owner.risk_blocked
+        || owner.deferred_revoke.is_some()
+        || !sends_open(rt)
+        || journal_admission_blocked(rt)
+        || rt.core().pending_capital_receipt().is_some()
+    {
+        return;
+    }
+    let now = now_ms();
+    if !settlement_funding_ready(rt, now) { return; }
+    let bound = rt.core().capital().grant().is_some_and(|grant| {
+        grant.contains_time(now) && owner.credential_binding == Some(grant.credential_binding)
+    });
+    let next = bound
+        .then(|| {
+            rt.core().due_capital_settlement_after(
+                now,
+                owner
+                    .settlement_after
+                    .as_ref()
+                    .map(|(due, allocation)| (*due, allocation.as_str())),
+            )
+        })
+        .flatten();
+    let revision = rt.core().financial_revision();
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    owner.next_settlement_poll = Instant::now() + Duration::from_secs(1);
+    let Some(command) = next else {
+        owner.settlement_after = None;
+        return;
+    };
+    let CapitalAction::SettleProfit {
+        allocation_id,
+        due_at_ms: Some(due),
+        ..
+    } = &command.action
+    else {
+        return;
+    };
+    owner.settlement_after = Some((*due, allocation_id.clone()));
+    let digest = Digest::of_json(&command.to_json());
+    if owner.settlement_refusals.get(allocation_id) == Some(&(digest, revision)) {
+        return;
+    }
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let submission = rt
+        .core_mut()
+        .propose_capital_command(&command, now, &logical, &mono);
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    match submission {
+        Ok(CapitalSubmission::Pending(_)) => {
+            owner.settlement_refusals.remove(allocation_id);
+            flush_core_events(rt);
+        }
+        Ok(CapitalSubmission::Durable(_)) => {
+            owner.settlement_refusals.remove(allocation_id);
+        }
+        Err(error) => {
+            owner
+                .settlement_refusals
+                .insert(allocation_id.clone(), (digest, revision));
+            rt.diagnostics.append(
+                rt.config.status_file.with_extension("management.log"),
+                &Json::object()
+                    .set("type", Json::str("CAPITAL_PROFIT_SETTLEMENT_DEFERRED"))
+                    .set("allocation_id", Json::str(allocation_id))
+                    .set("due_at_ms", Json::int(*due as i64))
+                    .set("reason", Json::str(error.to_string())),
+            );
+        }
+    }
+}
+
+pub(super) fn inventory_marks(rt: &Runtime) -> BTreeMap<InstrumentId, Price> {
+    let now = Instant::now();
+    rt.execution_books
+        .iter()
+        .filter_map(|(instrument, book)| {
+            let (session, deadline) = rt.execution_book_sources.get(instrument)?;
+            if now >= *deadline
+                || !rt
+                    .sessions
+                    .get(session)
+                    .is_some_and(|reader| reader.role == PeerRole::Reader)
+                || book.asks.is_empty()
+            {
+                return None;
+            }
+            book.bids.first().map(|bid| (instrument.clone(), bid.price))
+        })
+        .collect()
+}
+
+pub(super) fn install_allowed(
+    rt: &Runtime,
+    strategy: &StrategyId,
+    msg: &Json,
+    manifest: &StrategyManifest,
+) -> bool {
+    let Some(worker) = rt
+        .capital_owner
+        .as_ref()
+        .and_then(|owner| owner.workers.get(strategy))
+    else {
+        return false;
+    };
+    let Some(contract) = rt.core().capital().contract(strategy) else {
+        return false;
+    };
+    worker.ready.is_none()
+        && (!worker.ordered
+            || rt.worker_by_strategy.get(strategy).is_none()
+                && (!worker.ordered_ready
+                    || worker.recovery.as_ref().is_some_and(|state|
+                        matches!(state.phase, RecoveryPhase::Launching))))
+        && worker.lease == lease_id(contract)
+        && msg.str_field("management_ticket") == Ok(worker.ticket.as_str())
+        && msg.str_field("mode") == Ok(rt.config.mode.as_str())
+        && msg.str_field("logical_run") == Ok(rt.config.logical_run.as_str())
+        && msg.str_field("execution_instrument") == contract.definition.str_field("instrument")
+        && manifest.digest() == contract.manifest_digest
+        && msg
+            .get("program")
+            .is_some_and(|program| Digest::of_json(program) == contract.program_digest)
+}
+
+pub(super) fn execution_authorization(
+    rt: &Runtime,
+    id: &StrategyId,
+) -> Option<ExecutionAuthorization> {
+    let mut authorization = rt
+        .capital_owner
+        .as_ref()?
+        .workers
+        .get(id)?
+        .authorization
+        .clone();
+    authorization.auth_generation = rt.core().auth_generation();
+    Some(authorization)
+}
+
+pub(super) fn ready(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
+    let Some(session) = rt.sessions.get(&sid) else {
+        return false;
+    };
+    let Some(strategy) = session.strategy.clone() else {
+        return false;
+    };
+    let Some(contract) = rt.core().capital().contract(&strategy) else {
+        return false;
+    };
+    if rt.worker_by_strategy.get(&strategy) != Some(&sid)
+        || msg.str_field("manifest_digest") != Ok(contract.manifest_digest.hex().as_str())
+        || msg.uint_field::<u64>("generation").ok() != session.installed_auth_generation
+        || !matches!(
+            msg.str_field("outcome"),
+            Ok("EQUIVALENT_RESTORE" | "APPROVED_REINITIALIZATION")
+        )
+    {
+        return false;
+    }
+    let expected_lease = lease_id(contract);
+    if let Some(phase) = rt
+        .capital_owner
+        .as_ref()
+        .and_then(|owner| owner.workers.get(&strategy))
+        .and_then(|worker| worker.recovery.as_ref())
+        .map(|recovery| recovery.phase)
+    {
+        let RecoveryPhase::Replaying {
+            input_head,
+            accepted,
+        } = phase
+        else {
+            return false;
+        };
+        if !may_recover_ordered(rt, &strategy)
+            || msg.str_field("outcome") != Ok("EQUIVALENT_RESTORE")
+            || !lifecycle::same_ready_proof(rt, sid, msg, input_head, accepted)
+        {
+            block_ordered_recovery(rt, &strategy, "CAPITAL_ORDERED_RESTORE_PROOF_REJECTED");
+            return false;
+        }
+        let head = match lifecycle::queue_recovery_barrier(rt, sid, accepted) {
+            Ok(head) => head,
+            Err(reason) => {
+                block_ordered_recovery(rt, &strategy, reason);
+                return false;
+            }
+        };
+        let recovery = rt
+            .capital_owner
+            .as_mut()
+            .and_then(|owner| owner.workers.get_mut(&strategy))
+            .and_then(|worker| worker.recovery.as_mut())
+            .expect("verified replacement phase");
+        recovery.phase = RecoveryPhase::Draining {
+            input_head: head,
+            accepted,
+        };
+        return true;
+    }
+    let Some(worker) = rt
+        .capital_owner
+        .as_mut()
+        .and_then(|owner| owner.workers.get_mut(&strategy))
+    else {
+        return false;
+    };
+    if worker.lease != expected_lease || worker.ready.is_some() {
+        return false;
+    }
+    worker.ready = Some(sid);
+    worker.ordered_ready = worker.ordered;
+    open_lease(rt, &strategy);
+    true
+}
+
+pub(super) fn caught_up(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
+    let Some(id) = rt
+        .sessions
+        .get(&sid)
+        .and_then(|session| session.strategy.clone())
+    else {
+        return false;
+    };
+    if rt.worker_by_strategy.get(&id) != Some(&sid) {
+        return false;
+    }
+    let Some(RecoveryPhase::Draining {
+        input_head,
+        accepted,
+    }) = rt
+        .capital_owner
+        .as_ref()
+        .and_then(|owner| owner.workers.get(&id))
+        .and_then(|worker| worker.recovery.as_ref())
+        .map(|recovery| recovery.phase)
+    else {
+        return false;
+    };
+    let state_digest = msg
+        .str_field("state_digest")
+        .ok()
+        .and_then(|value| Digest::parse_hex(value).ok());
+    if !may_recover_ordered(rt, &id)
+        || !lifecycle::same_ready_proof(rt, sid, msg, input_head, accepted)
+        || state_digest.is_none()
+    {
+        block_ordered_recovery(rt, &id, "CAPITAL_ORDERED_CATCH_UP_PROOF_REJECTED");
+        return false;
+    }
+    let worker = rt
+        .capital_owner
+        .as_mut()
+        .and_then(|owner| owner.workers.get_mut(&id))
+        .expect("verified replacement");
+    worker.ready = Some(sid);
+    worker
+        .recovery
+        .as_mut()
+        .expect("verified replacement phase")
+        .phase = RecoveryPhase::Recovered;
+    open_lease(rt, &id);
+    write_fault(
+        rt,
+        rt.faults
+            .observe(
+                "WORKER",
+                "CAPITAL_ORDERED_WORKER",
+                "PROGRESS_CONFIRMED",
+                "EQUIVALENT_WORKER_CAUGHT_UP",
+            )
+            .set(
+                "evidence",
+                Json::object()
+                    .set("strategy_id", Json::str(id.as_str()))
+                    .set("worker_session", Json::int(sid as i64))
+                    .set("input_cursor", Json::int(input_head as i64))
+                    .set("accepted_cursor", Json::int(accepted as i64))
+                    .set(
+                        "state_digest",
+                        Json::str(state_digest.expect("verified catch-up state").hex()),
+                    ),
+            ),
+    );
+    true
+}
+
+fn open_lease(rt: &Runtime, strategy: &StrategyId) {
+    if !sends_open(rt) || rt.durable_fences.contains_key(strategy) {
+        return;
+    }
+    let Some(contract) = rt.core().capital().active_contract(strategy, now_ms()) else {
+        return;
+    };
+    let Some(grant) = rt.core().capital().grant() else {
+        return;
+    };
+    let Some(owner) = rt
+        .capital_owner
+        .as_ref()
+        .filter(|owner| wallet_scope_valid(owner) && owner.deferred_revoke.is_none())
+    else {
+        return;
+    };
+    let Some(worker) = owner.workers.get(strategy) else {
+        return;
+    };
+    let Some(session) = worker.ready.and_then(|sid| rt.sessions.get(&sid)) else {
+        return;
+    };
+    if !worker.restart_release
+        || !worker.resume_allowed
+        || worker.error.is_some()
+        || (rt.restore.epoch > 1 && session.ready_generation != Some(rt.core().auth_generation()))
+    {
+        return;
+    }
+    let expiry = contract.expires_at_ms.min(grant.expires_at_ms);
+    let expires_at_ns = i64::try_from(expiry)
+        .ok()
+        .and_then(|expiry| expiry.checked_mul(1_000_000));
+    if let Some(mut expiry) = expires_at_ns {
+        let qualification = owner.usdm_scope;
+        if let Some(scope) = qualification {
+            expiry = expiry.min(scope.utc_ns);
+        }
+        rt.gateway
+            .bind_capital_lease(strategy, worker.send_lease, expiry, qualification.map(|scope| scope.at));
+    }
+}
+
+pub(super) fn recovery_authorized(
+    rt: &mut Runtime,
+    strategy: &StrategyId,
+    generation_changed: bool,
+) {
+    let generation = rt.core().auth_generation();
+    let Some(owner) = rt.capital_owner.as_mut() else {
+        return;
+    };
+    if generation_changed {
+        let previous = generation.checked_sub(1);
+        for (id, worker) in &owner.workers {
+            let Some(sid) = worker.ready.filter(|sid| rt.worker_by_strategy.get(id) == Some(sid)) else {
+                continue;
+            };
+            if let Some(session) = rt.sessions.get_mut(&sid) {
+                if session.ready_generation.is_some() && session.ready_generation == previous {
+                    session.ready_generation = Some(generation);
+                }
+            }
+        }
+    }
+    if let Some(worker) = owner.workers.get_mut(strategy) {
+        worker.restart_release = true;
+        open_lease(rt, strategy);
+    }
+}
+
+pub(super) fn recovery_worker_ready(rt: &Runtime, strategy: &StrategyId) {
+    if rt.capital_owner.is_some() {
+        open_lease(rt, strategy);
+    }
+}
+
+fn derive_restart_authority(rt: &mut Runtime) {
+    let Some(owner) = rt.capital_owner.as_ref() else {
+        return;
+    };
+    if rt.restore.epoch <= 1
+        || !wallet_scope_valid(owner)
+        || owner.risk_blocked
+        || owner.deferred_revoke.is_some()
+        || rt.core().pending_capital_receipt().is_some()
+        || !rt.economic_restore_complete
+        || !rt.restore.reconciled_in_memory
+        || rt.restore.previous_writer.is_none()
+        || rt.restore.current_writer.is_none()
+        || rt.restore.previous_writer == rt.restore.current_writer
+        || rt.restore.durable_digest.is_none()
+        || rt.journal.durable_prefix() < rt.restore.correction_end
+        || rt.core().is_stopped()
+        || rt.backpressure
+        || rt.gateway_disconnected
+        || rt.historical_read_pending
+        || !matches!(
+            rt.send_control,
+            "AWAITING_SEND_GRANT" | "SCOPED_RESTART_AUTHORIZED"
+        )
+    {
+        return;
+    }
+    let Some(grant) = rt.core().capital().grant().filter(|grant| {
+        grant.contains_time(now_ms()) && owner.credential_binding == Some(grant.credential_binding)
+    }) else {
+        return;
+    };
+    let Some(report) = rt
+        .restore
+        .diagnostics
+        .as_ref()
+        .filter(|report| report.str_field("account_authority") == Ok("EXTERNAL"))
+    else {
+        return;
+    };
+    let Some(account_witness) = report
+        .str_field("account_witness_digest")
+        .ok()
+        .filter(|digest| Digest::parse_hex(digest).is_ok())
+    else {
+        return;
+    };
+    let Some(account_cutoff) = report
+        .get("account_coverage")
+        .and_then(|coverage| coverage.int_field("through_ns").ok())
+        .filter(|cutoff| {
+            report
+                .int_field("prior_durable_logical_ns")
+                .is_ok_and(|prior| *cutoff >= prior)
+        })
+    else {
+        return;
+    };
+    let generation = rt.core().auth_generation();
+    let candidate = owner.workers.iter().find_map(|(strategy, worker)| {
+        if worker.restart_release
+            || !worker.resume_allowed
+            || worker.error.is_some()
+            || rt.stopped_strategies.contains(strategy)
+            || rt.gateway.identity_conflicted(strategy)
+            || rt.restart_grants.contains_key(strategy)
+        {
+            return None;
+        }
+        let sid = worker.ready?;
+        let session = rt.sessions.get(&sid)?;
+        let contract = rt.core().capital().active_contract(strategy, now_ms())?;
+        (rt.worker_by_strategy.get(strategy) == Some(&sid)
+            && session.ready_generation == Some(generation)
+            && session.manifest_digest == Some(contract.manifest_digest)
+            && session.program_digest == Some(contract.program_digest)
+            && fresh_execution_source(rt, session))
+        .then_some((
+            strategy.clone(),
+            contract.manifest_digest,
+            contract.program_digest,
+            sid,
+            worker.child.as_ref().map(|child| child.id()),
+        ))
+    });
+    let Some((strategy, manifest, program, worker_session, worker_pid)) = candidate else {
+        return;
+    };
+    if rt.config.stop_file.try_exists().unwrap_or(true)
+        || journal_admission_blocked(rt)
+        || rt.core().has_unresolved_settlement()
+        || rt.core().metrics().open_orders != 0
+        || rt
+            .gateway
+            .stop_records()
+            .iter()
+            .any(|stop| stop.target == gateway::StopTarget::Lane && stop.reason != "INITIAL_STOP")
+    {
+        return;
+    }
+    let first = rt.send_control == "AWAITING_SEND_GRANT";
+    let next = if first {
+        let Some(next) = generation.checked_add(1) else {
+            return;
+        };
+        next
+    } else {
+        generation
+    };
+    let observation = Json::object()
+        .set("type", Json::str("CAPITAL_RESTART_AUTHORITY_DERIVED"))
+        .set("strategy_id", Json::str(strategy.as_str()))
+        .set("generation", Json::int(next as i64))
+        .set("grant_id", Json::str(&grant.grant_id))
+        .set("grant_generation", Json::int(grant.generation as i64))
+        .set("manifest_digest", Json::str(manifest.hex()))
+        .set("program_digest", Json::str(program.hex()))
+        .set("worker_session", Json::int(worker_session as i64))
+        .set("worker_pid", worker_pid.map_or(Json::Null, |pid| Json::int(i64::from(pid))))
+        .set("account_witness_digest", Json::str(account_witness))
+        .set("account_cutoff_ns", Json::int(account_cutoff))
+        .set(
+            "previous_durable_prefix",
+            Json::int(rt.restore.durable_prefix as i64),
+        )
+        .set(
+            "previous_writer",
+            Json::str(
+                rt.restore
+                    .previous_writer
+                    .as_deref()
+                    .expect("verified previous writer"),
+            ),
+        )
+        .set(
+            "recovery_writer",
+            Json::str(
+                rt.restore
+                    .current_writer
+                    .as_deref()
+                    .expect("verified writer"),
+            ),
+        )
+        .set(
+            "durable_prefix",
+            Json::int(rt.journal.durable_prefix() as i64),
+        );
+    install_scoped_restart(rt, &strategy, manifest, program, next, first);
+    rt.diagnostics.append(
+        rt.config.status_file.with_extension("management.log"),
+        &observation,
+    );
+    write_status(rt);
+}
+
+pub(super) fn placement_lease(rt: &Runtime, strategy: &StrategyId, sid: u64) -> Option<Digest> {
+    rt.core().capital().active_contract(strategy, now_ms())?;
+    let owner = rt.capital_owner.as_ref()?;
+    if owner.risk_blocked
+        || !wallet_scope_valid(owner)
+        || owner.deferred_revoke.is_some()
+        || rt.durable_fences.contains_key(strategy)
+    {
+        return None;
+    }
+    let worker = owner.workers.get(strategy)?;
+    (worker.ready == Some(sid)
+        && worker.restart_release
+        && worker.resume_allowed
+        && worker.error.is_none()
+        && (rt.restore.epoch <= 1
+            || rt.sessions.get(&sid).is_some_and(|session| {
+                session.ready_generation == Some(rt.core().auth_generation())
+            })))
+    .then_some(worker.send_lease)
+}
+
+pub(super) fn refresh_risk_fence(rt: &mut Runtime) {
+    if rt.capital_owner.is_none() {
+        return;
+    }
+    let blocked = rt.backpressure
+        || rt.gateway_disconnected
+        || rt.historical_read_pending
+        || !rt.economic_restore_complete
+        || rt.core().capital_domain_uncertain();
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    if owner.risk_blocked != blocked {
+        owner.risk_blocked = blocked;
+        rt.gateway.set_capital_risk_blocked(blocked);
+    }
+}
+
+pub(super) fn single(rt: &Runtime, strategy: &StrategyId) -> Option<bool> {
+    let worker = rt.capital_owner.as_ref()?.workers.get(strategy)?;
+    worker.single.then_some(worker.receipt.is_some())
+}
+
+pub(super) fn single_decided(
+    rt: &mut Runtime,
+    strategy: &StrategyId,
+    lease: Digest,
+    receipt: &DecisionReceipt,
+    placement: Option<(myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>)>,
+) {
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    owner
+        .workers
+        .get_mut(strategy)
+        .expect("managed worker")
+        .receipt = Some(receipt.clone());
+    if let Some((order, ticket)) = placement {
+        owner.pending_sends.insert(
+            strategy.clone(),
+            PendingSend {
+                order,
+                ticket,
+                lease,
+                sequence: receipt.accepted_cursor,
+            },
+        );
+    }
+}
+
+pub(super) fn ordered(rt: &Runtime, strategy: &StrategyId) -> bool {
+    rt.capital_owner
+        .as_ref()
+        .and_then(|owner| owner.workers.get(strategy))
+        .is_some_and(|worker| worker.ordered)
+}
+
+pub(super) fn worker_pid(rt: &Runtime, id: &StrategyId) -> Option<u32> {
+    rt.capital_owner
+        .as_ref()?
+        .workers
+        .get(id)?
+        .child
+        .as_ref()
+        .map(Child::id)
+}
+
+pub(super) fn try_wait_final_worker(
+    rt: &mut Runtime,
+    id: &StrategyId,
+    pid: u32,
+) -> Option<std::io::Result<Option<std::process::ExitStatus>>> {
+    let worker = rt.capital_owner.as_mut()?.workers.get_mut(id)?;
+    let child = worker.child.as_mut().filter(|child| child.id() == pid)?;
+    let observed = child.try_wait();
+    if matches!(&observed, Ok(Some(_))) {
+        worker.child = None;
+    }
+    Some(observed)
+}
+
+pub(super) fn stopped(rt: &mut Runtime, id: &StrategyId) {
+    let Some(owner) = rt.capital_owner.as_mut() else {
+        return;
+    };
+    owner.offline.remove(id);
+    if let Some(worker) = owner.workers.get_mut(id) {
+        worker.ready = None;
+        if let Some(child) = worker.child.take() {
+            reap(child);
+        }
+        rt.gateway.close_capital_lease(id);
+    }
+}
+
+fn worker_root(config: &ServiceConfig, lease: Digest) -> PathBuf {
+    config
+        .status_file
+        .with_extension("capital-workers")
+        .join(lease.hex())
+}
+
+pub(super) fn trusted_worker_state_dir(rt: &Runtime, strategy: &StrategyId) -> Option<PathBuf> {
+    let worker = rt.capital_owner.as_ref()?.workers.get(strategy)?;
+    worker
+        .ordered
+        .then(|| worker_root(&rt.config, worker.lease))
+}
+
+pub(super) fn offline_workers(rt: &Runtime) -> impl Iterator<Item = (&StrategyId, &Session)> {
+    rt.capital_owner
+        .iter()
+        .flat_map(|owner| owner.offline.iter())
+        .map(|(id, worker)| (id, &worker.session))
+}
+
+pub(super) fn restart_cut(rt: &Runtime, id: &StrategyId) -> Option<u64> {
+    rt.capital_owner
+        .as_ref()?
+        .offline
+        .get(id)
+        .map(|worker| worker.head_at_disconnect)
+}
+
+pub(super) fn restart_attached(rt: &mut Runtime, id: &StrategyId, input_head: u64, accepted: u64) {
+    let Some(owner) = rt.capital_owner.as_mut() else {
+        return;
+    };
+    owner.offline.remove(id);
+    if let Some(recovery) = owner
+        .workers
+        .get_mut(id)
+        .and_then(|worker| worker.recovery.as_mut())
+    {
+        recovery.phase = RecoveryPhase::Replaying {
+            input_head,
+            accepted,
+        };
+    }
+}
+
+pub(super) fn detached(rt: &mut Runtime, mut session: Session) {
+    let _ = session.writer.close_with_reason("PEER_DISCONNECTED");
+    let Some(id) = session.strategy.clone() else {
+        return;
+    };
+    if rt
+        .final_stops
+        .get(&id)
+        .is_some_and(|state| state.owner_session == session.id)
+        || rt.worker_by_strategy.get(&id) != Some(&session.id)
+    {
+        return;
+    }
+    rt.worker_by_strategy.remove(&id);
+    let Some(owner) = rt.capital_owner.as_mut() else {
+        return;
+    };
+    let Some(worker) = owner.workers.get_mut(&id) else {
+        return;
+    };
+    if worker.ready.take() != Some(session.id) {
+        return;
+    }
+    // A consumed one-shot keeps its original pending handoff, if any. Other
+    // placements must acquire a different lease on the replacement Worker.
+    if worker.single && worker.receipt.is_some() {
+        return;
+    }
+    rt.gateway.close_capital_lease(&id);
+    if worker.ordered {
+        if let Some(head_at_disconnect) = lifecycle::history_head(&session) {
+            owner.offline.insert(
+                id,
+                OfflineWorker {
+                    session,
+                    head_at_disconnect,
+                },
+            );
+        }
+    }
+}
+
+fn may_recover_ordered(rt: &Runtime, id: &StrategyId) -> bool {
+    let Some(owner) = rt.capital_owner.as_ref() else {
+        return false;
+    };
+    sends_open(rt)
+        && owner.venue_funding_verified
+        && !owner.risk_blocked
+        && owner.deferred_revoke.is_none()
+        && !rt.stopped_strategies.contains(id)
+        && !rt.gateway.is_strategy_stopped(id)
+        && !rt.gateway.identity_conflicted(id)
+        && !rt.durable_fences.contains_key(id)
+        && rt.core().capital().active_contract(id, now_ms()).is_some()
+        && owner.workers.get(id).is_some_and(|worker| {
+            worker.ordered
+                && worker.ordered_ready
+                && worker.restart_release
+                && worker.resume_allowed
+                && (!worker.single || worker.receipt.is_none())
+        })
+}
+
+pub(super) fn block_ordered_recovery(rt: &mut Runtime, id: &StrategyId, reason: &'static str) {
+    let Some(owner) = rt.capital_owner.as_mut() else {
+        return;
+    };
+    let Some(worker) = owner.workers.get_mut(id).filter(|worker| worker.ordered) else {
+        return;
+    };
+    if let Some(recovery) = worker.recovery.as_mut() {
+        recovery.phase = RecoveryPhase::Blocked(reason);
+    }
+    worker.error = Some(reason);
+    worker.ready = None;
+    owner.offline.remove(id);
+    rt.gateway.close_capital_lease(id);
+    if let Some(sid) = rt.worker_by_strategy.remove(id) {
+        if let Some(mut session) = rt.sessions.remove(&sid) {
+            let _ = session
+                .writer
+                .close_with_reason("CAPITAL_ORDERED_RECOVERY_BLOCKED");
+        }
+    }
+    if let Some(child) = worker.child.take() {
+        reap(child);
+    }
+    write_fault(
+        rt,
+        rt.faults
+            .observe("WORKER", "CAPITAL_ORDERED_WORKER", "BLOCKED", reason)
+            .set(
+                "evidence",
+                Json::object().set("strategy_id", Json::str(id.as_str())),
+            ),
+    );
+}
+
+fn poll_ordered_workers(rt: &mut Runtime) {
+    let Some(owner) = rt.capital_owner.as_mut() else {
+        return;
+    };
+    let finished: Vec<_> = owner
+        .workers
+        .iter_mut()
+        .filter_map(|(id, worker)| {
+            if !worker.ordered
+                || rt
+                    .final_stops
+                    .get(id)
+                    .is_some_and(|state| !state.is_finished())
+            {
+                return None;
+            }
+            worker
+                .child
+                .as_mut()?
+                .try_wait()
+                .transpose()
+                .map(|result| (id.clone(), result))
+        })
+        .collect();
+    for (id, result) in finished {
+        let owner = rt.capital_owner.as_mut().expect("enabled owner");
+        let worker = owner.workers.get_mut(&id).expect("ordered worker");
+        if result.is_err() {
+            block_ordered_recovery(rt, &id, "CAPITAL_ORDERED_WORKER_EXIT_UNVERIFIED");
+            continue;
+        }
+        worker.child = None;
+        let recovering = worker
+            .recovery
+            .as_ref()
+            .is_some_and(|state| !matches!(state.phase, RecoveryPhase::Recovered));
+        if recovering {
+            block_ordered_recovery(rt, &id, "CAPITAL_ORDERED_REPLACEMENT_EXITED");
+            continue;
+        }
+        if let Some(session) = rt
+            .worker_by_strategy
+            .get(&id)
+            .and_then(|sid| rt.sessions.remove(sid))
+        {
+            detached(rt, session);
+        }
+        let offline = rt
+            .capital_owner
+            .as_ref()
+            .expect("enabled owner")
+            .offline
+            .contains_key(&id);
+        if offline && may_recover_ordered(rt, &id) {
+            launch_ordered_replacement(rt, &id);
+        } else {
+            block_ordered_recovery(rt, &id, "CAPITAL_ORDERED_WORKER_OR_PREFIX_UNAVAILABLE");
+        }
+    }
+    let timed_out: Vec<_> = rt
+        .capital_owner
+        .as_ref()
+        .expect("enabled owner")
+        .workers
+        .iter()
+        .filter(|(_, worker)| {
+            worker.recovery.as_ref().is_some_and(|state| {
+                !matches!(
+                    state.phase,
+                    RecoveryPhase::Recovered | RecoveryPhase::Blocked(_)
+                ) && state.started.elapsed() > Duration::from_secs(30)
+            })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in timed_out {
+        block_ordered_recovery(rt, &id, "CAPITAL_ORDERED_RECOVERY_TIMEOUT");
+    }
+}
+
+fn launch_ordered_replacement(rt: &mut Runtime, id: &StrategyId) {
+    let mut nonce = [0_u8; 32];
+    if getrandom::fill(&mut nonce).is_err() {
+        block_ordered_recovery(rt, id, "CAPITAL_WORKER_ENTROPY_UNAVAILABLE");
+        return;
+    }
+    let owner = rt.capital_owner.as_mut().expect("enabled owner");
+    let worker = owner.workers.get_mut(id).expect("ordered worker");
+    let ticket = myrmeon_core::sha256::hex(&nonce);
+    worker.ticket = ticket.clone();
+    worker.send_lease = Digest::of(ticket.as_bytes());
+    worker.recovery = Some(OrderedRecovery {
+        phase: RecoveryPhase::Launching,
+        started: Instant::now(),
+    });
+    let path = worker_root(&rt.config, worker.lease).join("worker.json");
+    let tx = owner.tx.clone();
+    let id = id.clone();
+    thread::spawn(move || {
+        let child = lifecycle::spawn_worker(&path, &ticket);
+        if let Err(error) = tx.send(Event::CapitalWorkerLaunched(id, ticket, child)) {
+            if let Event::CapitalWorkerLaunched(_, _, Ok(child)) = error.0 {
+                reap(child);
+            }
+        }
+    });
+}

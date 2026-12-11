@@ -1,0 +1,88 @@
+{
+  "schema": "myrmeon-lane/1",
+  "mode": "LIVE",
+  "principal": "local-research",
+  "service": {
+    "domain": {
+      "venue": "polymarket",
+      "product": "PREDICTION_CLAIM",
+      "instrument": "replace-with-discovered-instrument",
+      "account": "replace-with-vault-account"
+    },
+    "base": "replace-with-discovered-instrument",
+    "quote": "pUSD",
+    "fee_bps": 0,
+    "balances": {
+      "pUSD": "0"
+    },
+    "allocations": [],
+    "inventory": [],
+    "capital": {
+      "policy": "FIXED_CAPITAL",
+      "cap": "0"
+    },
+    "limits": {
+      "min_order_notional": "1",
+      "max_order_notional": "0",
+      "max_in_flight_notional": "0",
+      "max_open_orders": 0,
+      "price_band_bps": 500
+    },
+    "risk_contract_version": "risk/1",
+    "order_deadline_ns": 5000000000,
+    "market_sources": [
+      {
+        "venue": "polymarket",
+        "product": "PREDICTION_CLAIM",
+        "instrument": "replace-with-discovered-instrument",
+        "authorized_scope": "data:public:polymarket",
+        "channels": [
+          "BOOK_SNAPSHOT",
+          "BOOK_DELTA",
+          "TRADE",
+          "QUOTE"
+        ]
+      }
+    ],
+    "allow_auto_recovery": false,
+    "venue": {
+      "adapter": "POLYMARKET_NATIVE_LIVE",
+      "credential_ref": "replace-with-vault-account",
+      "credential_revision": 1,
+      "timeout_ms": 5000,
+      "polygon_rpc_url": "https://polygon.drpc.org",
+      "claims": [
+        {
+          "market": {},
+          "asset_id": "replace-with-discovered-asset-id",
+          "tick_size": "0",
+          "fee_upper_bps": 0
+        }
+      ]
+    }
+  },
+  "reader": {
+    "venue": "polymarket",
+    "product": "PREDICTION_CLAIM",
+    "instrument": "replace-with-discovered-instrument",
+    "authorized_scope": "data:public:polymarket",
+    "channels": [
+      "BOOK_SNAPSHOT",
+      "BOOK_DELTA",
+      "TRADE",
+      "QUOTE"
+    ],
+    "feed_mode": "wire",
+    "interval_ms": 100,
+    "publish_depth": 2,
+    "wire_protocol": "polymarket",
+    "wire_public_ws": "OFFICIAL",
+    "polymarket_market": {}
+  },
+  "worker_request": "approved-worker-request.json",
+  "live_grant": {
+    "authorization_ref": "replace-with-approved-reference",
+    "auth_generation": 1,
+    "max_order_deadline_ns": 2000000000
+  }
+}

@@ -1,0 +1,8 @@
+# Official Model Context Protocol (MCP) Python SDK - pinned.
+#
+# Installed into the independent Python 3.12 environment at mcp/.venv.
+# Full transitive closure is recorded in requirements.lock.txt (generated from
+# the provisioned environment).
+mcp==2.3.0
+
+zstandard==0.25.0; python_version < "3.14"

@@ -1,0 +1,9 @@
+Component: itertools 0.10.5
+Ecosystem: cargo-native
+License: MIT/Apache-2.0
+Authors: bluss
+Source: https://github.com/rust-itertools/itertools
+Package: https://crates.io/crates/itertools/0.10.5
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,121 @@
+# Myrmeon command reference
+
+This index covers the local MCP tools and eight Windows native executables. In a connected agent session you can ask in ordinary language. The agent discovers the schema with `tools/list`, selects a tool and supplies structured arguments. A shell command runs a local executable.
+
+**Example** · “Which BTC datasets can I use?” → `list_datasets` → select the venue, product and channel → `get_dataset_quality` with the returned dataset ID. For a worked research and Paper workflow see the [agent guide](../AGENTS.md).
+
+In the tables, required and optional are top-level argument names from the advertised schema. Use the live schema for types, allowed values and nested objects. Scope names describe the authenticated principal. Some operations also require an external approval, a connected service or an allowlisted operator.
+
+## Connection, control and storage · 连接、控制与存储
+
+| MCP tool | Purpose | Required | Optional | Scope | Effect |
+| --- | --- | --- | --- | --- | --- |
+| `get_local_activity` | Identify the principal and find its recent commands · 查权限与回执 | — | `command_id` | Authenticated principal with an unexpired grant | Read |
+| `status` | Read connected Service status and the task summary · 查系统状态 | — | — | `control` | Read |
+| `system_status` | Compatibility alias for status · 同一状态的兼容名称 | — | — | `control` | Read |
+| `get_storage_usage` | Check storage, free space, growth and policy · 查占用和增长 | — | — | `data` | Sample |
+| `set_storage_retention` | Change expiry policy for retired archives · 修改归档清理政策 | `kind` | `days` | `data` | Change policy |
+| `request_stop` | Stop one strategy, or the lane if strategy is omitted · 停指定策略或整个通道 | — | `strategy`, `reason`, `command_id` | `control` | STOP |
+| `request_recovery` | Request approved economic recovery · 按已有审批申请恢复 | `command_id` | `approval_ref`, `reason` | `control` | Request recovery |
+
+## Capital-managed Live · Live 本金管理
+
+Every managed request binds `grant_id` and `grant_generation` on the configured lane. Mutations also use a stable `command_id`. The local operator issues or revokes the upper grant through `Myrmeon.py capital grant` or `capital revoke`, and issues a private task capability with `capital delegate`. [Setup and exact input examples](lane-operations.md#set-up-a-capital-managed-live-owner)
+
+| MCP tool | Purpose | Additional fields | Scope |
+| --- | --- | --- | --- |
+| `capital_status` | Read scoped native grant, allocations and live contract status · 查本用途授权与资金分配 | Optional `execution_id` | `capital_use` or `capital_manage` |
+| `capital_allocate` | Create a permanent principal allocation · 分配本金 | `allocation_id`, `task_id`, `strategy_id`, `amount`, `allow_additional_principal` | `capital_manage` |
+| `capital_split` | Create separate strategy allocations from eligible capital · 拆分本金 | `source_allocation_id`, `allocations` | `capital_manage` |
+| `capital_top_up` | Increase eligible allocation principal · 追加本金 | `allocation_id`, `amount` | `capital_manage` |
+| `capital_set_profit_policy` | Set the allocation's profit policy · 设置资金簿利润政策 | `allocation_id`, `reinvest_bps`, optional `period_ms` | `capital_manage` |
+| `capital_settle_profit` | Settle eligible realized profit under its policy · 按政策结算已实现利润 | `allocation_id` | `capital_manage` |
+| `capital_preflight_contract` | Check and bind an exact candidate with an existing allocation · 合同预审 | `allocation_id`, `contract_id`, `generation`, `expires_at_ms`, `kind`, `strategy_request`, `execution_id` for single execution | `capital_use` |
+| `capital_activate_contract` | Activate the exact continuous contract returned by preflight · 启用持续合同 | `contract` | `capital_use` |
+| `submit_single_contract` | Submit the exact single contract returned by preflight · 提交一次合同 | `contract`. Standalone prepared contracts use `execution_id`, `manifest_digest` and `program_digest` in their original form. | `capital_use` for managed, `execute_once` for standalone |
+
+## Market and historical data · 行情与历史数据
+
+| MCP tool | Purpose | Required | Optional | Scope | Effect |
+| --- | --- | --- | --- | --- | --- |
+| `list_market_sources` | Discover supported sources, channels and fields · 查行情能力 | — | — | `data` | Read |
+| `get_market_snapshot` | Inspect the managed Paper lane's current Reader facts and book · 查当前行情 | — | `alias`, `instrument`, `venue`, `product` | `data` | Read |
+| `list_market_captures` | Find existing Reader captures · 查已有采集 | — | `instrument`, `venue`, `limit` | `data` | Read |
+| `read_market_capture` | Read a verified finalized Raw capture preview · 读已封存采集预览 | `key` | `channel`, `start_ns`, `end_ns`, `limit` | `data` | Read |
+| `read_recent_market` | Read a bounded active capture window by local availability · 读活跃采集窗口 | `key` | `channel`, `lookback_ns`, `start_ns`, `end_ns`, `after_raw_seq`, `max_bytes`, `limit` | `data` | Read |
+| `list_datasets` | Find recorded data and simulated execution targets · 找数据和回测标的 | — | — | `data` | Read |
+| `get_dataset_quality` | Inspect provenance, coverage, depth and gaps · 查数据质量 | `dataset_id` | — | `data` | Inspect data |
+| `read_market_history` | Read observations within the selected available-time interval · 读历史记录 | `dataset_id` | `expected_sha256`, `start_ns`, `end_ns`, `offset`, `limit` | `data` | Read |
+| `prepare_backtest_data` | Prepare selected operator-registered archives in the local cache · 下载或复用已登记数据 | `dataset_ids` | — | `data` | Prepare cache |
+| `discover_polymarket_markets` | Discover public markets and outcomes · 找预测市场与结果资产 | — | `cursor`, `limit`, `closed` | `data` | Public query |
+| `read_polymarket_book` | Read a public order book for a market and outcome · 查指定结果的盘口 | `market_id`, `outcome` | — | `data` | Public query |
+| `read_polymarket_trades` | Page through public trades for a condition · 查指定条件的成交 | `condition_id` | `cursor`, `limit` | `data` | Public query |
+
+## Strategy design and learning · 策略设计与计算
+
+| MCP tool | Purpose | Required | Optional | Scope | Effect |
+| --- | --- | --- | --- | --- | --- |
+| `list_components` | Discover compiled indicators and learning components · 找指标和学习组件 | — | — | `research` | Read |
+| `get_strategy_language` | Discover operands, actions and example programs · 查表达式和动作 | — | — | `research` | Read |
+| `compose_strategy` | Build and validate a strategy artifact · 组合策略并保存计划 | `strategy_id`, `strategy_version`, `execution_scope`, `source_bindings`, `program`, `decision_triggers` | `component_plan`, `plan_id`, `order_deadline_ns`, `resource_limits` | `research`, `data` | Compose |
+| `get_component_plan` | Reopen a saved component plan · 读取计算计划 | `plan_id` | — | `research` | Read |
+| `validate_strategy_manifest` | Validate an exact strategy request and obtain its digest · 验证版本和摘要 | `request` | — | `research`, `data` | Validate |
+
+## Backtests and results · 回测与结果
+
+| MCP tool | Purpose | Required | Optional | Scope | Effect |
+| --- | --- | --- | --- | --- | --- |
+| `list_backtest_versions` | Find strategy versions eligible for replay · 查可回测的版本 | — | `strategy_id`, `strategy_version`, `manifest_digest` | `research`, `data` | Read |
+| `submit_backtest` | Queue native Replay with the independent local Supervisor and return a durable task ID · 提交后台回测 | `command_id` | `preset_id`, `reason`, `strategy_ref`, `initial_capital`, `request`, `datasets`, `target_id`, `window`, `quality`, `event_limit`, `decision_limit`, `fill_limit`, `fee_bps`, `spot_fees`, `perp`, `send_delay_ns`, `fill_visibility_ns`, `market_policy` | `research`, `data` | Queue job |
+| `cancel_backtest` | Request cancellation of a backtest owned by the current principal · 取消回测 | `task_id`, `command_id` | `reason` | `research`, `data` | Request cancellation |
+| `get_task` | Read your task state and outcome · 查进度与结果状态 | `task_id` | — | Task owner¹ | Read |
+| `list_backtest_runs` | Find your previous runs and task IDs · 找历史实验 | — | `before`, `strategy_id`, `strategy_version`, `manifest_digest`, `limit` | `research`, `data` | Read |
+| `read_backtest_result` | Read a saved report, field or page · 读取报告与明细 | `task_id` | `field`, `offset`, `limit` | `research`, `data` | Read |
+
+## Paper operations · Paper 策略运行
+
+| MCP tool | Purpose | Required | Optional | Scope | Effect |
+| --- | --- | --- | --- | --- | --- |
+| `submit_strategy_plan` | Prepare or install an approved Paper version · 准备或安装策略版本 | `command_id`, `request` | `approval_ref`, `prepare_only`, `reason` | `deploy` | Deploy / prepare |
+| `request_paper_activation` | Activate an installed version under its approval · 激活策略 | `task_id`, `command_id`, `approval_ref` | — | `deploy` | Activate |
+| `get_strategy_versions` | Inspect installed and superseded versions · 查安装与运行状态 | `strategy_id` | — | `control` | Read |
+| `get_paper_strategy` | Read assets (section `assets`), strategy, orders, fills or decision details · 查资产和交易明细 | `strategy_id`, `section` | `strategy_version`, `offset`, `limit` | `control` | Read |
+
+¹ For your own task, `get_task` accepts control scope, or the scopes for that task type (research and data for Backtest, deploy for installation).
+
+- For `submit_backtest`, select a supported request shape: an operator preset or a strategy version/request with the matching target and data selections. A command ID alone cannot start a useful run.
+- For `compose_strategy`, supply a component plan or refer to a saved plan. For `submit_strategy_plan` and activation, follow the [approval and readiness procedure](../mcp/LIFECYCLE.md).
+- `set_storage_retention` additionally checks the storage administrator allowlist. Omitting `days` disables expiry for that class. A policy change affects subsequent cleanup.
+- Use `request_stop` with the strategy ID when the intention is to stop only that strategy. Economic recovery and permission to send are separate operations.
+
+## Native Windows commands · 本机命令
+
+Use the executable in the installation’s `bin/` directory or its full path in a portable build. Each executable supports `--help`. Here `FILE` denotes a local configuration or request file. Services need their corresponding configuration.
+
+| Executable | Common entry points | Purpose |
+| --- | --- | --- |
+| `myrmeon-control` | `credentials setup`, `credentials status`, `capital grant`, `capital revoke`, `capital delegate`, `--config FILE --action status` | Open the private local credential window, manage reviewed capital authority and task capabilities, or inspect redacted account and Service status. |
+| `myrmeon-reader` | `--market-catalog`, `--config FILE`, `--polymarket-claims`, `--polymarket-receipt`, `--polymarket-resolution`, `--polymarket-redemption-receipt` | Discover market capabilities, run a Reader or inspect Polymarket claims, receipts, finalized payout weights and redemption transactions. |
+| `myrmeon-replay` | `--config FILE --out REPORT`, `--research` | Run a native Backtest or handle a structured research request. |
+| `myrmeon-strategy-worker` | `--config FILE` | Run the configured strategy calculation and inference process. |
+| `myrmeon-trading-service` | `--config FILE` | Start the configured Economic Core and Gateway. |
+| `myrmeon-journal` | `--config FILE` | Run economic Journal persistence. |
+| `myrmeon-sim-venue` | `--config FILE` | Run the independent simulated venue for configured Paper execution. |
+| `myrmeon-supervisor` | `--config FILE`, `--cpu-topology`, `--cpu-plan FILE`, `--cpu-ui FILE PYTHON DASHBOARD PORT` | Supervise configured local processes or inspect/apply their CPU configuration. |
+
+Other operator commands on `myrmeon-control` include `credentials apply`, `credentials verify`, `credentials inspect-live`, `credentials authorize-live` and `inspect-live-worker FILE`. Credential entry, authenticated read verification and enabling real sending are three distinct operations. For request fields, see [local operator instructions](credentials.md).
+
+Service control actions accepted with `--config FILE --action ACTION` are `status`, `stop`, `recover`, `start-recovered-paper`, `install-strategy`, `activate-strategy`, `strategy-status` and `strategy-view`. Use the configured operator identity and the corresponding request/approval; starting a service and issuing an order are different operations.
+
+## Requests to use as examples
+
+Replace uppercase sample IDs with identities returned by the installed lane or granted by the operator. A `REQUEST` placeholder denotes the complete JSON object returned by composition, supplied directly as an object. Query [the capabilities manual](../CAPABILITIES.md) for effects, failure conditions and mode-specific setup.
+
+- Discovery and health use `get_local_activity {}`, `status {}` or `system_status {}`, `get_storage_usage {}`, `list_market_sources {}`, `list_datasets {}`, `list_components {}` and `get_strategy_language {}`. `get_local_activity {"command_id":"COMMAND"}` can reopen a recorded receipt. For research methods, use `read_research_method {}` and then the returned catalogue entry's `method` and `revision` with the research grant.
+- History and availability use `get_market_snapshot {"alias":"spot-book"}`, `get_dataset_quality {"dataset_id":"DATASET"}`, `read_market_history {"dataset_id":"DATASET","offset":0,"limit":100}` and `prepare_backtest_data {"dataset_ids":["DATASET"]}`. Use `discover_polymarket_markets {"limit":20,"closed":false}`, `read_polymarket_book {"market_id":"MARKET","outcome":"Yes"}` and `read_polymarket_trades {"condition_id":"CONDITION","limit":20}` for public prediction data.
+- Strategy work uses `compose_strategy` with the bound scope, full sources and the discovered example program, `get_component_plan {"plan_id":"PLAN"}` and `validate_strategy_manifest {"request":REQUEST}`. List compatible reusable outputs with `list_backtest_versions {"strategy_id":"STRATEGY"}`. Submit with `submit_backtest {"command_id":"EXPERIMENT","request":REQUEST,"target_id":"TARGET","datasets":[{"alias":"spot-book","dataset_id":"DATASET"}],"initial_capital":"100"}`.
+- Task and results use `get_task {"task_id":"TASK"}`, `list_backtest_runs {"limit":20}` and `read_backtest_result {"task_id":"TASK","field":"ledger","offset":0,"limit":4096}`. Read the return envelope and repeat its next offset where present.
+- Paper uses `get_strategy_versions {"strategy_id":"STRATEGY"}` and `get_paper_strategy {"strategy_id":"STRATEGY","section":"orders","limit":20}`. Approved deploy uses `submit_strategy_plan {"command_id":"INSTALL","request":REQUEST,"approval_ref":"APPROVAL","prepare_only":true}` then `request_paper_activation {"task_id":"TASK","command_id":"ACTIVATE","approval_ref":"APPROVAL"}`.
+- Only for approved operating actions, `request_stop {"strategy":"STRATEGY","reason":"operator request"}`, `request_recovery {"command_id":"RECOVERY"}` and `set_storage_retention {"kind":"raw","days":30}` use separate scope and authorization rules.
+
+All eight programs support `--help` and `--version`. `myrmeon-replay --research` and the Polymarket Reader operators consume structured input from stdin. Commands taking `--config` should point at the operator's external file. Validate a management reply's schema, scope and status as well as the process exit code. [Install](../INSTALL.md) · [Troubleshooting](../TROUBLESHOOTING.md)

@@ -1,0 +1,9 @@
+Component: ff 0.13.1
+Ecosystem: cargo-native
+License: MIT/Apache-2.0
+Authors: Sean Bowe <ewillbefull@gmail.com>; Jack Grigg <thestr4d@gmail.com>
+Source: https://github.com/zkcrypto/ff
+Package: https://crates.io/crates/ff/0.13.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,9 @@
+Component: ahash 0.8.15
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: Tom Kaitchuck <Tom.Kaitchuck@gmail.com>
+Source: https://github.com/tkaitchuck/ahash
+Package: https://crates.io/crates/ahash/0.8.15
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

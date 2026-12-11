@@ -1,0 +1,13 @@
+{
+  "work_dir": "<absolute external data directory>/lane",
+  "boot_file": "<absolute external data directory>/lane/boot",
+  "components": {},
+  "scenario": [],
+  "report_path": "<absolute external data directory>/lane/supervisor-report.json",
+  "control_addr": "127.0.0.1:18522",
+  "token": "<same local IPC secret>",
+  "control_token": "<operator control secret>",
+  "mode": "PAPER",
+  "scope": "<venue>-<instrument>",
+  "shutdown": false
+}

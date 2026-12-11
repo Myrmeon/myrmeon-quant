@@ -1,0 +1,9 @@
+{
+  "control_addr": "127.0.0.1:18522",
+  "boot_file": "<absolute external data directory>/lane/boot",
+  "token": "<same local IPC secret>",
+  "control_token": "<operator control secret>",
+  "scope": "<venue>-<instrument>",
+  "mode": "PAPER",
+  "principal": "<approved control principal>"
+}

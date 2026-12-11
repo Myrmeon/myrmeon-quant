@@ -1,0 +1,22 @@
+{
+  "mode":"PAPER","bind":"127.0.0.1:18522",
+  "token":"<same local IPC secret>","control_token":"<distinct operator control secret>",
+  "boot_file":"<external data directory>/lane/boot",
+  "ready_file":"<external data directory>/lane/service-ready.json",
+  "status_file":"<external data directory>/lane/service-status.json",
+  "stop_file":"<external data directory>/lane/service-stop.json",
+  "logical_run":"<persistent logical run ID>","timeline":"<matching lane timeline>",
+  "client_namespace":"<persistent unique order namespace>",
+  "domain":{"domain_id":"<unique domain ID>","risk_domain":"<approved risk domain>","account":"<synthetic account ID>","venue":"binance-spot","instrument":"BTCUSDT","product":"SPOT"},
+  "base":"BTC","quote":"USDT","fee_bps":0,
+  "balances":{"BTC":"0","USDT":"0"},"allocations":[],"inventory":[],
+  "venue":{"addr":"127.0.0.1:18523","token":"<same local IPC secret>"},
+  "journal":{"addr":"127.0.0.1:18521","token":"<same local IPC secret>"},
+  "risk_contract_version":"risk/1",
+  "limits":{"min_order_notional":"0","max_order_notional":"0","max_in_flight_notional":"0","max_open_orders":0,"price_band_bps":0},
+  "capital":{"policy":"FIXED_CAPITAL","cap":"0"},
+  "order_deadline_ns":5000000000,
+  "strategy_management":{"principal":"<approved control principal>","managed_strategies":[],"approvals_file":"<external operator config directory>/approvals.json"},
+  "market_sources":[{"venue":"binance-spot","product":"SPOT","instrument":"BTCUSDT","authorized_scope":"<configured Binance Spot market-data scope>"}],
+  "allow_auto_recovery":false
+}

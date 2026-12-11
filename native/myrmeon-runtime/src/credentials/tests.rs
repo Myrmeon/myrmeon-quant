@@ -1,0 +1,401 @@
+use super::*;
+
+fn test_store(label: &str) -> Store {
+    let folder = std::env::temp_dir().join(format!(
+        "myrmeon-{label}-{}-{}",
+        std::process::id(),
+        jsonutil::now_ns()
+    ));
+    Store { path: folder }
+}
+
+fn put(account: &str, command: &str, expected: i64, scope: &str, environment: &str) -> Json {
+    Json::object()
+        .set("action", Json::str("put"))
+        .set("account_id", Json::str(account))
+        .set("expected_revision", Json::int(expected))
+        .set("command_id", Json::str(command))
+        .set("venue", Json::str("binance"))
+        .set("product", Json::str("SPOT"))
+        .set("environment", Json::str(environment))
+        .set("account_scope", Json::str(scope))
+        .set("signature_type", Json::str("HMAC_SHA256"))
+        .set(
+            "credentials",
+            Json::object()
+                .set("api_key", Json::str("fixture-x-canary"))
+                .set(
+                    "hmac_secret",
+                    Json::str(format!("fixture-test-secret-{command}")),
+                ),
+        )
+}
+
+fn lifecycle(account: &str, action: &str, expected: i64) -> Json {
+    Json::object()
+        .set("action", Json::str(action))
+        .set("account_id", Json::str(account))
+        .set("expected_revision", Json::int(expected))
+        .set("command_id", Json::str(action))
+}
+
+#[test]
+fn testnet_registration_fails_without_creating_a_catalogue() {
+    let store = test_store("testnet-unsupported");
+    let request = SecretJson(put("sandbox", "register", 0, "12345", "TESTNET"));
+    assert!(apply(&store, &request.0).unwrap_err().to_string().contains("TESTNET_UNSUPPORTED"));
+    assert!(!store.path.exists());
+}
+
+#[test]
+fn lease_blocks_changes_and_stale_generation_keeps_reconciliation_only() {
+    let store = test_store("lease");
+    let command = SecretJson(put("alpha", "put", 0, "12345", CONTROLLED));
+    let initial = apply(&store, &command.0).unwrap();
+    assert_eq!(initial, apply(&store, &command.0).unwrap());
+    assert!(!initial.canonical_string().contains("canary"));
+    assert!(!initial.canonical_string().contains("12345"));
+    let mut r = Reference {
+        id: "alpha".into(),
+        revision: 1,
+    };
+    let lease = r
+        .load_bound(&store, "binance", Product::Spot, "owner".into())
+        .unwrap();
+    assert!(lease.can_write);
+    assert!(lease.confirm("6789").is_err());
+    lease.confirm("12345").unwrap();
+
+    let revoke = lifecycle("alpha", "revoke", 1);
+    assert!(
+        apply(&store, &revoke)
+            .unwrap_err()
+            .to_string()
+            .contains("ACCOUNT_IN_USE")
+    );
+    assert!(
+        r.load_bound(&store, "binance", Product::Spot, "owner".into())
+            .is_err()
+    );
+    drop(lease);
+    assert!(
+        r.load_bound(&store, "binance", Product::Spot, "different-owner".into())
+            .is_err()
+    );
+    assert!(apply(&store, &put("alias", "put-alt", 0, "12345", CONTROLLED)).is_err());
+    assert!(apply(&store, &revoke).is_ok());
+    let reopened = r
+        .load_bound(&store, "binance", Product::Spot, "owner".into())
+        .unwrap();
+    assert!(!reopened.can_write);
+    assert_eq!(
+        reopened.secret("hmac_secret").unwrap(),
+        command
+            .0
+            .get("credentials")
+            .unwrap()
+            .str_field("hmac_secret")
+            .unwrap()
+    );
+    drop(reopened);
+
+    let rotation = SecretJson(put("alpha", "rotate", 2, "12345", CONTROLLED));
+    assert!(apply(&store, &rotation.0).is_ok());
+    assert!(
+        apply(&store, &revoke)
+            .unwrap_err()
+            .to_string()
+            .contains("STALE")
+    );
+    r.revision = 3;
+    assert!(
+        r.load_bound(&store, "binance", Product::Spot, "owner".into())
+            .unwrap()
+            .can_write
+    );
+    let deleted = apply(&store, &lifecycle("alpha", "delete", 3)).unwrap();
+    assert_eq!(
+        deleted.get("account").unwrap().str_field("state"),
+        Ok("DELETED")
+    );
+    assert_eq!(
+        deleted
+            .get("account")
+            .unwrap()
+            .bool_field("reconciliation_retained"),
+        Ok(true)
+    );
+    assert!(
+        r.load_bound(&store, "binance", Product::Spot, "owner".into())
+            .is_err()
+    );
+    r.revision = 1;
+    assert!(
+        !r.load_bound(&store, "binance", Product::Spot, "owner".into())
+            .unwrap()
+            .can_write
+    );
+
+    let projection = status(&store).unwrap().canonical_string();
+    assert!(!projection.contains("fixture-") && !projection.contains("12345"));
+    #[cfg(windows)]
+    {
+        let sealed = std::fs::read(store.path.join("catalogue.sec")).unwrap();
+        let haystack = String::from_utf8_lossy(&sealed);
+        assert!(!haystack.contains("fixture-") && !haystack.contains("12345"));
+    }
+}
+
+#[test]
+fn environment_and_product_checks_refuse_material_without_disclosing_it() {
+    let store = test_store("bad");
+    assert_eq!(
+        status(&store)
+            .unwrap()
+            .get("accounts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(!store.path.exists());
+    let wrong = put("exc", "try", 0, "99", "PAPER");
+    assert!(
+        apply(&store, &wrong)
+            .unwrap_err()
+            .to_string()
+            .contains("ENVIRONMENT")
+    );
+    let keyless = put("exc", "try", 0, "99", CONTROLLED).set("credentials", Json::object());
+    assert!(apply(&store, &keyless).is_err());
+    let wrong_signature =
+        put("exc", "try", 0, "99", CONTROLLED).set("signature_type", Json::str("RSA"));
+    assert!(
+        apply(&store, &wrong_signature)
+            .unwrap_err()
+            .to_string()
+            .contains("SIGNATURE")
+    );
+    let production = SecretJson(put("exc", "try", 0, "99", "LIVE"));
+    let reply = apply(&store, &production.0).unwrap();
+    assert_eq!(
+        reply.get("account").unwrap().str_field("verification"),
+        Ok("NOT_TESTED")
+    );
+    assert_eq!(
+        reply.get("account").unwrap().bool_field("live_enabled"),
+        Ok(false)
+    );
+    let binding = Reference {
+        id: "exc".into(),
+        revision: 1,
+    };
+    let denied = binding.load_bound(&store, "binance", Product::Spot, "owner".into());
+    assert!(matches!(denied, Err(e) if e.to_string().contains("NOT_AUTHORIZED")));
+    apply(&store, &lifecycle("exc", "delete", 1)).unwrap();
+    let catalog = store.read().unwrap();
+    assert!(
+        slot_list(catalog.rows().unwrap().get("exc").unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn live_account_read_never_grants_sending_or_claims_recovery_ownership() {
+    let store = test_store("live-read");
+    apply(&store, &put("alpha", "put", 0, "12345", "LIVE")).unwrap();
+    let request = Json::object().set("account_id", Json::str("alpha")).set("expected_revision", Json::int(1));
+    assert!(verify_live(&store, &request, |_, _| Ok("999".into())).is_err());
+    let stale = request.clone().set("expected_revision", Json::int(2));
+    assert!(verify_live(&store, &stale, |_, _| panic!("stale reference contacted exchange")).is_err());
+    let result = verify_live(&store, &request, |_, _| Ok("12345".into())).unwrap();
+    assert_eq!(result.str_field("verification").unwrap(), "LIVE_ACCOUNT_READ_VERIFIED");
+    assert!(!result.bool_field("live_enabled").unwrap());
+    let catalog = store.read().unwrap();
+    let row = &catalog.rows().unwrap()["alpha"];
+    assert_eq!(row.get("owner"), Some(&Json::Null));
+    assert_eq!(slot_list(row).unwrap()[0].bool_field("used"), Ok(false));
+    assert!(!result.canonical_string().contains("12345"));
+    assert!(!result.canonical_string().contains("canary"));
+}
+
+#[test]
+fn live_permission_binds_exact_configuration_and_never_reopens_a_used_account_as_fresh() {
+    let store = test_store("live-approval");
+    let name = "live-user";
+    apply(&store,&put(name,"create",0,"44","LIVE")).unwrap();
+    let key = Reference { id:name.into(),revision:1 };
+    let request = Json::object().set("account_id",Json::str(name)).set("expected_revision",Json::int(1));
+    let cfg = Digest::of(b"first configured lane");
+    let origin = Digest::of(b"opening epoch");
+    assert!(authorize_revision(&store,name,1,"binance",Product::Spot,cfg).is_err());
+    verify_live(&store,&request,|_,_|Ok("44".into())).unwrap();
+    assert!(key.load_in(&store,"binance",Product::Spot,"owner".into(),Some(cfg)).is_err());
+    assert!(authorize_revision(&store,name,1,"binance",Product::Perpetual,cfg).is_err());
+    authorize_revision(&store,name,1,"binance",Product::Spot,cfg).unwrap();
+    assert!(key.load_in(&store,"binance",Product::Spot,"owner".into(),Some(Digest::ZERO)).is_err());
+    let lease=key.load_in(&store,"binance",Product::Spot,"owner".into(),Some(cfg)).unwrap();
+    lease.confirm("44").unwrap();
+    lease.bind_live_origin(true,origin).unwrap();
+    assert!(lease.bind_live_origin(true,origin).is_err());
+    assert!(lease.bind_live_origin(false,Digest::ZERO).is_err());
+    drop(lease);
+    apply(&store,&lifecycle(name,"revoke",1)).unwrap();
+    let retired=key.load_in(&store,"binance",Product::Spot,"owner".into(),Some(cfg)).unwrap();
+    assert!(!retired.can_write);
+    retired.bind_live_origin(false,origin).unwrap();
+    assert!(retired.bind_live_origin(true,origin).is_err());
+}
+
+
+fn observed_account(scope: &str) -> Json {
+    Json::object()
+        .set("identity", read_observed(Json::str(scope)))
+        .set("balances", read_observed(Json::array(vec![
+            Json::object().set("asset", Json::str("USDT")).set("free", Json::str("34.2")),
+        ])))
+}
+
+#[test]
+fn named_read_corrects_an_unused_identity_even_after_prior_read_verification() {
+    let store = test_store("named-read");
+    apply(&store, &put("rin", "legacy", 0, "12345", "LIVE")).unwrap();
+    let verification = Json::object().set("account_id", Json::str("rin")).set("expected_revision", Json::int(1));
+    verify_live(&store, &verification, |_, _| Ok("12345".into())).unwrap();
+
+    let recorded = read_account_in(&store, "rin", |_, material| {
+        assert_eq!(material.str_field("api_key"), Ok("fixture-x-canary"));
+        Ok(observed_account("67890"))
+    }).unwrap();
+    assert_eq!(recorded.str_field("binding_comparison"), Ok("MISMATCH"));
+    assert_eq!(recorded.str_field("identity_update"), Ok("UPDATED"));
+    assert_eq!(recorded.str_field("previous_identity"), Ok("12345"));
+    assert_eq!(recorded.str_field("configured_identity"), Ok("67890"));
+    assert_eq!(recorded.int_field("credential_revision"), Ok(2));
+    assert!(recorded.canonical_string().contains("34.2"));
+    assert!(!recorded.canonical_string().contains("canary"));
+    let after = status(&store).unwrap();
+    let account = &after.get("accounts").unwrap().as_array().unwrap()[0];
+    assert_eq!(account.str_field("verification"), Ok("NOT_TESTED"));
+    assert_eq!(account.bool_field("live_enabled"), Ok(false));
+    assert!(authorize_revision(&store, "rin", 2, "binance", Product::Spot, Digest::ZERO).is_err());
+
+    let repeated = read_account_in(&store, "rin", |_, _| Ok(observed_account("67890"))).unwrap();
+    assert_eq!(repeated.str_field("identity_update"), Ok("UNCHANGED"));
+    assert_eq!(status(&store).unwrap(), after);
+}
+
+#[test]
+fn named_read_keeps_balances_when_lease_approval_or_recovery_blocks_identity_update() {
+    let store = test_store("named-read-responsibility");
+    apply(&store, &put("rin", "create", 0, "12345", "LIVE")).unwrap();
+    let request = Json::object().set("account_id", Json::str("rin")).set("expected_revision", Json::int(1));
+    let key = Reference { id: "rin".into(), revision: 1 };
+    let cfg = Digest::of(b"existing authorized configuration");
+    let check_read = |reason: &str| {
+        let before = status(&store).unwrap();
+        let read = read_account_in(&store, "rin", |_, _| Ok(observed_account("67890"))).unwrap();
+        assert_eq!(read.str_field("identity_update"), Ok("RETAINED"));
+        assert!(read.str_field("identity_update_reason").unwrap().contains(reason));
+        assert!(read.canonical_string().contains("34.2"));
+        assert_eq!(read.str_field("configured_identity"), Ok("12345"));
+        assert_eq!(status(&store).unwrap(), before);
+    };
+
+    let lock = store.account_lock("rin").unwrap();
+    check_read("ACCOUNT_IN_USE_STOP_AND_EXIT");
+    drop(lock);
+    verify_live(&store, &request, |_, _| Ok("12345".into())).unwrap();
+    authorize_revision(&store, "rin", 1, "binance", Product::Spot, cfg).unwrap();
+    check_read("ACCOUNT_BINDING_HAS_LIVE_RESPONSIBILITY");
+    let lease = key.load_in(&store, "binance", Product::Spot, "owner".into(), Some(cfg)).unwrap();
+    lease.confirm("12345").unwrap();
+    drop(lease);
+    apply(&store, &put("rin", "rotate", 1, "12345", "LIVE")).unwrap();
+    check_read("ACCOUNT_BINDING_HAS_LIVE_RESPONSIBILITY");
+    let retired = key.load_in(&store, "binance", Product::Spot, "owner".into(), Some(cfg)).unwrap();
+    assert!(!retired.can_write && retired.require_scope("12345").is_ok());
+}
+
+#[test]
+fn named_read_returns_data_if_a_concurrent_rotation_preempts_identity_update() {
+    let store = test_store("named-read-concurrent");
+    apply(&store, &put("rin", "create", 0, "12345", "LIVE")).unwrap();
+    let read = read_account_in(&store, "rin", |_, _| {
+        apply(&store, &put("rin", "rotate", 1, "12345", "LIVE"))?;
+        Ok(observed_account("67890"))
+    }).unwrap();
+    assert_eq!(read.str_field("identity_update"), Ok("RETAINED"));
+    assert!(read.str_field("identity_update_reason").unwrap().contains("STALE_CREDENTIAL_REVISION"));
+    assert!(read.canonical_string().contains("34.2"));
+    let catalogue = store.read().unwrap();
+    let account = &catalogue.rows().unwrap()["rin"];
+    assert_eq!(account.int_field("revision"), Ok(2));
+    assert_eq!(account.get("binding").unwrap().str_field("account_scope"), Ok("12345"));
+}
+
+#[cfg(feature = "polymarket-native")]
+#[test]
+fn registered_polymarket_wallet_reopens_with_separate_public_and_private_reads() {
+    use crate::polymarket::{clob::tests::controlled_wallet_snapshot, signing::eoa_address, wallet::Wallet};
+    let store = test_store("poly-wallet-binding");
+    let key = k256::ecdsa::SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let signer = eoa_address(&key);
+    let fixture = Json::parse(include_str!("../../tests/fixtures/polymarket-wallet-sdk.json")).unwrap();
+    let expected = fixture.get("examples").unwrap().as_array().unwrap().iter()
+        .find(|row| row.str_field("wallet") == Ok("BEACON_DEPOSIT")).unwrap();
+    let wallet = Wallet::bind(signer, expected.str_field("funder").unwrap().parse().unwrap()).unwrap();
+    assert_ne!(wallet.signer, wallet.funder);
+    let material = SecretJson(Json::object()
+        .set("private_key", Json::str(format!("0x{}", "11".repeat(32))))
+        .set("api_key", Json::str("00000000-0000-0000-0000-000000000000"))
+        .set("api_secret", Json::str("cHVibGljLWZpeHR1cmUtb25seQ=="))
+        .set("passphrase", Json::str("public-fixture-only")));
+
+    let registered = setup::save_polymarket_wallet(&store, "poly-fixture", 0, &material.0, wallet, false).unwrap();
+    assert_eq!(registered.str_field("signature_type"), Ok("POLY_1271"));
+    assert_eq!(registered.str_field("verification"), Ok("LIVE_ACCOUNT_READ_VERIFIED"));
+    assert_eq!(registered.bool_field("live_enabled"), Ok(false));
+    assert!(!registered.canonical_string().contains(&format!("{:#x}", wallet.funder)));
+
+    let reopened = Store { path: store.path.clone() };
+    for (private, public) in [(true, true), (false, true), (true, false)] {
+        let result = read_account_in(&reopened, "poly-fixture", |bind, saved| {
+            assert_eq!(Wallet::configured(bind)?, wallet);
+            let key = crate::polymarket::clob::live_key(saved.str_field("private_key")?)?;
+            Ok(controlled_wallet_snapshot(wallet, &key, private, public))
+        }).unwrap();
+        assert_eq!(result.int_field("credential_revision"), Ok(1));
+        let readings = result.get("readings").unwrap();
+        assert_eq!(readings.get("balances").unwrap().str_field("status"), Ok(if private {"OBSERVED"} else {"UNAVAILABLE"}));
+        assert_eq!(readings.get("positions").unwrap().str_field("status"), Ok(if public {"OBSERVED"} else {"UNAVAILABLE"}));
+        let polygon = readings.get("polygon_collateral").unwrap().get("data").unwrap();
+        assert_eq!(polygon.str_field("collateral_base_units"), Ok("4000123"));
+    }
+
+    let reference = Reference { id: "poly-fixture".into(), revision: 1 };
+    let lane_hash = Digest::of(b"isolated Polymarket capability");
+    assert!(reference.load_in(&reopened, "polymarket", Product::PredictionClaim, "fixture-lane".into(),
+                             Some(lane_hash)).is_err());
+    authorize_revision(&reopened, "poly-fixture", 1, "polymarket", Product::PredictionClaim, lane_hash).unwrap();
+    let lease = reference.load_in(&reopened, "polymarket", Product::PredictionClaim, "fixture-lane".into(),
+                                  Some(lane_hash)).unwrap();
+    assert!(lease.can_write && lease.wallet == Some(wallet));
+    assert!(lease.require_scope(&format!("{:#x}", wallet.signer)).is_err());
+    lease.require_scope(&format!("{:#x}", wallet.funder)).unwrap();
+    lease.confirm(&format!("{:#x}", wallet.funder)).unwrap();
+    drop(lease);
+    let alternate = Wallet::eoa(wallet.signer);
+    assert!(setup::save_polymarket_wallet(&reopened, "poly-fixture", 1, &material.0, alternate, true)
+        .unwrap_err().to_string().contains("ACCOUNT_BINDING_HAS_LIVE_RESPONSIBILITY"));
+    let rotated = material.0.clone().set("api_key", Json::str("10101010-0101-0101-0101-010101010101"));
+    let result = setup::save_polymarket_wallet(&reopened, "poly-fixture", 1, &rotated, wallet, false).unwrap();
+    assert_eq!(result.int_field("revision"), Ok(2));
+    assert_eq!(result.bool_field("live_enabled"), Ok(false));
+    let previous = reference.load_in(&reopened, "polymarket", Product::PredictionClaim, "fixture-lane".into(),
+                                     Some(lane_hash)).unwrap();
+    assert!(!previous.can_write);
+    assert_eq!(previous.wallet, Some(wallet));
+}

@@ -1,0 +1,9 @@
+Component: quote 1.0.47
+Ecosystem: cargo-tauri-desktop
+License: MIT OR Apache-2.0
+Authors: David Tolnay <dtolnay@gmail.com>
+Source: https://github.com/dtolnay/quote
+Package: https://crates.io/crates/quote/1.0.47
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

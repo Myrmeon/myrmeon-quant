@@ -1,0 +1,42 @@
+{
+  "fixtures": {
+    "early-trigger-dataset.jsonl": {
+      "bytes": 14820,
+      "rows": 30,
+      "sha256": "2e484feb230dd3d355ba75cd016bad3b31630bdda2186450a62ec67618c78b46"
+    },
+    "gap-dataset.jsonl": {
+      "bytes": 294827,
+      "rows": 597,
+      "sha256": "489cddcd890fb179122ca48130c2f9dbc262de5ca0a6f5ffd2021cdf52f2c19a"
+    },
+    "joint-dataset.jsonl": {
+      "bytes": 296400,
+      "rows": 600,
+      "sha256": "a478fd19f61c75eb4c64dfd1ec03250c8711d1c8cece6ba910abb40f4d1ca51d"
+    },
+    "losing-period-dataset.jsonl": {
+      "bytes": 119253,
+      "rows": 240,
+      "sha256": "c6ac81697b3e101e9a7d075042b8f54c2d6d9751f2808293876ca7972825ad59"
+    },
+    "pit-funding-visibility.jsonl": {
+      "bytes": 387,
+      "rows": 1,
+      "sha256": "cbd4c20349c2c0aa8ead6259924edec1fc0bab1255c5100ade8670b5fd2f664c"
+    },
+    "pit-spot-visibility.jsonl": {
+      "bytes": 332,
+      "rows": 2,
+      "sha256": "ec0aca70526b0e781fd4d752e7c802d6760a2a4360b484be6396ccd366360c85"
+    },
+    "short-history.jsonl": {
+      "bytes": 1482,
+      "rows": 3,
+      "sha256": "6fd214876add66a3c56822e5ecda0512ef5fc488e109ecdd4e9e7ce1b3f26a8c"
+    }
+  },
+  "schema": "myrmeon-replay-paper-fixtures/1",
+  "source_dataset": "datasets/synthetic-spot-600.jsonl",
+  "source_dataset_sha256": "a478fd19f61c75eb4c64dfd1ec03250c8711d1c8cece6ba910abb40f4d1ca51d"
+}

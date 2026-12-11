@@ -1,0 +1,172 @@
+# Install and operate Myrmeon on Windows x64
+
+## Choose what to install
+
+| What you want to do | Which steps you need |
+| --- | --- |
+| Run native Replay from the command line | Verify and extract the Windows ZIP, then use `myrmeon-replay` with recorded data. Read the native runtime requirements. |
+| Use the desktop workbench or an Agent for research and Backtest | Verify and extract the ZIP, prepare Python, initialize a workspace and connect the workbench or MCP. PostgreSQL can be left unconfigured for this workflow. |
+| Run connected Paper or Live | Set up the workspace and a PostgreSQL 16 database for the Journal. Follow the operating guide to prepare the lane. Live uses a separate local operator review and authorization. |
+| Upgrade or reinstall an existing deployment | Follow [Migration](docs/MIGRATION.md). Reuse the existing workspace configuration and, for connected lanes, its Journal database and recovery state. |
+
+Choose the path that matches the work you want to do now. You can configure connected Paper or Live later. [Requirements by component](REQUIREMENTS.md) · [Run a research sample or prepare a lane](docs/lane-operations.md)
+
+## Inspect and select paths
+
+Run as the Windows user who will operate Myrmeon. Reuse compatible runtimes. The paths below are examples for a new workspace. Existing users should keep their configured paths. Historical data, database storage, Python and application state can live on other volumes. Set `$myrZip` to the actual downloaded file.
+
+```powershell
+Get-CimInstance Win32_OperatingSystem | Select-Object BuildNumber, OSArchitecture
+Get-PSDrive -PSProvider FileSystem
+
+$myrHome = Join-Path $env:LOCALAPPDATA 'Myrmeon'
+$myrProgram = Join-Path $myrHome 'installation/2.1.0'
+$myrConfig = Join-Path $myrHome 'config'
+$myrData = Join-Path $myrHome 'data'
+$myrVenv = Join-Path $myrHome 'python312'
+$myrZip = (Get-Item -LiteralPath (Read-Host 'Full path to the downloaded Myrmeon ZIP')).FullName
+Get-FileHash -LiteralPath $myrZip -Algorithm SHA256
+```
+
+Compare that hash with the checksum for the same ZIP on [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases). The executables are unsigned. Choose a new program directory before extracting.
+
+```powershell
+if (Test-Path -LiteralPath $myrProgram) { throw 'Choose a new program directory' }
+Expand-Archive -LiteralPath $myrZip -DestinationPath $myrProgram
+if (Test-Path -LiteralPath "$myrProgram/SHA256SUMS") {
+    foreach ($line in Get-Content -LiteralPath "$myrProgram/SHA256SUMS") {
+        $expected, $relative = $line -split '  ', 2
+        $item = Join-Path $myrProgram $relative
+        if ((Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ne $expected) {
+            throw "File mismatch $relative"
+        }
+    }
+} else {
+    $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath "$myrProgram/PACKAGE-MANIFEST.json" | ConvertFrom-Json
+    foreach ($row in $manifest.files) {
+        $item = Join-Path $myrProgram $row.path
+        if ((Get-Item -LiteralPath $item).Length -ne $row.size -or
+            (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ne $row.sha256) {
+            throw "File mismatch $($row.path)"
+        }
+    }
+}
+& "$myrProgram/bin/myrmeon-control.exe" --version
+```
+
+## Prepare the Python environment
+
+Use x64 CPython 3.12. The preparation script returns the selected venv's Python path after checking the dependency lock and `pip check`. Pass `-Python` to use a compatible venv on another volume, or `-VenvPath` to select an existing Myrmeon venv. With neither parameter it checks the active venv and the Myrmeon default.
+
+```powershell
+$myrPython = & "$myrProgram/scripts/Prepare-MyrmeonPython.ps1" -VenvPath $myrVenv
+```
+
+If the required runtime or dependencies are missing, install x64 CPython 3.12 only if none is available and authorize dependency installation into a dedicated venv. Add `-Python` with the path to an existing base interpreter if the launcher cannot discover it. Add `-WheelDirectory` to install from a local wheel cache. The script installs dependencies only into a new venv or one it previously created. MCP and the Tauri desktop share the returned interpreter. [Requirements](REQUIREMENTS.md) · [Troubleshooting](TROUBLESHOOTING.md)
+
+```powershell
+$myrPython = & "$myrProgram/scripts/Prepare-MyrmeonPython.ps1" -VenvPath $myrVenv -InstallMissing
+```
+
+## Initialize or adopt operator configuration
+
+The setup entry applies to the current shell. Set a fresh private ConfigRoot for this edition and retain the DataRoot that holds your reports, Skills and research memory. `-Initialize` creates missing configuration and data directories and puts new MCP and strategy runtime state under `<ConfigRoot>/runtime`. It registers missing raw and history roots in `storage.json` while preserving existing values. To use established raw or history locations, supply their existing storage settings file with `-StorageConfig` to workspace setup and desktop launch. The setup reads that file without rewriting it. Daily use omits `-Initialize`. Venue credentials use the distinct per-user Windows DPAPI store. [Install alongside an earlier edition](docs/MIGRATION.md)
+
+
+```powershell
+. "$myrProgram/scripts/Use-Myrmeon.ps1" -ConfigRoot $myrConfig -DataRoot $myrData -Principal local-research -Python $myrPython -Initialize
+```
+
+After initialization, verify that the desktop bridge, MCP server and CLI use the same `MYRMEON_STORAGE_CONFIG` and `MYRMEON_MCP_*` settings. Check registered roots and volume free space with `get_storage_usage` or in the desktop settings. If the desktop reports `INSTALL_CONFIG_MISSING`, relaunch through `Start-Myrmeon-Desktop.ps1` with the selected paths.
+
+Initialization seeds a missing `skills/INDEX.md` and retained revisions in a new Skills workspace, and creates `research-memory/GENERAL.md`, `markets/` and `strategies/` when absent. Existing or partial Skills workspaces keep their files. Use the same `MYRMEON_DATA_ROOT` for an MCP client launched outside the setup shell. [RSI Workspace](RSI-WORKSPACE.md)
+
+Analysis reports written by the Parent Agent are user data under `<DataRoot>/research-reports/`. The release package ships only the report template at `mcp/templates/research-report.md`; it never contains a user's reports, research memory, journals or credentials. Keep those external directories when upgrading or reinstalling.
+
+With approval, the operator can replace the new empty grant document with a bounded grant for a selected principal. The following prepares a separate proposal. Review it and use it as `grants.json` only when authorized. Preserve existing authority documents.
+
+```powershell
+$expires = [DateTimeOffset]::UtcNow.AddDays(7).ToUnixTimeMilliseconds() * 1000000L
+$draft = Get-Content -Raw -Encoding UTF8 -LiteralPath "$myrProgram/config/grants.example.json" | ConvertFrom-Json
+$draft.principal = 'local-research'
+$draft.grants = @(@{grant_id='local-research-initial';scopes=@('research','data');expires_at_ns=$expires})
+$proposal = $draft | ConvertTo-Json -Depth 6
+$proposalPath = Join-Path $myrConfig ("grants-proposed-" + [guid]::NewGuid().ToString() + ".json")
+[IO.File]::WriteAllText($proposalPath, $proposal, [Text.UTF8Encoding]::new($false))
+```
+
+The operator can register history and simulation targets in the external catalog. Configure absolute or catalog-relative paths, archive storage roots and any explicit HTTPS allowlist. [Market data](docs/capabilities/Market-data.md) · [Credentials](docs/credentials.md)
+
+## PostgreSQL for connected Paper and Live
+
+Choose the case that applies to your lane:
+
+- **You only use offline Backtest or MCP discovery.** Continue to the workbench and MCP setup. PostgreSQL is optional for those tasks.
+- **You have a PostgreSQL 16 server.** Reuse the approved server with a newly assigned empty database dedicated to this edition. Select the actual `psql.exe`, host, port and login role. Keep earlier lane databases with the installation that owns them. [Migration](docs/MIGRATION.md)
+- **You need a PostgreSQL server for connected lanes.** Use [Requirements](REQUIREMENTS.md) to obtain PostgreSQL 16 and the client tools. Then provision a dedicated database. The native Journal client connects without PostgreSQL TLS. Use loopback or an approved private link with independent transport protection.
+
+### Example for a new database
+
+These commands are for the database administrator creating a new role and database. Substitute the local administrator login, the installed `psql.exe` path and the actual connection details.
+
+```powershell
+$myrPsql = (Get-Command psql.exe).Source # or use the actual installed psql.exe path
+$myrPgPort = [int](Read-Host 'Port of the approved PostgreSQL server')
+& $myrPsql --version
+& $myrPsql -X -h 127.0.0.1 -p $myrPgPort -U postgres -d postgres
+```
+
+In the private `psql` console, create the application role and database. Type the new password privately when `\password` prompts for it.
+
+```sql
+CREATE ROLE myrmeon_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+\password myrmeon_app
+CREATE DATABASE myrmeon OWNER myrmeon_app TEMPLATE template0;
+\q
+```
+
+### Connect and check
+
+Use the new database's connection details in a private configuration based on the package's `config/pg.example.json`. The [Paper lane guide](docs/lane-operations.md#offline-paper-sample-and-daily-operations) shows how to pass it to `prepare`. Journal initializes the `myrmeon_journal` schema at startup and needs permission to create the schema and write its tables. Check the Journal readiness reported by `start`.
+
+If you want to check the login before starting the lane, run this with the assigned application role and database:
+
+```powershell
+$myrPsql = (Get-Command psql.exe).Source
+$myrPgHost = '127.0.0.1'
+$myrPgPort = [int](Read-Host 'Assigned PostgreSQL port')
+$myrPgUser = 'myrmeon_app'
+$myrPgDatabase = 'myrmeon'
+& $myrPsql -X -v ON_ERROR_STOP=1 -h $myrPgHost -p $myrPgPort -U $myrPgUser -d $myrPgDatabase -c "SELECT current_database(), current_user;"
+```
+
+Administrators who pre-provision database objects can apply the package's idempotent `sql/001-journal.sql` in the assigned database. The server administrator manages storage, access policy and backups.
+
+## Launch the workbench and connect MCP
+
+Start the Tauri workbench with the same Python interpreter and external roots used by MCP. If WebView2 is missing, install or repair the [Microsoft WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) first.
+
+```powershell
+& "$myrProgram/scripts/Start-Myrmeon-Desktop.ps1" -Python $myrPython -ConfigRoot $myrConfig -DataRoot $myrData -Principal local-research
+```
+
+A fresh workspace can show empty strategy, account and run lists. Run the SDK handshake from the PowerShell session where you set the installation paths, then inspect the reported principal. Tool discovery is available before a grant is active.
+
+```powershell
+. "$myrProgram/scripts/Use-Myrmeon.ps1" -ConfigRoot $myrConfig -DataRoot $myrData -Principal local-research -Python $myrPython
+& $myrPython "$myrProgram/scripts/Test-Myrmeon.py"
+```
+
+Configure an MCP client with `command` set to the full Python path and `args` containing the full `src/myrmeon/runtime/mcp_server.py` path. Provide `MYRMEON_MCP_PRINCIPAL`, `MYRMEON_DATA_ROOT` and the matching grant, state, strategy state, audit, control, catalog and approved policy paths explicitly if the host does not inherit the shell environment. Inspect `get_local_activity` and `tools/list`, then test `list_market_sources` and `list_datasets` with an approved data grant. [MCP host example](mcp/README.md#connect-a-client)
+
+## Run research and connected lanes
+
+Use [Operate a Myrmeon lane](docs/lane-operations.md) to run the provided research sample, start the independent Backtest service, or prepare and supervise Paper and Live. The product CLI allocates local ports, writes matching native configuration and runs the normal component readiness checks. A new Paper lane includes the Journal and independent SimVenue evidence paths needed to verify a same-lane restart.
+
+Connected lanes persist outside the UI and MCP client. Run the lane start command in its dedicated terminal. Complete authenticated STOP and settlement before requesting managed shutdown. For daily research, start only the Backtest service and the interfaces in use. Closing the desktop leaves independently running native lanes and background backtests in place.
+
+Install an update into a new sibling directory. Verify exact hashes, stop and reconcile the existing scope, back up external configuration and data, and switch launch paths. Keep the previous version available. The package's `scripts/install_release.ps1` can install an extracted directory or ZIP into versioned folders and report its selection via `-Status`. [Upgrade, rollback and uninstall](docs/MIGRATION.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Capabilities](CAPABILITIES.md)
+
+## Enable the Parent Agent
+
+Initialize the external research workspace with the setup command. Supply the same CPython path via `-Python` if the default launcher differs. `-InstallParentSkill` installs an optional Codex entry that routes to the selected workspace revision. Existing differing host copies are preserved. MCP hosts with a research grant can call `read_research_method` for the catalogue and then for the chosen retained revision. See [RSI Workspace](RSI-WORKSPACE.md). New workspaces include Strategy Operations. Hosts without file access can load the common entry using `read_research_method {"source":"program"}`. Existing catalogues retain their adopted methods.

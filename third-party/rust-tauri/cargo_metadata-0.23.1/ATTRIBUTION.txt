@@ -1,0 +1,9 @@
+Component: cargo_metadata 0.23.1
+Ecosystem: cargo-tauri-desktop
+License: MIT
+Authors: Oliver Schneider <git-spam-no-reply9815368754983@oli-obk.de>
+Source: https://github.com/oli-obk/cargo_metadata
+Package: https://crates.io/crates/cargo_metadata/0.23.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

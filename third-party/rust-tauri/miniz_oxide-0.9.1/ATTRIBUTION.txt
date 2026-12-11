@@ -1,0 +1,9 @@
+Component: miniz_oxide 0.9.1
+Ecosystem: cargo-tauri-desktop
+License: MIT OR Zlib OR Apache-2.0
+Authors: Frommi <daniil.liferenko@gmail.com>; oyvindln <oyvindln@users.noreply.github.com>; Rich Geldreich richgel99@gmail.com
+Source: https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
+Package: https://crates.io/crates/miniz_oxide/0.9.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

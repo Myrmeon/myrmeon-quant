@@ -1,0 +1,9 @@
+Component: tracing 0.1.44
+Ecosystem: cargo-tauri-desktop
+License: MIT
+Authors: Eliza Weisman <eliza@buoyant.io>; Tokio Contributors <team@tokio.rs>
+Source: https://github.com/tokio-rs/tracing
+Package: https://crates.io/crates/tracing/0.1.44
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

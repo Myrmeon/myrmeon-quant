@@ -1,0 +1,410 @@
+{
+  "schema": "myrmeon-local-paper-benchmark/1",
+  "date": "2026-12-10",
+  "hardware": {
+    "os": "Windows x86-64",
+    "cpu": "Intel Core i7-14650HX",
+    "ram_gb": 16,
+    "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU (8 GB; installed hardware, not a measured GPU workload)"
+  },
+  "workload": {
+    "mode": "PAPER",
+    "build": "development release build",
+    "market": "Binance Spot BTCUSDT synthetic ascending-quote fixture",
+    "strategy": "integer EMA(3,8), BUY IOC at signal ask",
+    "warmup_per_run": 8,
+    "scored_per_run": 88,
+    "rate_capacity": 500,
+    "rate_refill_per_second": 500,
+    "identity_index_enabled": false,
+    "rolling_prefix": false,
+    "periodic_economic_checkpoint_enabled": false,
+    "background_model_training": false,
+    "journal": "isolated local PostgreSQL; ordinary financial persistence retained",
+    "timing_scope": "local simulation; not exchange network, full financial settlement, or durable ACK latency"
+  },
+  "random_cadence": {
+    "evidence_status": "recomputed_from_264_scored_rows",
+    "planned_interval_ms": [
+      1,
+      5
+    ],
+    "start_boundary": "Reader-output pacing relay release before forwarding MARKET_CUT",
+    "detection_boundary": "Worker cut_handled_wall_ns",
+    "end_boundary": "first SimVenue report timestamp",
+    "quantiles": "nearest rank, ceil(q*n); each path calculated separately",
+    "seeds": [
+      {
+        "seed": 1701,
+        "fixture_sha256": "1a3d16ab32ab4ddb603a9fabafbc70e23bdc5f8f5430ad2f44a51395e0295a7a",
+        "binary_sha256": {
+          "sim-venue": "fd3b37d53444d7cdc4065d9d3cf527f95d35de0bccbd24f3adc71a75fbb6a122",
+          "journal": "63583bb4bd4e2a4ff9069e695d5e8019a01da334f25c04da5750842af26ccee6",
+          "trading-service": "29512e989634cf7aa3283d983b262719351dbe896140ae1be011c8e3704a454b",
+          "strategy-worker": "1e539b56d7fe8e05774af9153997f15e98526b7121d630188288b45fa196e742",
+          "reader": "c41c157ecd6e366887355632d007ac3986cb7ca7cbb87e3ba8abdf74904091b3",
+          "control": "6e6016a87fa556ab4d2851959c2256a7c77b82294204f5038e4a012c725119e0"
+        },
+        "results": {
+          "ground_truth": 88,
+          "captured": 82,
+          "processed": 88,
+          "sent": 88,
+          "delivered": 88,
+          "filled": 82,
+          "actual_interval": {
+            "n": 88,
+            "p50_ms": 3.5508,
+            "p95_ms": 5.1097,
+            "p99_ms": 6.537,
+            "max_ms": 6.537
+          },
+          "intervals": {
+            "<1": {
+              "ground_truth": 0,
+              "captured": 0
+            },
+            "1–2": {
+              "ground_truth": 14,
+              "captured": 9
+            },
+            "2–3": {
+              "ground_truth": 20,
+              "captured": 20
+            },
+            "3–4": {
+              "ground_truth": 23,
+              "captured": 22
+            },
+            "4–5": {
+              "ground_truth": 23,
+              "captured": 23
+            },
+            ">5": {
+              "ground_truth": 8,
+              "captured": 8
+            }
+          },
+          "miss_reasons": {
+            "BUY_IOC_LIMIT_BELOW_CURRENT_ASK": 6
+          },
+          "latency": {
+            "arrival_detect": {
+              "n": 88,
+              "p50_ms": 0.7682,
+              "p95_ms": 1.7677,
+              "p99_ms": 2.4288,
+              "max_ms": 2.4288
+            },
+            "detect_venue": {
+              "n": 88,
+              "p50_ms": 1.4766,
+              "p95_ms": 13.5855,
+              "p99_ms": 15.8689,
+              "max_ms": 15.8689
+            },
+            "arrival_venue": {
+              "n": 88,
+              "p50_ms": 2.4183,
+              "p95_ms": 14.7634,
+              "p99_ms": 17.1586,
+              "max_ms": 17.1586
+            }
+          }
+        }
+      },
+      {
+        "seed": 1702,
+        "fixture_sha256": "1a3d16ab32ab4ddb603a9fabafbc70e23bdc5f8f5430ad2f44a51395e0295a7a",
+        "binary_sha256": {
+          "sim-venue": "fd3b37d53444d7cdc4065d9d3cf527f95d35de0bccbd24f3adc71a75fbb6a122",
+          "journal": "63583bb4bd4e2a4ff9069e695d5e8019a01da334f25c04da5750842af26ccee6",
+          "trading-service": "29512e989634cf7aa3283d983b262719351dbe896140ae1be011c8e3704a454b",
+          "strategy-worker": "1e539b56d7fe8e05774af9153997f15e98526b7121d630188288b45fa196e742",
+          "reader": "c41c157ecd6e366887355632d007ac3986cb7ca7cbb87e3ba8abdf74904091b3",
+          "control": "6e6016a87fa556ab4d2851959c2256a7c77b82294204f5038e4a012c725119e0"
+        },
+        "results": {
+          "ground_truth": 88,
+          "captured": 84,
+          "processed": 88,
+          "sent": 88,
+          "delivered": 88,
+          "filled": 84,
+          "actual_interval": {
+            "n": 88,
+            "p50_ms": 3.1397,
+            "p95_ms": 4.9064,
+            "p99_ms": 6.4047,
+            "max_ms": 6.4047
+          },
+          "intervals": {
+            "<1": {
+              "ground_truth": 0,
+              "captured": 0
+            },
+            "1–2": {
+              "ground_truth": 17,
+              "captured": 15
+            },
+            "2–3": {
+              "ground_truth": 19,
+              "captured": 18
+            },
+            "3–4": {
+              "ground_truth": 26,
+              "captured": 26
+            },
+            "4–5": {
+              "ground_truth": 24,
+              "captured": 24
+            },
+            ">5": {
+              "ground_truth": 2,
+              "captured": 1
+            }
+          },
+          "miss_reasons": {
+            "BUY_IOC_LIMIT_BELOW_CURRENT_ASK": 4
+          },
+          "latency": {
+            "arrival_detect": {
+              "n": 88,
+              "p50_ms": 0.77,
+              "p95_ms": 1.5695,
+              "p99_ms": 3.2732,
+              "max_ms": 3.2732
+            },
+            "detect_venue": {
+              "n": 88,
+              "p50_ms": 1.7006,
+              "p95_ms": 9.6342,
+              "p99_ms": 11.2337,
+              "max_ms": 11.2337
+            },
+            "arrival_venue": {
+              "n": 88,
+              "p50_ms": 2.4003,
+              "p95_ms": 11.4592,
+              "p99_ms": 12.6561,
+              "max_ms": 12.6561
+            }
+          }
+        }
+      },
+      {
+        "seed": 1703,
+        "fixture_sha256": "1a3d16ab32ab4ddb603a9fabafbc70e23bdc5f8f5430ad2f44a51395e0295a7a",
+        "binary_sha256": {
+          "sim-venue": "fd3b37d53444d7cdc4065d9d3cf527f95d35de0bccbd24f3adc71a75fbb6a122",
+          "journal": "63583bb4bd4e2a4ff9069e695d5e8019a01da334f25c04da5750842af26ccee6",
+          "trading-service": "29512e989634cf7aa3283d983b262719351dbe896140ae1be011c8e3704a454b",
+          "strategy-worker": "1e539b56d7fe8e05774af9153997f15e98526b7121d630188288b45fa196e742",
+          "reader": "c41c157ecd6e366887355632d007ac3986cb7ca7cbb87e3ba8abdf74904091b3",
+          "control": "6e6016a87fa556ab4d2851959c2256a7c77b82294204f5038e4a012c725119e0"
+        },
+        "results": {
+          "ground_truth": 88,
+          "captured": 78,
+          "processed": 88,
+          "sent": 88,
+          "delivered": 88,
+          "filled": 78,
+          "actual_interval": {
+            "n": 88,
+            "p50_ms": 3.4402,
+            "p95_ms": 4.9786,
+            "p99_ms": 9.8444,
+            "max_ms": 9.8444
+          },
+          "intervals": {
+            "<1": {
+              "ground_truth": 0,
+              "captured": 0
+            },
+            "1–2": {
+              "ground_truth": 14,
+              "captured": 11
+            },
+            "2–3": {
+              "ground_truth": 24,
+              "captured": 23
+            },
+            "3–4": {
+              "ground_truth": 19,
+              "captured": 14
+            },
+            "4–5": {
+              "ground_truth": 27,
+              "captured": 26
+            },
+            ">5": {
+              "ground_truth": 4,
+              "captured": 4
+            }
+          },
+          "miss_reasons": {
+            "BUY_IOC_LIMIT_BELOW_CURRENT_ASK": 10
+          },
+          "latency": {
+            "arrival_detect": {
+              "n": 88,
+              "p50_ms": 0.7633,
+              "p95_ms": 1.6558,
+              "p99_ms": 1.8097,
+              "max_ms": 1.8097
+            },
+            "detect_venue": {
+              "n": 88,
+              "p50_ms": 1.8058,
+              "p95_ms": 4.5122,
+              "p99_ms": 6.892,
+              "max_ms": 6.892
+            },
+            "arrival_venue": {
+              "n": 88,
+              "p50_ms": 2.726,
+              "p95_ms": 5.9302,
+              "p99_ms": 7.764,
+              "max_ms": 7.764
+            }
+          }
+        }
+      }
+    ],
+    "pooled": {
+      "ground_truth": 264,
+      "captured": 244,
+      "processed": 264,
+      "sent": 264,
+      "delivered": 264,
+      "filled": 244,
+      "actual_interval": {
+        "n": 264,
+        "p50_ms": 3.4228,
+        "p95_ms": 5.0185,
+        "p99_ms": 6.4047,
+        "max_ms": 9.8444
+      },
+      "intervals": {
+        "<1": {
+          "ground_truth": 0,
+          "captured": 0
+        },
+        "1–2": {
+          "ground_truth": 45,
+          "captured": 35
+        },
+        "2–3": {
+          "ground_truth": 63,
+          "captured": 61
+        },
+        "3–4": {
+          "ground_truth": 68,
+          "captured": 62
+        },
+        "4–5": {
+          "ground_truth": 74,
+          "captured": 73
+        },
+        ">5": {
+          "ground_truth": 14,
+          "captured": 13
+        }
+      },
+      "miss_reasons": {
+        "BUY_IOC_LIMIT_BELOW_CURRENT_ASK": 20
+      },
+      "latency": {
+        "arrival_detect": {
+          "n": 264,
+          "p50_ms": 0.77,
+          "p95_ms": 1.7182,
+          "p99_ms": 2.4288,
+          "max_ms": 3.2732
+        },
+        "detect_venue": {
+          "n": 264,
+          "p50_ms": 1.752,
+          "p95_ms": 12.0791,
+          "p99_ms": 13.9192,
+          "max_ms": 15.8689
+        },
+        "arrival_venue": {
+          "n": 264,
+          "p50_ms": 2.6261,
+          "p95_ms": 13.2034,
+          "p99_ms": 14.9915,
+          "max_ms": 17.1586
+        }
+      }
+    },
+    "source_archive_sha256": "5c400e8fce249fe4d0f6b99bdd09f382340b9c2b702120b0fe41c1d9ea0c4f84",
+    "source_scored_table_sha256": "15a8c6c8e09411cecc4fe02dc4fba0dc35c702cbd4ac20c6ff1804bc68ec76dc",
+    "source_summary_sha256": "83d9771f5d5b986a16f60e8316c54fd7ca99a92c9375c6c23a2026c93af663eb",
+    "filtered_scored_table_sha256": "17c4cb1c71bef077dd4a1b8c5c18e66116effe889549ebfd9d524806e3ae7ce1",
+    "fixture_sha256": "1a3d16ab32ab4ddb603a9fabafbc70e23bdc5f8f5430ad2f44a51395e0295a7a",
+    "run_exit": 0,
+    "isolated_pg_stop_exit": 0,
+    "columns_excluded": "Non-Myrmeon observations, synthetic client identifiers, and the unused Myrmeon injection timestamp. All retained values are original, not regenerated."
+  },
+  "fixed_cadence": {
+    "evidence_status": "recomputed_from_88_scored_rows",
+    "planned_interval_ms": 5,
+    "warmup_per_run": 8,
+    "scored": 88,
+    "processed": 88,
+    "sent": 88,
+    "delivered": 88,
+    "filled": 88,
+    "latency_ms": {
+      "arrival_detect": {
+        "p50": 0.6413,
+        "p95": 1.1821,
+        "p99": 2.4834,
+        "max": 2.4834
+      },
+      "detect_venue": {
+        "p50": 1.1781,
+        "p95": 1.6421,
+        "p99": 2.6884,
+        "max": 2.6884
+      },
+      "arrival_venue": {
+        "p50": 1.8162,
+        "p95": 2.7584,
+        "p99": 4.5126,
+        "max": 4.5126
+      }
+    },
+    "start_boundary": "Reader cut publication",
+    "end_boundary": "local SimVenue first report timestamp",
+    "source": "2026-12-10 release-planning input, 05-performance/fixed-5ms-orders-88.csv; original 88 rows supplied and recomputed during release-kit assembly.",
+    "actual_interval": {
+      "n": 88,
+      "p50_ms": 5.5137,
+      "p95_ms": 5.6319,
+      "p99_ms": 5.8846,
+      "max_ms": 5.8846
+    },
+    "binary_sha256": {
+      "sim-venue": "fd3b37d53444d7cdc4065d9d3cf527f95d35de0bccbd24f3adc71a75fbb6a122",
+      "journal": "63583bb4bd4e2a4ff9069e695d5e8019a01da334f25c04da5750842af26ccee6",
+      "trading-service": "29512e989634cf7aa3283d983b262719351dbe896140ae1be011c8e3704a454b",
+      "strategy-worker": "1e539b56d7fe8e05774af9153997f15e98526b7121d630188288b45fa196e742",
+      "reader": "c41c157ecd6e366887355632d007ac3986cb7ca7cbb87e3ba8abdf74904091b3",
+      "control": "6e6016a87fa556ab4d2851959c2256a7c77b82294204f5038e4a012c725119e0"
+    },
+    "source_manifest_sha256": "efc715243ac42c20fe9fb79ed0a227a87a43bdaac5c220d72df47af9ed9cf5b3",
+    "raw_csv_sha256": "a41999d65e80527e859a153df9958c06bf7e51fa30ba7b1724934e77ff9e7c58",
+    "public_csv_sha256": "e5775f078ccff4f92c62f4d6a89381e57d6a3c1e2297c39ce8d219fe6ffa54e9"
+  },
+  "evidence_source": {
+    "planning_zip_sha256": "b7c5a155291b6ec067d11725acb99671032ac5d811187c975d5cf63b925072f4",
+    "source_head": "51da909ac85890d8c85df34ac42e7d29666646cf",
+    "source_manifest_sha256": "efc715243ac42c20fe9fb79ed0a227a87a43bdaac5c220d72df47af9ed9cf5b3",
+    "fixed_raw_csv_sha256": "a41999d65e80527e859a153df9958c06bf7e51fa30ba7b1724934e77ff9e7c58",
+    "random_raw_csv_sha256": "54f2c9a593065fd619145568b4255265cf30100dd2481992e33ede010c83be83",
+    "qualification": "Evidence ties the running binaries to their observed SHA-256. No new source-to-binary reproducible build was performed."
+  }
+}

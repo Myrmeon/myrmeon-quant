@@ -1,0 +1,9 @@
+Component: tinyvec 1.13.3
+Ecosystem: cargo-native
+License: Zlib OR Apache-2.0 OR MIT
+Authors: Lokathor <zefria@gmail.com>
+Source: https://github.com/Lokathor/tinyvec
+Package: https://crates.io/crates/tinyvec/1.13.3
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

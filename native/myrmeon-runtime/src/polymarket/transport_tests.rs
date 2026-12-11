@@ -1,0 +1,603 @@
+use super::*;
+use crate::polymarket::{
+    clob::tests::{peer, request_head, respond},
+    signing::l2_signature,
+};
+use alloy_primitives::{keccak256, U256};
+use alloy_sol_types::SolValue;
+use myrmeon_core::{
+    core::{cut_ref, descriptor_for, proposal_for, EconomicCore, EconomicCoreConfig},
+    event::{Action, TransportFact, TransportKind},
+    ids::{
+        ChannelId, DecisionKey, DecisionSlot, LogicalRunId, ScopeId, SendAttemptId, StrategyId,
+        TriggerKey,
+    },
+    multidomain::{AuthenticatedSession, MultiDomain, StrategyDomainAuthorization},
+    risk::{CapitalAuthorization, RiskLimits},
+    time::MonoTime,
+};
+use std::{
+    io::Read,
+    net::{TcpListener, TcpStream},
+    sync::Mutex,
+    time::Instant,
+};
+
+fn claim() -> OutcomeAsset {
+    market_outcomes(
+        &Json::object()
+            .set("version", Json::str("v1"))
+            .set("id", Json::str("101"))
+            .set("conditionId", Json::str(format!("0x{}", "ab".repeat(32))))
+            .set("negRisk", Json::Bool(false))
+            .set("outcomes", Json::str(r#"["Yes","No"]"#))
+            .set("clobTokenIds", Json::str(r#"["17","18"]"#)),
+    )
+    .unwrap()
+    .remove(0)
+}
+
+fn text(value: impl std::fmt::LowerHex) -> Json {
+    Json::str(format!("{value:#x}"))
+}
+
+fn read_request(stream: &mut impl Read) -> (String, String, Vec<u8>) {
+    let head = request_head(stream);
+    let path = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let len = header(&head, "content-length").unwrap().parse().unwrap();
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).unwrap();
+    (head, path, body)
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+fn serve(
+    listener: TcpListener,
+    handler: impl Fn(TcpStream) + Send + 'static,
+) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+    listener.set_nonblocking(true).unwrap();
+    let (stop, stopped) = mpsc::channel();
+    let join = thread::spawn(move || loop {
+        match listener.accept() {
+            Ok((tcp, _)) => {
+                tcp.set_nonblocking(false).unwrap();
+                handler(tcp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                match stopped.recv_timeout(Duration::from_millis(2)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+            }
+            Err(e) => panic!("controlled listener: {e}"),
+        }
+    });
+    (stop, join)
+}
+
+#[derive(Default)]
+struct VenueState {
+    hash: Option<B256>,
+    metadata: B256,
+    posts: u32,
+    gets: u32,
+    cancels: u32,
+    matched: bool,
+    finalized: bool,
+}
+
+#[test]
+fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality() {
+    const SECRET: &[u8] = b"public-fixture-only";
+    let base = claim();
+    let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let wallet = Wallet::eoa(eoa_address(&key));
+    let native = NativeOrder {
+        order_type: "GTC".into(),
+        post_only: Some(true),
+        ..Default::default()
+    };
+    let price = Price::parse("0.50").unwrap();
+    let tick = Price::parse("0.01").unwrap();
+    let qty = Qty::parse("10").unwrap();
+    let state = Arc::new(Mutex::new(VenueState::default()));
+    let tx = B256::repeat_byte(0x5a);
+    let block = B256::repeat_byte(0x76);
+    let clob = TcpListener::bind("127.0.0.1:0").unwrap();
+    let clob_addr = clob.local_addr().unwrap();
+    let rpc = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_addr = rpc.local_addr().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "myrmeon-pm-native-test-{}-{}",
+        std::process::id(),
+        jsonutil::now_ns()
+    ));
+
+    let account = AccountId::new("controlled-wallet").unwrap();
+    let quote = AssetId::new("pUSD").unwrap();
+    let strategy = StrategyId::new("claims").unwrap();
+    let venue = VenueId::new("polymarket").unwrap();
+    let timeline = TimelineId::new("controlled").unwrap();
+    let run = LogicalRunId::new("claims-test").unwrap();
+    let scope = format!("polymarket-{}", base.instrument);
+    let config = EconomicCoreConfig {
+        descriptor: descriptor_for(
+            "controlled",
+            "local-risk",
+            Mode::LiveControlled,
+            "polymarket",
+            account.as_str(),
+            base.instrument.as_str(),
+            Product::PredictionClaim,
+            &[base.instrument.as_str(), "pUSD"],
+        )
+        .unwrap(),
+        base: AssetId::new(base.instrument.as_str()).unwrap(),
+        quote: quote.clone(),
+        fee_bps: Bps(100),
+        limits: RiskLimits::default(),
+        capital: CapitalAuthorization::fixed(Cash::parse("20").unwrap()),
+        client_namespace: "controlled.claims".into(),
+        logical_run: run.clone(),
+        next_client_ordinal: 1,
+        order_deadline_ns: 5_000_000_000,
+        risk_contract_version: "risk/1".into(),
+    };
+    let mut core = EconomicCore::new(config, timeline.clone()).unwrap();
+    core.install_balance(&quote, Cash::parse("20").unwrap())
+        .unwrap();
+    core.allocate(&strategy, &quote, Cash::parse("20").unwrap())
+        .unwrap();
+    let make_proposal = |seq: u64, action: Action| {
+        let cut = cut_ref(&scope, seq, &timeline).unwrap();
+        let trigger = TriggerKey {
+            mode: Mode::LiveControlled,
+            logical_run: run.clone(),
+            scope: ScopeId::new(&scope).unwrap(),
+            schedule_digest: Digest::of(b"polymarket native fixture"),
+            channel: ChannelId::new("book").unwrap(),
+            canonical_occurrence_key: seq.to_string(),
+        };
+        let key = DecisionKey {
+            strategy_id: strategy.clone(),
+            strategy_version: "1".into(),
+            trigger_digest: trigger.digest(),
+            predecessor_revision: 0,
+            decision_slot: DecisionSlot(1),
+        };
+        proposal_for(
+            key,
+            trigger,
+            cut,
+            strategy.clone(),
+            run.clone(),
+            1,
+            0,
+            vec![action],
+        )
+    };
+    let place = make_proposal(
+        1,
+        Action::PlaceNative {
+            venue: venue.clone(),
+            instrument: base.instrument.clone(),
+            product: Product::PredictionClaim,
+            side: Side::Buy,
+            price,
+            qty,
+            total_pusd: None,
+            reduce_only: false,
+            native_order: native.clone(),
+        },
+    );
+    let mono = MonoTime::new("test-boot", 1_000);
+    let approval = core
+        .admit_at_trigger_deadline(
+            &place,
+            &place.cut_ref.logical_time,
+            &mono,
+            Some(price),
+            2_000,
+        )
+        .unwrap()
+        .order_refs
+        .remove(0);
+    let attempt = SendAttemptId::derive(approval.logical_order_id, 1, 0);
+    let metadata = B256::from(*approval.logical_order_id.0.as_bytes());
+    let fact = TransportFact {
+        writer_id: "controlled-socket".into(),
+        writer_sequence: 1,
+        attempt_id: attempt,
+        logical_order_id: approval.logical_order_id,
+        kind: TransportKind::WriterStarted,
+        wire_digest: Digest::of(b"fixture"),
+        clock: mono.clone(),
+        causal_ref: None,
+    };
+    core.install_transport_fact(&fact, &place.cut_ref.logical_time, &mono)
+        .unwrap();
+
+    let (clob_stop, clob_thread) = serve(clob, {
+        let claim = base.clone();
+        let key = key.clone();
+        let state = state.clone();
+        move |tcp| {
+            let mut tls = peer(tcp);
+            let (head, path, body) = read_request(&mut tls);
+            let method = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            let timestamp = header(&head, "poly_timestamp").unwrap().parse().unwrap();
+            let target = path.split('?').next().unwrap();
+            assert_eq!(header(&head, "poly_api_key"), Some(OWNER));
+            assert_eq!(
+                header(&head, "poly_address"),
+                Some(wallet.signer.to_checksum(None).as_str())
+            );
+            assert_eq!(
+                header(&head, "poly_signature"),
+                Some(
+                    l2_signature(SECRET, timestamp, method, target, &body)
+                        .unwrap()
+                        .as_str()
+                )
+            );
+            let mut state = state.lock().unwrap();
+            let response = match (method, target) {
+                ("POST", "/order") => {
+                    let order = Json::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+                    assert_eq!(order.str_field("orderType"), Ok("GTC"));
+                    assert_eq!(order.get("postOnly").and_then(Json::as_bool), Some(true));
+                    let wire = order.get("order").unwrap();
+                    assert_eq!(wire.str_field("makerAmount"), Ok("5000000"));
+                    assert_eq!(wire.str_field("takerAmount"), Ok("10000000"));
+                    assert_eq!(wire.str_field("expiration"), Ok("0"));
+                    assert_eq!(
+                        wire.str_field("metadata"),
+                        Ok(format!("{metadata:#x}").as_str())
+                    );
+                    let expected = signed_order_for_intent(
+                        &claim,
+                        OrderTarget::Shares(Side::Buy, qty),
+                        price,
+                        tick,
+                        u64::from_be_bytes(attempt.0.as_bytes()[..8].try_into().unwrap()) >> 11,
+                        wire.str_field("timestamp").unwrap().parse().unwrap(),
+                        OWNER,
+                        &key,
+                        wallet,
+                        metadata,
+                        OrderTerms::new(OrderKind::Gtc, None, true).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body, expected.body.as_bytes());
+                    state.hash = Some(expected.order_hash.parse().unwrap());
+                    state.metadata = metadata;
+                    state.posts += 1;
+                    return; // Lose the placement response with the order still resting.
+                }
+                ("GET", "/data/trades") => {
+                    assert!(path.contains(&format!("market={}", claim.condition)));
+                    let maker = Json::object().set("order_id", text(state.hash.unwrap()));
+                    let trade = Json::object()
+                        .set("maker_orders", Json::array(vec![maker]))
+                        .set("transaction_hash", text(tx));
+                    Json::object()
+                        .set("data", Json::array(vec![trade]))
+                        .set("next_cursor", Json::str("LTE="))
+                }
+                ("GET", target) => {
+                    let hash = state.hash.unwrap();
+                    assert_eq!(target, format!("/data/order/{hash:#x}"));
+                    state.gets += 1;
+                    Json::object()
+                        .set("id", text(hash))
+                        .set("owner", Json::str(OWNER))
+                        .set("maker_address", text(wallet.funder))
+                        .set("market", Json::str(&claim.condition))
+                        .set("asset_id", Json::str(&claim.asset_id))
+                        .set("side", Json::str("BUY"))
+                        .set("order_type", Json::str("GTC"))
+                        .set("expiration", Json::str("0"))
+                        .set("original_size", Json::str("10"))
+                        .set("price", Json::str("0.5"))
+                        .set(
+                            "size_matched",
+                            Json::str(if state.matched { "4" } else { "0" }),
+                        )
+                        .set(
+                            "status",
+                            Json::str(if state.cancels == 0 {
+                                "LIVE"
+                            } else {
+                                "CANCELED"
+                            }),
+                        )
+                }
+                ("DELETE", "/order") => {
+                    let hash = state.hash.unwrap();
+                    assert_eq!(body, format!(r#"{{"orderID":"{hash:#x}"}}"#).as_bytes());
+                    state.cancels += 1;
+                    Json::object()
+                        .set("canceled", Json::array(vec![text(hash)]))
+                        .set("not_canceled", Json::object())
+                }
+                _ => panic!("unexpected CLOB request {method} {path}"),
+            };
+            respond(&mut tls, "200 OK", &response.canonical_string());
+        }
+    });
+
+    let (rpc_stop, rpc_thread) = serve(rpc, {
+        let claim = base.clone();
+        let state = state.clone();
+        move |mut tcp| {
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (_, _, request) = read_request(&mut tcp);
+            let request = Json::parse(std::str::from_utf8(&request).unwrap()).unwrap();
+            let params = request.get("params").unwrap().as_array().unwrap();
+            let state = state.lock().unwrap();
+            let result = match request.str_field("method").unwrap() {
+                "eth_chainId" => Json::str("0x89"),
+                "eth_getBlockByNumber" => {
+                    let previous = params[0].as_str() == Some("finalized") && !state.finalized;
+                    Json::object()
+                        .set("number", Json::str(if previous { "0x63" } else { "0x64" }))
+                        .set(
+                            "hash",
+                            text(if previous {
+                                B256::repeat_byte(0x34)
+                            } else {
+                                block
+                            }),
+                        )
+                        .set("timestamp", Json::str("0x6553f100"))
+                }
+                "eth_getTransactionReceipt" => {
+                    assert_eq!(params.as_slice(), &[text(tx)]);
+                    let body = (
+                        U256::ZERO,
+                        U256::from(17),
+                        U256::from(2_000_000),
+                        U256::from(4_000_000),
+                        U256::from(10_000),
+                        B256::ZERO,
+                        state.metadata,
+                    )
+                        .abi_encode_params();
+                    let root = Json::object()
+                        .set("transactionHash", text(tx))
+                        .set("blockHash", text(block))
+                        .set("blockNumber", Json::str("0x64"));
+                    let log = root.clone().set("address", Json::str(claim.route().unwrap().exchange))
+                        .set("logIndex", Json::str("0x5")).set("removed", Json::Bool(false))
+                        .set("data", Json::str(format!("0x{}", alloy_primitives::hex::encode(body))))
+                        .set("topics", Json::array(vec![
+                            text(keccak256(b"OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)")),
+                            text(state.hash.unwrap()), text(B256::right_padding_from(&wallet.funder.abi_encode())), text(B256::ZERO),
+                        ]));
+                    root.set("status", Json::str("0x1"))
+                        .set("logs", Json::array(vec![log]))
+                }
+                method => panic!("unexpected RPC request {method}"),
+            };
+            let reply = Json::object()
+                .set("jsonrpc", Json::str("2.0"))
+                .set("id", request.get("id").unwrap().clone())
+                .set("result", result);
+            respond(&mut tcp, "200 OK", &reply.canonical_string());
+        }
+    });
+
+    let (reports, observed) = mpsc::channel();
+    let new_transport = || Transport {
+        addr: clob_addr.to_string(),
+        capability: "loopback".into(),
+        client: Arc::new(Client {
+            live: false,
+            credential: None,
+            clob: Clob::controlled(
+                clob_addr,
+                include_bytes!("../../tests/binance_fixture/ca.der").to_vec(),
+                wallet.signer.to_checksum(None),
+                OWNER.into(),
+                SECRET.to_vec(),
+                "controlled".into(),
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+            rpc_url: format!("http://{rpc_addr}/"),
+            rpc: ureq::Agent::new_with_defaults(),
+            key: key.clone(),
+            wallet,
+            venue: venue.clone(),
+            account: account.clone(),
+            timeline: timeline.clone(),
+            claims: BTreeMap::from([(base.instrument.clone(), (base.clone(), tick))]),
+            fee_bps: Bps(100),
+            order_identities: dir.clone(),
+            sink: Arc::new({
+                let tx = reports.clone();
+                move |e| tx.send(e).is_ok()
+            }),
+            stopping: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            capacity: 4,
+            poll: Duration::from_millis(15),
+        }),
+    };
+    let mut write = |op: &mut dyn FnMut() -> io::Result<usize>| op();
+    let request = protocol::approved_venue_order(&approval, &attempt.hex());
+    let transport = new_transport();
+    transport.send_order(&request, &mut write).unwrap();
+    let original = transport.client.clone();
+    let first = receive(&observed);
+    assert_eq!(first.kind, K::Unknown);
+    let hash = first.venue_order_id;
+    assert_eq!(
+        transport
+            .client
+            .prepared_identity(
+                metadata,
+                approval.client_order_id.as_str(),
+                &base.instrument
+            )
+            .unwrap(),
+        Some(hash.parse().unwrap())
+    );
+    drop(transport);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while original.active.load(Ordering::Acquire) != 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    while observed.try_recv().is_ok() {}
+    // The restarted observer gets the order hash from the durable binding, with no
+    // acknowledgement or fills installed in the economic journal.
+    let transport = new_transport();
+    assert!(transport.send_order(&request, &mut write).is_err());
+    transport.resume_observations(&core).unwrap();
+    let ack = receive(&observed);
+    assert_eq!(
+        (ack.kind, ack.venue_order_id.as_str()),
+        (K::Accepted, hash.as_str())
+    );
+    state.lock().unwrap().matched = true;
+    assert!(observed.recv_timeout(Duration::from_millis(120)).is_err());
+    state.lock().unwrap().finalized = true;
+    let fill = receive(&observed);
+    assert_eq!(
+        (fill.kind, fill.qty, fill.gross_quote),
+        (
+            K::PartiallyFilled,
+            Qty::parse("4").unwrap(),
+            Some(Cash::parse("2").unwrap())
+        )
+    );
+    assert!(observed.recv_timeout(Duration::from_millis(120)).is_err());
+    let cancel = make_proposal(
+        2,
+        Action::Cancel {
+            venue,
+            instrument: base.instrument.clone(),
+            target: approval.logical_order_id,
+        },
+    );
+    let mut lanes = MultiDomain::new("controlled-cancel", timeline.clone()).unwrap();
+    let domain = lanes.install_core_lane(core).unwrap();
+    lanes
+        .install_strategy_authorization(
+            &domain,
+            StrategyDomainAuthorization::full(strategy.clone()),
+        )
+        .unwrap();
+    let session = AuthenticatedSession::new(strategy, "controlled-cancel", account, 1).unwrap();
+    let cancel_at = MonoTime::new("test-boot", 3_000);
+    let logical = cancel.cut_ref.logical_time.clone();
+    let cancel = lanes
+        .admit_authenticated_prices(
+            &session,
+            &cancel,
+            &logical,
+            &cancel_at,
+            &BTreeMap::new(),
+            Some(4_000),
+        )
+        .unwrap()
+        .admission
+        .cancel_intents
+        .remove(0);
+    assert_eq!(cancel.native_order_id(), None);
+    for report in [&ack, &fill] {
+        lanes
+            .apply_report(&domain, report, &logical, &cancel_at)
+            .unwrap();
+    }
+    let order = || &approval.logical_order_id;
+    let partial = lanes.lane(&domain).unwrap().core().order(order()).unwrap();
+    assert_eq!(
+        partial.state,
+        myrmeon_core::oms::OrderState::PartiallyFilled
+    );
+    assert_eq!(partial.reserved_cash, Cash::parse("3.04").unwrap());
+    transport.send_cancel(&cancel, &mut write).unwrap();
+    let end = receive(&observed);
+    assert_eq!(
+        (end.kind, end.qty, end.venue_order_id.as_str()),
+        (K::Canceled, fill.qty, hash.as_str())
+    );
+    for report in [&end, &fill, &end] {
+        lanes
+            .apply_report(&domain, report, &logical, &cancel_at)
+            .unwrap();
+    }
+    let settled = lanes.lane(&domain).unwrap().core().order(order()).unwrap();
+    assert_eq!(settled.state, myrmeon_core::oms::OrderState::Canceled);
+    assert_eq!(
+        (settled.fills.len(), settled.reserved_cash, settled.released),
+        (1, Cash::ZERO, Cash::parse("3.04").unwrap())
+    );
+    assert!(observed.recv_timeout(Duration::from_millis(100)).is_err());
+    let state = state.lock().unwrap();
+    assert_eq!((state.posts, state.cancels), (1, 1));
+    assert!(state.gets >= 3);
+    drop(state);
+    drop(transport);
+    clob_stop.send(()).unwrap();
+    rpc_stop.send(()).unwrap();
+    clob_thread.join().unwrap();
+    rpc_thread.join().unwrap();
+    std::fs::remove_file(original.identity_path(metadata)).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn terminal_reports_respect_all_or_none_and_expiration() {
+    let four = Qty::parse("4").unwrap();
+    assert_eq!(
+        terminal_kind(OrderKind::Fak, OrderStatus::Matched, false, four),
+        Ok(K::Canceled)
+    );
+    assert!(terminal_kind(OrderKind::Fok, OrderStatus::Matched, false, four).is_err());
+    assert!(terminal_kind(OrderKind::Fok, OrderStatus::Canceled, false, four).is_err());
+    assert_eq!(
+        terminal_kind(OrderKind::Fok, OrderStatus::Canceled, false, Qty::ZERO),
+        Ok(K::Canceled)
+    );
+    assert_eq!(
+        terminal_kind(OrderKind::Fok, OrderStatus::Matched, true, four),
+        Ok(K::FilledCumulative)
+    );
+    assert_eq!(
+        terminal_kind(OrderKind::Gtd, OrderStatus::Expired, false, four),
+        Ok(K::Expired)
+    );
+    assert!(terminal_kind(OrderKind::Gtc, OrderStatus::Matched, false, four).is_err());
+}
+
+fn receive(reports: &mpsc::Receiver<VenueAdapterEvent>) -> VenueReport {
+    match reports.recv_timeout(Duration::from_secs(8)).unwrap() {
+        VenueAdapterEvent::Reports(mut rows) => {
+            assert_eq!(rows.len(), 1);
+            rows.remove(0)
+        }
+        e => panic!("unexpected observer event {e:?}"),
+    }
+}

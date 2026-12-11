@@ -1,0 +1,142 @@
+{
+  "schema": "myrmeon-research-catalog/1",
+  "datasets": [
+    {
+      "id": "b13-spot-book",
+      "label": "b13-spot-book",
+      "binding": {
+        "schema": "myrmeon-source-binding/1",
+        "alias": "b13-spot-book",
+        "venue": "binance-spot",
+        "product": "SPOT",
+        "instrument": "BTCUSDT",
+        "channel": "BOOK_SNAPSHOT",
+        "schema_version": "binance-spot-book/2.5",
+        "required_fields": [
+          "bids",
+          "asks",
+          "best_bid",
+          "best_ask"
+        ],
+        "required_depth": 2,
+        "freshness_ns": 0,
+        "authorized_scope": "data:spot:read"
+      },
+      "feed": {
+        "format": "B13_BINANCE_BOOK_DATASET",
+        "provenance": "b13:engineering:binance:BTCUSDT:SYNTHETIC_FIXTURE",
+        "rules_version": "synthetic-engineering-rules/1",
+        "dataset_instrument": "engineering:binance:BTCUSDT",
+        "expected_evidence_origin": "SYNTHETIC_FIXTURE"
+      },
+      "path": "../datasets/b13-binance-books.json"
+    },
+    {
+      "id": "b13-perp-funding",
+      "label": "b13-perp-funding",
+      "binding": {
+        "schema": "myrmeon-source-binding/1",
+        "alias": "perp-funding",
+        "venue": "binance-perp",
+        "product": "PERP",
+        "instrument": "BTCUSDT",
+        "channel": "PERP_FUNDING",
+        "schema_version": "usdm-funding-observation/2",
+        "required_fields": [
+          "rate"
+        ],
+        "required_depth": 0,
+        "freshness_ns": 6000000000,
+        "authorized_scope": "data:perp:read"
+      },
+      "feed": {
+        "format": "B13_FUNDING_OBSERVATION_JSONL",
+        "provenance": "b13:usdm-funding-observation/2:SYNTHETIC_FIXTURE",
+        "rules_version": "funding-observation/2"
+      },
+      "path": "../datasets/b13-funding-observations.jsonl"
+    },
+    {
+      "id": "synthetic-spot-600",
+      "label": "Controlled BTC/USDT book snapshots",
+      "binding": {
+        "schema": "myrmeon-source-binding/1",
+        "alias": "spot-book",
+        "venue": "sim",
+        "product": "SPOT",
+        "instrument": "BTCUSDT",
+        "channel": "BOOK_SNAPSHOT",
+        "schema_version": "synthetic-spot/1",
+        "required_fields": [
+          "best_bid",
+          "best_ask"
+        ],
+        "required_depth": 1,
+        "freshness_ns": 0,
+        "authorized_scope": "data:controlled:read"
+      },
+      "feed": {
+        "format": "SYNTHETIC_SPOT_BOOK_JSONL",
+        "provenance": "CONTROLLED_SYNTHETIC",
+        "rules_version": "synthetic-spot/1"
+      },
+      "path": "../datasets/synthetic-spot-600.jsonl"
+    }
+  ],
+  "targets": [
+    {
+      "id": "synthetic-spot",
+      "execution_scope": {
+        "venue": "sim",
+        "instrument": "BTCUSDT",
+        "product": "SPOT"
+      },
+      "domain": {
+        "domain_id": "synthetic-spot-domain",
+        "risk_domain": "synthetic-spot-risk",
+        "venue": "sim",
+        "account": "isolated-research",
+        "instrument": "BTCUSDT"
+      },
+      "base": "BTC",
+      "quote": "USDT",
+      "fee_bps": 10,
+      "balances": {
+        "USDT": "10000",
+        "BTC": "0"
+      },
+      "allocation": {
+        "asset": "USDT",
+        "amount": "5000"
+      },
+      "max_events": 100000
+    },
+    {
+      "id": "b13-spot",
+      "execution_scope": {
+        "venue": "binance-spot",
+        "instrument": "BTCUSDT",
+        "product": "SPOT"
+      },
+      "domain": {
+        "domain_id": "b13-spot-domain",
+        "risk_domain": "b13-spot-risk",
+        "venue": "binance-spot",
+        "account": "isolated-research",
+        "instrument": "BTCUSDT"
+      },
+      "base": "BTC",
+      "quote": "USDT",
+      "fee_bps": 10,
+      "balances": {
+        "USDT": "10000",
+        "BTC": "0"
+      },
+      "allocation": {
+        "asset": "USDT",
+        "amount": "5000"
+      },
+      "max_events": 100000
+    }
+  ]
+}

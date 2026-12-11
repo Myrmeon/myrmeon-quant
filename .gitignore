@@ -1,0 +1,56 @@
+target/
+/desktop/src-tauri/target/
+/desktop/dist/
+/desktop/src-tauri/gen/
+/mcp/build/
+__pycache__/
+*.pyc
+*.log
+*.zip
+*.sqlite
+*.db
+*.dump
+.venv/
+/run/
+
+# --- internal review / evidence workspace (must never be committed) -----------
+/review/
+/docs/HANDOFF-*.md
+/docs/desktop-ui-migration.md
+/docs/desktop-ui-api-v1.md
+
+# --- generated release evidence; regenerate with tools/build_release.ps1 ------
+/evidence/release/
+/evidence/interface-freeze.json
+/evidence/p02/
+/evidence/sss-publication/
+/evidence/gateway-v2/
+/evidence/r1-market/
+/evidence/research-rolling/
+/evidence/replay-paper/
+/evidence/mc/reader-e2e/
+/evidence/mc/worker-e2e/
+/evidence/mc-replay/equivalence-report.json
+
+# --- personal-data verification captures (BLOCKER; never commit) ---------------
+/desktop/verify/
+
+# --- internal one-off tooling records are deleted, not ignored -----------------
+
+# --- package-manager caches ----------------------------------------------------
+**/node_modules/
+
+
+# --- evidence workspace: keep only the committed synthetic test fixtures ---------
+/evidence/*
+!/evidence/crypto/
+!/evidence/crypto/**
+!/evidence/mc/
+!/evidence/mc/**
+!/evidence/mc-replay/
+!/evidence/mc-replay/**
+
+# --- generated run outputs from unit/integration tests ---------------------------
+/evidence/mc/reader-e2e/
+/evidence/mc/worker-e2e/
+/evidence/mc-replay/equivalence-report.json

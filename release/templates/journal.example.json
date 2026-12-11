@@ -1,0 +1,9 @@
+{
+  "bind": "127.0.0.1:18521",
+  "token": "<set a local IPC secret in operator config>",
+  "boot_file": "<absolute external data directory>/lane/boot",
+  "state_dir": "<absolute external data directory>/journal",
+  "ready_file": "<absolute external data directory>/lane/journal-ready.json",
+  "pg": {"host":"127.0.0.1","port":5432,"user":"myrmeon_app","password":"<operator enters dedicated database password privately>","database":"myrmeon"},
+  "max_received": 200000
+}

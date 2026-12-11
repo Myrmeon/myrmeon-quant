@@ -1,0 +1,9 @@
+Component: pbkdf2 0.13.0
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: RustCrypto Developers
+Source: https://github.com/RustCrypto/password-hashes
+Package: https://crates.io/crates/pbkdf2/0.13.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

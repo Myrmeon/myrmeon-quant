@@ -1,0 +1,107 @@
+{
+  "schema": "myrmeon-polymarket-signature-vectors/1",
+  "examples": [
+    {
+      "version": "v1",
+      "negative_risk": false,
+      "side": "BUY",
+      "asset": "17",
+      "domain": {
+        "name": "Polymarket CTF Exchange",
+        "version": "2",
+        "chainId": 137,
+        "verifyingContract": "0xE111180000d2663C0091e4f400237545B87B996B"
+      },
+      "maker": "0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9",
+      "body": "{\"deferExec\":false,\"order\":{\"builder\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiration\":\"0\",\"maker\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"makerAmount\":\"5000000\",\"metadata\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"salt\":134217731,\"side\":\"BUY\",\"signature\":\"0x7d96d692c93d6dc3b64d1b35010220a807354c5d9c5cc110829feea152bfb8c231c2ea5ca502f36aea1f7c31f19c3d76dbf62c68fd01613e2296ea18feaf06511b\",\"signatureType\":0,\"signer\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"takerAmount\":\"10000000\",\"timestamp\":\"1700000000123\",\"tokenId\":\"17\"},\"orderType\":\"FAK\",\"owner\":\"00000000-0000-0000-0000-000000000000\",\"postOnly\":false}",
+      "order_hash": "0xf408d05ecff6e15325fee541261d67514226aa940a6a1472c342f16c136ed31a",
+      "l2": "29facTo3dr9T3EEzJSIEwilAfLJX7OXcIGr7ApwXsL0=",
+      "wrong_domain_recovery_rejected": true
+    },
+    {
+      "version": "v1",
+      "negative_risk": false,
+      "side": "SELL",
+      "asset": "17",
+      "domain": {
+        "name": "Polymarket CTF Exchange",
+        "version": "2",
+        "chainId": 137,
+        "verifyingContract": "0xE111180000d2663C0091e4f400237545B87B996B"
+      },
+      "maker": "0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9",
+      "body": "{\"deferExec\":false,\"order\":{\"builder\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiration\":\"0\",\"maker\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"makerAmount\":\"10000000\",\"metadata\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"salt\":134217731,\"side\":\"SELL\",\"signature\":\"0x85016bc24b7905f20037543de67e3af2a9258b23a7bbc84ec7bfc9b0526747cc299d7433680e20acca972b233631993a3fe02f1ab7c7a9b97c1b6ca89a5c77dc1c\",\"signatureType\":0,\"signer\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"takerAmount\":\"5000000\",\"timestamp\":\"1700000000123\",\"tokenId\":\"17\"},\"orderType\":\"FAK\",\"owner\":\"00000000-0000-0000-0000-000000000000\",\"postOnly\":false}",
+      "order_hash": "0xa5721f336ff48b709900ee9121e31e01684127c5a5f84a0dbfa8db1ca53ae333",
+      "l2": "oIHVrvUL-C3lv4X_D0YLyKZLbHKXHjoI0x6xFN5W4sg=",
+      "wrong_domain_recovery_rejected": true
+    },
+    {
+      "version": "v1",
+      "negative_risk": true,
+      "side": "BUY",
+      "asset": "17",
+      "domain": {
+        "name": "Polymarket CTF Exchange",
+        "version": "2",
+        "chainId": 137,
+        "verifyingContract": "0xe2222d279d744050d28e00520010520000310F59"
+      },
+      "maker": "0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9",
+      "body": "{\"deferExec\":false,\"order\":{\"builder\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiration\":\"0\",\"maker\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"makerAmount\":\"5000000\",\"metadata\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"salt\":134217731,\"side\":\"BUY\",\"signature\":\"0x30fdc95560b83b577e688d0840944c307af48f10c2af3cb6f8de8ec93a937da7018596c1e0ff219ff46894692f03bb3d349a1acf256042082344282d033685361c\",\"signatureType\":0,\"signer\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"takerAmount\":\"10000000\",\"timestamp\":\"1700000000123\",\"tokenId\":\"17\"},\"orderType\":\"FAK\",\"owner\":\"00000000-0000-0000-0000-000000000000\",\"postOnly\":false}",
+      "order_hash": "0x77275d3826d85a5d0c99314370f70f0d04ee7a1eba3b3449077db9e5dac1313f",
+      "l2": "xBTPz_9ops-VbcbTlQatdHYpkEkjYTDVDGVCYMtNwfE=",
+      "wrong_domain_recovery_rejected": true
+    },
+    {
+      "version": "v1",
+      "negative_risk": true,
+      "side": "SELL",
+      "asset": "17",
+      "domain": {
+        "name": "Polymarket CTF Exchange",
+        "version": "2",
+        "chainId": 137,
+        "verifyingContract": "0xe2222d279d744050d28e00520010520000310F59"
+      },
+      "maker": "0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9",
+      "body": "{\"deferExec\":false,\"order\":{\"builder\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiration\":\"0\",\"maker\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"makerAmount\":\"10000000\",\"metadata\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"salt\":134217731,\"side\":\"SELL\",\"signature\":\"0xb897e0a190e700e55f47114c5110f36ad6401937257e9fbf29caacb088dd5111341b0634949469f26391271b8d5256d955ebad1a236a9f041b87b243d9a20d931b\",\"signatureType\":0,\"signer\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"takerAmount\":\"5000000\",\"timestamp\":\"1700000000123\",\"tokenId\":\"17\"},\"orderType\":\"FAK\",\"owner\":\"00000000-0000-0000-0000-000000000000\",\"postOnly\":false}",
+      "order_hash": "0x7dd264ba81a2fffa6c8204dde5da84065e84394228d00259d943ee6573ee5ab6",
+      "l2": "6Y1cYfr20oBwudUMwMq096oEAAlQ3SX3EVyX0aGtgSM=",
+      "wrong_domain_recovery_rejected": true
+    },
+    {
+      "version": "v2",
+      "negative_risk": false,
+      "side": "BUY",
+      "asset": "512",
+      "domain": {
+        "name": "Polymarket CTF Exchange",
+        "version": "3",
+        "chainId": 137,
+        "verifyingContract": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+      },
+      "maker": "0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9",
+      "body": "{\"deferExec\":false,\"order\":{\"builder\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiration\":\"0\",\"maker\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"makerAmount\":\"5000000\",\"metadata\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"salt\":134217731,\"side\":\"BUY\",\"signature\":\"0x4ed67ec1ae3719d7c85487bbea82d656fab2e50bb008b6656a5781bf27b59dcd5d2db04b042a229891c21ce642c5b811d50d84218ce43244d1773efc6f4801e61c\",\"signatureType\":0,\"signer\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"takerAmount\":\"10000000\",\"timestamp\":\"1700000000123\",\"tokenId\":\"512\"},\"orderType\":\"FAK\",\"owner\":\"00000000-0000-0000-0000-000000000000\",\"postOnly\":false}",
+      "order_hash": "0x5081af9f70b8ea52b527c3e352e6378eabbe7f12226a9d6c786809782a295493",
+      "l2": "WMB9FpFsK-TG2Cr2w9Ke9F5UjEygqv6FboeGPLc5tV0=",
+      "wrong_domain_recovery_rejected": true
+    },
+    {
+      "version": "v2",
+      "negative_risk": false,
+      "side": "SELL",
+      "asset": "512",
+      "domain": {
+        "name": "Polymarket CTF Exchange",
+        "version": "3",
+        "chainId": 137,
+        "verifyingContract": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+      },
+      "maker": "0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9",
+      "body": "{\"deferExec\":false,\"order\":{\"builder\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiration\":\"0\",\"maker\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"makerAmount\":\"10000000\",\"metadata\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"salt\":134217731,\"side\":\"SELL\",\"signature\":\"0x6ccae5894162e31494fe41df1acee166e46e62d69c14e3444f08a3e533e20aae0ccaa08d113cd86574aa5c5b2c2d6ccec3280cae1193af5653aea948a4713c0c1b\",\"signatureType\":0,\"signer\":\"0x0904263E94205CfEf1F6396bCfc9eCf5497DcDD9\",\"takerAmount\":\"5000000\",\"timestamp\":\"1700000000123\",\"tokenId\":\"512\"},\"orderType\":\"FAK\",\"owner\":\"00000000-0000-0000-0000-000000000000\",\"postOnly\":false}",
+      "order_hash": "0x6a077b09e55894917646c505f10f72777872d810c989b1db3cec6258fd221918",
+      "l2": "Rukx1AptvCuA8YRGLySKlgjxSFWlc4NTXHsEMSl5BhQ=",
+      "wrong_domain_recovery_rejected": true
+    }
+  ]
+}

@@ -1,0 +1,216 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/myrmeon-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/myrmeon-logo.svg">
+    <img src="assets/myrmeon-logo.svg" alt="Myrmeon Quant" width="660">
+  </picture>
+  <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
+  <p><strong>Research · Learn · Backtest · Trade</strong></p>
+  <p>AI 原生量化研究与交易平台</p>
+  <p>
+    <a href="https://github.com/Myrmeon/myrmeon-quant/releases">下载</a> ·
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#自主交易与资本管理">自主交易</a> ·
+    <a href="#系统架构">系统架构</a> ·
+    <a href="#本机交易性能实测">性能</a> ·
+    <a href="INSTALL.md">安装文档</a> ·
+    <a href="README.md">English</a>
+  </p>
+  <p><strong>Windows x86-64</strong> · MIT License · 本地优先</p>
+</div>
+
+## 为什么选择 Myrmeon？
+
+> **这个项目的目标是让个人交易者也能使用过去只有专业量化团队才具备的研究工具。**
+
+Myrmeon Quant 是一个开源、本地优先的 AI 原生量化研究与交易平台，采用 **Rust 原生交易内核**。它将行情数据、策略开发、机器学习、回测与实盘执行整合到个人电脑上。
+
+你可以与 AI Agent 共同探索市场、验证假设和开发策略，也可以让它自主开展研究。在准备交易时，你可以授权 Agent 管理预算并部署策略。数据、账户与交易权限始终由用户掌控。
+
+Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工作。**
+
+除了降低量化研究的门槛，Myrmeon 最初的构想还源于一个更深层的研究问题：**在充满巨大不确定性的金融市场中，智能如何捕捉那一丝确定性？**
+
+金融市场为探索这个问题提供了一个极具挑战性的环境：市场条件不断变化，原本有效的信号可能失效，实验结果也往往难以解释。一个值得探索的方向，是在可靠的金融核算、明确的交易授权边界和足够的交易性能基础上，构建一个让 AI 自由探索、学习和迭代的空间。Myrmeon 并不预设某种交易策略或研究方法，而是希望为这一探索提供所需的基础设施。
+
+## Myrmeon 能帮你做什么？
+
+<p align="center">
+  <img src="assets/01-research-workflow-cn.svg" alt="使用场景：研究 BTC 订单流、开发自适应 ETH 策略、回测与模拟交易、管理 500 USDT 授权本金，或自主研究 Polymarket 八小时。" width="100%">
+</p>
+
+使用 Codex 等兼容的外部 Agent，通过自然语言开展研究，无需亲自编写每一步操作流程。具体任务取决于可用数据、策略组件及实际授权。
+
+## 快速开始
+
+### 让 AI Agent 帮你安装
+
+使用 Codex 或其他本地编程 Agent？直接复制以下 Prompt：
+
+```text
+请从 https://github.com/Myrmeon/myrmeon-quant 安装 Myrmeon Quant。
+阅读 INSTALL.md 和 AGENTS.md，使用当前官方发行包，
+在同一套本地环境中配置桌面工作台和 MCP，并运行随包示例回测。
+保留已有用户数据，仅在必要授权或凭据需要我确认时询问我。
+不要启用实盘交易，不使用真实资金。
+```
+
+### 手动安装
+
+1. 从 [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases) 下载 Windows x86-64 发行包，并核对校验和。
+2. 按照 [INSTALL.md](INSTALL.md) 完成初始化，通过随包启动入口打开桌面工作台。
+3. 按安装文档接入本地 Agent，授予所需的研究和数据权限，再通过 [AGENTS.md](AGENTS.md) 选择工作区采用的 Parent、Context Management 或 Strategy Operations 方法。
+4. 运行随包合成数据示例回测。这个示例不需要真实交易所账户或真实资金。
+
+预编译桌面发行包不要求用户安装 Rust 或前端开发工具链，实际运行依赖以安装文档为准。Paper 和 Live 使用已配置的本地 PostgreSQL Journal。桌面、MCP 和 CLI 共用同一套安装环境及用户数据。
+
+本版使用新的 ConfigRoot，连接 Paper 或 Live 时使用新的专用数据库。可以复用兼容的 64 位 Python 3.12 环境以及现有 DataRoot，包括研究报告、自定义 Skills 和原始文件。[已有安装的切换说明](docs/MIGRATION.md)
+
+## AI 原生研究与持续改进
+
+**量化研究应该不断积累知识，而不仅仅是积累回测结果。**
+
+<p align="center">
+  <img src="assets/02-continuous-improvement-cn.svg" alt="三个层面的持续改进：积累研究知识、演进研究方法与 Skills，以及策略模型的在线学习。" width="100%">
+</p>
+
+随包提供 **Parent、Context Management 和 Strategy Operations** 三种初始 Skills，帮助 Agent 协调研究、管理上下文及运营策略。它们是研究方法的起点，而不是固定流程。
+
+现有的 RSI 框架为研究方法的持续改进提供了一个起点：Agent 可以根据实验反馈调整 Skills、比较不同方法，并保留过去的版本。受支持的策略模型也可以在运行过程中，根据新的市场观测进行增量学习。
+
+### 与 Agent 共同研究，或让它自主工作
+
+默认使用互动模式，也可以明确选择无人值守模式，指定目标、范围和期限。持续的 Agent 研究需要外部宿主或调度器保持运行；已部署的原生策略不依赖 Agent、MCP 或桌面持续在线。
+
+研究报告保存结论背后的证据。研究记忆、报告及自定义 Skills 属于用户，受支持的升级不会覆盖这些资产。缺少证据时应如实说明，而不是虚构结果。
+
+[Agent 指引](AGENTS.md) · [RSI 基本原则](RSI-CHARTER.md) · [RSI 工作区](RSI-WORKSPACE.md) · [策略与在线学习](docs/capabilities/Strategy-and-learning.md)
+
+## 自主交易与资本管理
+
+**你决定授权多少资金，Agent 决定如何开展工作。**
+
+通过 Capital Pool 指定账户、市场、本金及期限。你可以提供总预算，让 Agent 自行组织，也可以单独分配资金。在授权范围内，Agent 可以管理资本、启用和调整策略合同，无需用户逐笔审批。
+
+<p align="center">
+  <img src="assets/03-capital-management-cn.svg" alt="500 USDT 授权本金示例：200 独立资金、200 共同管理资金、100 未分配；已确认净盈利 20 USDT 的一半用于复投，另一半留存。" width="100%">
+</p>
+
+支持单次交易与持续策略，可选择固定资本、全额或部分复投符合条件的已确认净盈利，以及是否允许追加本金。并行执行取决于市场支持，本金不会重复分配。
+
+**Capital Pool 默认关闭，按需启用。** 如果你希望自行审批和部署每个策略，则无需启用本金池。实盘账户要求、权限及各市场的具体规则见下方操作文档。
+
+使用 `Myrmeon.py prepare --capital-management --spec FILE --pg-config PG.json --lane DIR` 创建受管交易通道。操作员通过 `Myrmeon.py capital grant --input FILE` 发放授权，通过 `Myrmeon.py capital revoke --input FILE` 撤销授权。
+
+[本金管理与实盘操作](docs/lane-operations.md#set-up-a-capital-managed-live-owner) · [MCP 权限配置](mcp/README.md#connect-an-agent-to-an-operator-issued-capital-grant) · [USD-M 账户责任](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
+
+## 支持的市场与交易模式
+
+| 市场 | 支持的行情数据 |
+| --- | --- |
+| **Binance Spot** | 盘口快照及增量、报价、聚合成交、逐笔成交（显式订阅） |
+| **Binance USD-M 永续合约** | 盘口、报价、聚合成交、标记价、指数价及资金费率观测 |
+| **Polymarket** | 各 outcome 的盘口、报价、成交及公开市场发现 |
+
+三个市场共享研究与执行框架，同时遵循各自的金融规则。数据覆盖及市场访问取决于实际来源，详见[各市场支持的订单类型](docs/capabilities/Strategy-and-learning.md#venue-native-orders)。
+
+| | Backtest 回测 | Paper 模拟交易 | Live 实盘 |
+| --- | --- | --- | --- |
+| **行情输入** | 已记录行情 | 实时或受控行情 | 实时行情 |
+| **执行方式** | 历史模拟 | 独立模拟交易所 | 经授权的交易所适配器 |
+| **资金** | 模拟 | 模拟 | 明确授权的真实资金 |
+| **用途** | 验证研究假设 | 不使用真实资金，观察策略实际运行 | 执行已授权的交易活动 |
+
+三种模式共享策略与金融语义，但时钟和执行假设有所区别。桌面工作台用于查看行情、策略、报告及交易记录，实盘界面保持只读。[执行模式](docs/capabilities/Modes-and-operations.md)
+
+## 行情数据与可复现研究
+
+无需运行策略，即可独立采集行情、读取公开市场快照、近期行情与历史数据。支持压缩原始归档、标准化 JSONL/Parquet、已有数据集和经过核验的远程文件。
+
+历史实验保留数据身份、时间、质量、策略版本和参数。回测考虑手续费、延迟、价差、可见流动性及部分成交。缺失数据与估值不静默补造；行情资金费率不等同于实际资金费收支。
+
+当前模拟器不建模被动限价单排队优先级、内生市场冲击、强平及通用的历史资金费和预测市场兑付结算。详见[行情数据](docs/capabilities/Market-data.md)、[研究参数](docs/research-parameters.md)和[模拟执行限制](docs/capabilities/Modes-and-operations.md)。
+
+### 研究先于收益
+
+回测结果是研究的起点，而不是终点。例如，在一项合成数据实验中，策略将 500 USDT 变成了 511 USDT，收益率为 2.2%。但这笔收益全部来自零手续费假设下的一次买卖往返。它说明了策略在这次实验中发生了什么，却不能证明信号具有预测能力，也不能说明策略能够在真实市场中盈利。
+
+相比收益率本身，更值得关注的是：收益来自哪里？考虑真实交易成本、不同市场环境和样本外数据之后，结果能否保持？策略对参数和执行假设有多敏感？Agent 可以通过进一步实验研究这些问题，比较不同解释，并记录成功与失败的证据。即使策略最终没有达到预期，研究过程中的发现也可以成为下一次研究的基础。
+
+Myrmeon 的目标是建立一个能够积累证据、学习经验并不断改进的研究过程，而不只是寻找回测收益率最高的策略。
+
+## 系统架构
+
+**AI Agent 负责研究与管理，原生交易基础设施独立执行策略。**
+
+<p align="center">
+  <img src="assets/04-system-architecture-cn.svg" alt="Agent 及桌面管理层独立于原生 Reader、Worker、Economic Core 与 Gateway 的执行链路；行情归档、Replay 和 Journal 为三个市场提供数据、实验及恢复能力。" width="100%">
+</p>
+
+Rust 原生交易内核将行情采集、策略计算、订单执行与持久化分开。持续策略可以直接响应行情，不需要等待 AI Agent 或常规管理操作。桌面工作台使用 Tauri 和 React，本地 MCP 使用 Python。
+
+金融内核采用定点数计算，当前 Candle 构建使用 CPU。可选 CPU 亲和性及更多技术细节见[能力目录](CAPABILITIES.md)。
+
+可选的恢复与运行机制详见[运行选项与默认值](docs/runtime-options.md)。
+
+## 本机交易性能实测
+
+以下本机受控实验展示了 Rust 原生交易内核在个人计算设备上的执行表现。
+
+<p align="center">
+  <img src="assets/05-local-performance-cn.svg" alt="i7-14650HX、16 GB 内存的历史本机模拟基准：固定约 5 ms 输入间隔 p50 为 1.82 ms，随机 1–5 ms 为 2.63 ms；352 笔全部送达，两组分别成交 88 和 244 笔。" width="100%">
+</p>
+
+数据来自 2026 年 12 月 10 日较早开发版 Release 构建的本机 Paper 受控实验，并非最终冻结版 2.1.0 的实测结果。保留常规 Journal 持久化，未启用后台模型训练及可选经济恢复机制。采用隔离实验限速参数，而非正式部署默认值。结果不代表实盘网络延迟、经济事件持久确认时间或性能保证。
+
+随机间隔实验中，20 笔未成交 IOC 订单均因到达模拟交易所时卖一价已高于原买入限价而撤销，而非发送失败或限速拦截。
+
+[实验方法与完整结果](docs/benchmarks/ema-paper-20261210.md) · [固定间隔逐单数据](docs/benchmarks/ema-paper-20261210/fixed-5ms-orders-88.csv) · [随机间隔逐单数据](docs/benchmarks/ema-paper-20261210/scored-orders.csv) · [统计摘要](docs/benchmarks/ema-paper-20261210/summary.json)
+
+## 未来方向
+
+现有平台为进一步探索奠定了基础，接下来有三个值得持续推进的方向：
+
+- **更高的交易性能。** 在个人计算设备上进一步降低交易延迟、提高处理吞吐量，并改善执行稳定性。
+- **更灵活的机器学习组件。** 扩展对不同模型和学习方法的兼容性，使机器学习组件能够更灵活地接入、组合和扩展。
+- **探索金融市场中的递归自我改进（RSI）。** 将金融市场这一高度不稳定、反馈充满噪声的环境作为研究沙盒，探索如何构建和评估 RSI，以及何种研究、学习和迭代的形式与方法，能够在市场条件不断变化的情况下带来有意义的持续改进。
+
+## 平台与发行状态
+
+官方预编译发行包面向 **Windows x86-64**。Linux 和 macOS 可自行尝试源码构建，暂不提供正式兼容性保证、预编译包或发布日期承诺。详见 [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases)。
+
+回测、Paper 及指定 Live 和资本管理路径已通过受控环境验证。当前发行证据不包含真实私有账户资格验证、真实资金下单或 Live 历史正向数据验证。详见[发行说明与限制](RELEASE-NOTES.md)。
+
+## 文档与开发
+
+| 内容 | 文档入口 |
+| --- | --- |
+| 安装与升级 | [开始使用](START-HERE.md) · [安装](INSTALL.md) · [系统要求](REQUIREMENTS.md) · [升级与回滚](docs/MIGRATION.md) |
+| Agent 与研究 | [Agent 指引](AGENTS.md) · [RSI 工作区](RSI-WORKSPACE.md) · [MCP](mcp/README.md) · [研究参数](docs/research-parameters.md) |
+| 市场与策略 | [能力目录](CAPABILITIES.md) · [行情数据](docs/capabilities/Market-data.md) · [策略与在线学习](docs/capabilities/Strategy-and-learning.md) |
+| 实际交易操作 | [运行环境操作](docs/lane-operations.md) · [凭据管理](docs/credentials.md) · [运行选项](docs/runtime-options.md) · [命令参考](docs/command-reference.md) |
+| 发行与支持 | [发行说明](RELEASE-NOTES.md) · [常见问题排查](TROUBLESHOOTING.md) |
+
+欢迎通过 GitHub Issues 提交可复现的问题、研究想法及贡献建议。请提供发行版本、市场、运行模式及脱敏证据。切勿公开 API Key、私钥、账户凭据或私人交易记录。
+
+## 风险与许可证
+
+Myrmeon 提供研究与交易基础设施，不提供投资建议或收益保证。交易具有风险，用户应对策略决策、账户权限及资金风险负责。
+
+Myrmeon 采用 [MIT License](LICENSE)。随包第三方组件遵循各自的许可证条款。
+
+## 支持项目与版本通知
+
+如果你喜欢 Myrmeon Quant，欢迎在 GitHub 上为项目加星 ⭐。也欢迎提出反馈、研究想法和贡献建议。
+
+如需接收新版本通知，请打开 [GitHub 仓库](https://github.com/Myrmeon/myrmeon-quant)，选择 **Watch → Custom → Releases**。
+
+[⭐ 在 GitHub 上加星](https://github.com/Myrmeon/myrmeon-quant) · [查看发行版本](https://github.com/Myrmeon/myrmeon-quant/releases) · [反馈问题](https://github.com/Myrmeon/myrmeon-quant/issues)
+
+---
+
+<div align="center">
+  <strong>Myrmeon Quant</strong><br>
+  开发者：<a href="https://github.com/linz90">Linz</a> · <a href="mailto:linjim1900@gmail.com">linjim1900@gmail.com</a><br>
+  Copyright © 2026 Linz
+</div>

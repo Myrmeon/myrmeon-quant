@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="930" viewBox="0 0 1280 930" role="img" aria-labelledby="title desc">
+<title id="title">Myrmeon Quant — system architecture</title><desc id="desc">Research and management plane separated from native market-data processing, independent strategy computation and trading service. Historical Replay is a separate path. Desktop Live monitoring is read-only.</desc>
+<defs>
+<marker id="a-muted" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#52657A"/></marker>
+<marker id="a-orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#B65D13"/></marker>
+<marker id="a-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#247D76"/></marker>
+<marker id="a-blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#40708C"/></marker>
+</defs>
+<rect x="1" y="1" width="1278" height="928" rx="16" fill="#F8FAFC" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="36" y="43" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" fill="#172435">Myrmeon Quant  /  Architecture</text>
+<text x="36" y="70" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#52657A">Agent-driven research. Independent native execution.</text>
+<rect x="28" y="94" width="1224" height="214" rx="12" fill="#F0F4F8" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="46" y="119" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#52657A">01  /  RESEARCH &amp; MANAGEMENT</text>
+<rect x="46" y="133" width="384" height="86" rx="10" fill="#FFF4E8" stroke="#E4AB75" stroke-width="1.3"/>
+<text x="62" y="160" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#B65D13">AI Agents</text>
+<text x="62" y="183" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">MCP: research, backtests, Paper</text>
+<text x="62" y="204" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Native CLI: prepare and deploy Live</text>
+<rect x="446" y="133" width="384" height="86" rx="10" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="462" y="160" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#172435">Desktop Workbench</text>
+<text x="462" y="183" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Research, Paper operations &amp; records</text>
+<text x="462" y="204" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Live monitoring is strictly read-only</text>
+<rect x="846" y="133" width="388" height="86" rx="10" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="862" y="160" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#172435">Native CLI</text>
+<text x="862" y="183" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Local setup, deployment &amp; operations</text>
+<text x="862" y="204" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Live requires operator authorization</text>
+<rect x="46" y="236" width="1188" height="54" rx="8" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="61" y="258" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#B65D13">Persistent research assets</text>
+<text x="61" y="278" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">Agent reads and updates memory; reports retain evidence.</text>
+<text x="1217" y="258" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172435">Research Memory  ·  Reports  ·  Strategies</text>
+<text x="1217" y="278" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">User-owned local files, outside the application directory</text>
+<text x="36" y="333" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#52657A">02  /  NATIVE RUNTIME</text>
+<text x="1240" y="333" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">Rust services  ·  Agent and UI outside the order path</text>
+<rect x="46" y="360" width="350" height="68" rx="10" fill="#EDF5FA" stroke="#A9C9DA" stroke-width="1.3"/>
+<text x="62" y="387" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#40708C">Market Data Sources</text>
+<text x="62" y="410" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Binance Spot / USD-M · Polymarket</text>
+<rect x="874" y="360" width="360" height="68" rx="10" fill="#EDF5FA" stroke="#A9C9DA" stroke-width="1.3"/>
+<text x="890" y="387" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#40708C">Execution Venue</text>
+<text x="890" y="410" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Live: exchange  ·  Paper: SimVenue</text>
+<path d="M221 428 V456" fill="none" stroke="#40708C" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M1054 428 V456" fill="none" stroke="#40708C" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+<rect x="46" y="458" width="350" height="116" rx="10" fill="#EDF5FA" stroke="#A9C9DA" stroke-width="1.3"/>
+<text x="62" y="485" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#40708C">Native Market Reader</text>
+<text x="62" y="508" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Market data adapters · normalization</text>
+<text x="62" y="529" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Order books &amp; authoritative market state</text>
+<text x="62" y="550" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Independent of strategy execution</text>
+<rect x="460" y="458" width="344" height="116" rx="10" fill="#FFF4E8" stroke="#E4AB75" stroke-width="1.3"/>
+<text x="476" y="485" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#B65D13">Strategy Workers</text>
+<text x="476" y="508" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Features · indicators · ML models</text>
+<text x="476" y="529" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Optional online learning</text>
+<text x="476" y="550" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Independent strategy computation</text>
+<rect x="874" y="458" width="360" height="116" rx="10" fill="#FFF4E8" stroke="#E4AB75" stroke-width="1.3"/>
+<text x="890" y="485" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#B65D13">Trading Service</text>
+<text x="890" y="508" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Economic Core: financial authority</text>
+<text x="890" y="529" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Gateway: execution adapters</text>
+<text x="890" y="550" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Orders, execution reports &amp; settlement</text>
+<path d="M396 520 H460" fill="none" stroke="#40708C" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M804 520 H874" fill="none" stroke="#B65D13" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-orange)"/>
+<text x="428" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" font-weight="400" fill="#40708C">Inputs</text>
+<text x="839" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" font-weight="400" fill="#B65D13">Proposals</text>
+<path d="M221 574 V610" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<path d="M1054 574 V610" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<text x="235" y="599" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="12" font-weight="400" fill="#247D76">archive</text>
+<text x="1069" y="599" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="12" font-weight="400" fill="#247D76">persist</text>
+<rect x="46" y="611" width="350" height="80" rx="10" fill="#EAF5F1" stroke="#A9CEC1" stroke-width="1.3"/>
+<text x="62" y="638" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#247D76">Raw Market Archive</text>
+<text x="62" y="661" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Checksummed JSONL.zst files</text>
+<rect x="874" y="611" width="360" height="80" rx="10" fill="#EAF5F1" stroke="#A9CEC1" stroke-width="1.3"/>
+<text x="890" y="638" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#247D76">PostgreSQL Journal</text>
+<text x="890" y="661" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Financial events · history · recovery</text>
+<path d="M221 691 V736" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<text x="235" y="720" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="12" font-weight="400" fill="#247D76">normalize / register</text>
+<rect x="46" y="737" width="350" height="76" rx="10" fill="#EAF5F1" stroke="#A9CEC1" stroke-width="1.3"/>
+<text x="62" y="764" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#247D76">Historical Data</text>
+<text x="62" y="787" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">JSONL / Parquet · catalog &amp; quality</text>
+<rect x="460" y="737" width="344" height="76" rx="10" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="476" y="764" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#172435">Native Replay</text>
+<text x="476" y="787" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Point-in-time input · virtual clock</text>
+<path d="M396 776 H460" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<rect x="874" y="737" width="360" height="76" rx="10" fill="#F0F4F8" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="890" y="761" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#172435">Financial authority</text>
+<text x="890" y="783" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">One authority per economic risk domain</text>
+<text x="890" y="801" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">Reconciliation for uncertain venue outcomes</text>
+<text x="36" y="845" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#52657A">03  /  EXECUTION MODES</text>
+<rect x="46" y="860" width="384" height="54" rx="10" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="62" y="887" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#172435">Backtest</text>
+<text x="62" y="910" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">Native Replay · simulated financial state</text>
+<rect x="446" y="860" width="384" height="54" rx="10" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="462" y="887" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#172435">Paper</text>
+<text x="462" y="910" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">Runtime services · independent SimVenue</text>
+<rect x="846" y="860" width="388" height="54" rx="10" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="862" y="887" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#172435">Live</text>
+<text x="862" y="910" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#52657A">Runtime services · authorized exchange</text>
+</svg>

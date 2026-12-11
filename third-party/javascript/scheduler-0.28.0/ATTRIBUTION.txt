@@ -1,0 +1,7 @@
+Component: scheduler 0.28.0
+Ecosystem: npm-frontend-bundle
+License: MIT
+Package: https://crates.io/crates/scheduler/0.28.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,20 @@
+# Myrmeon 2.1.0 capability manual
+
+Use [Start here](START-HERE.md) and [Install](INSTALL.md) for first deployment, [AGENTS.md](AGENTS.md) for workflows and [Release notes](RELEASE-NOTES.md) for this package's evidence and limits.
+
+| Need | Reference |
+| --- | --- |
+| Market products, channels, exact fields and clocks. Public source access, historical formats, catalogs, downloads, archives and Parquet | [Market and recorded data](docs/capabilities/Market-data.md) |
+| The compiled component registry, fixed-point rules, mathematical expressions, versioning, Candle structure, training options and recovery | [Strategies and learning](docs/capabilities/Strategy-and-learning.md) · [Research parameters and valuation](docs/research-parameters.md) · [Candle examples](mcp/CANDLE.md) |
+| Backtest, Paper, native Live boundaries, financial responsibility, persistence, recovery, credentials, logs, cleanup and CPU | [Modes and operations](docs/capabilities/Modes-and-operations.md) · [Paper approval lifecycle](mcp/LIFECYCLE.md) · [Operator credentials](docs/credentials.md) |
+| Tauri workbench, local configuration and data availability | [Workbench](docs/capabilities/Workbench.md) |
+| MCP discovery and permissions, independent Backtest service, task status, cancellation and result pagination | [Command reference](docs/command-reference.md) · [MCP setup and requests](mcp/README.md) |
+| Repeatable sample research, supervised Paper lane and local Live inspection | [Install and operate](INSTALL.md) · [Release qualification](RELEASE-NOTES.md) |
+| Adopted methods and Strategy Operations, continuous strategy execution, reviewed Live strategy expiry, order lifetime and local pacing | [RSI Workspace](RSI-WORKSPACE.md) · [Native lane procedures](docs/lane-operations.md#native-execution-and-live) · [Trading parameters](docs/runtime-options.md#lane-preparation-and-exchange-pacing) |
+| Operator-issued Live capital, task allocations, scoped contract use and settlement | [Capital-managed Live](docs/lane-operations.md#set-up-a-capital-managed-live-owner) · [MCP scope setup](mcp/README.md#connect-an-agent-to-an-operator-issued-capital-grant) |
+
+The user package ships the machine-readable Paper installation request envelope and example under `interfaces/`. Exact tool fields, component descriptors and strategy-language examples are advertised at runtime by the MCP server (`tools/list`, `get_strategy_language`, `list_components`); each native executable documents its syntax with `--help`. These describe available entry points. Capability discovery is separate from verification; the release notes state the checks performed for this package.
+
+Capability status varies with configuration. The release records the native executables it ships and the checks performed for the package; see [Release notes](RELEASE-NOTES.md). Public adapters and Candle also appear in the compiled discovery inventory. A Live venue path requires external authorization, accounts and venue-specific checks under the operator's local conditions. Report the actual state when an input, permission, process or observation is unavailable. [Evidence from preceding implementations](docs/capabilities/Baseline-evidence.md)
+
+Polymarket Live account onboarding supports the official owner-signed Polygon wallets. Signer, funded address and CLOB signature type are bound before approval, with independent collateral and public positions reads. [Polymarket account and execution routes](mcp/POLYMARKET.md)

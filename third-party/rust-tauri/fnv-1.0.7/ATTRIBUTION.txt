@@ -1,0 +1,9 @@
+Component: fnv 1.0.7
+Ecosystem: cargo-tauri-desktop
+License: Apache-2.0 / MIT
+Authors: Alex Crichton <alex@alexcrichton.com>
+Source: https://github.com/servo/rust-fnv
+Package: https://crates.io/crates/fnv/1.0.7
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

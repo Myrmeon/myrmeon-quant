@@ -1,0 +1,185 @@
+{
+  "logical_run": "rp2-gap-accepted",
+  "timeline": "rp2-timeline",
+  "mode": "BACKTEST",
+  "include_semantic_trace": false,
+  "strategy": {
+    "id": "rp2-joint-ema",
+    "version": "1.0.0",
+    "component_plan": {
+      "schema": "myrmeon-calculation-plan/1",
+      "plan_id": "rp2-joint-ema-plan",
+      "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "instances": [
+        {
+          "instance_id": "ema",
+          "component_id": "ema.standard",
+          "semantic_version": "1",
+          "parameters": {
+            "period": 5
+          },
+          "inputs": [
+            {
+              "port": "in",
+              "source": {
+                "kind": "SOURCE_FIELD",
+                "alias": "spot-last",
+                "field": "close"
+              }
+            }
+          ]
+        }
+      ],
+      "edges": [],
+      "max_nodes": 8,
+      "max_depth": 4
+    },
+    "decision_triggers": [
+      "OBSERVATION"
+    ],
+    "authorized_capabilities": [
+      "READ_MARKET",
+      "SPOT_IOC"
+    ],
+    "program": {
+      "schema": "myrmeon-strategy-ir/1",
+      "rules": [
+        {
+          "id": "buy-momentum",
+          "when": {
+            "kind": "COMPARE",
+            "left": {
+              "kind": "COMPONENT",
+              "instance_id": "ema"
+            },
+            "op": "GT",
+            "right": {
+              "kind": "CONST",
+              "value": "1.00180000"
+            }
+          },
+          "action": {
+            "kind": "BUY_IOC",
+            "cash_bps": 100,
+            "price_offset_bps": 5
+          }
+        },
+        {
+          "id": "sell-reversion",
+          "when": {
+            "kind": "COMPARE",
+            "left": {
+              "kind": "COMPONENT",
+              "instance_id": "ema"
+            },
+            "op": "LT",
+            "right": {
+              "kind": "CONST",
+              "value": "0.99860000"
+            }
+          },
+          "action": {
+            "kind": "SELL_ALL_IOC",
+            "price_offset_bps": 5
+          }
+        }
+      ]
+    }
+  },
+  "source_bindings": [
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-book",
+      "venue": "sim",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "BOOK_SNAPSHOT",
+      "schema_version": "synthetic-spot-book/1",
+      "required_fields": [
+        "bids",
+        "asks",
+        "best_bid",
+        "best_ask"
+      ],
+      "required_depth": 5,
+      "freshness_ns": 0,
+      "authorized_scope": "data:controlled:read"
+    },
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-last",
+      "venue": "sim",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "OBSERVATION",
+      "schema_version": "synthetic-spot-observation/1",
+      "required_fields": [
+        "close"
+      ],
+      "required_depth": 0,
+      "freshness_ns": 500000000,
+      "authorized_scope": "data:controlled:read"
+    }
+  ],
+  "historical_feeds": [
+    {
+      "format": "SYNTHETIC_SPOT_BOOK_JSONL",
+      "path": "../fixtures/gap-dataset.jsonl",
+      "source": "spot-book",
+      "provenance": "replay-paper/fixture",
+      "rules_version": "synthetic-rules/1",
+      "expected_interval_ns": 100000000
+    },
+    {
+      "format": "SYNTHETIC_SPOT_OBSERVATION_JSONL",
+      "path": "../fixtures/gap-dataset.jsonl",
+      "source": "spot-last",
+      "provenance": "replay-paper/fixture",
+      "rules_version": "synthetic-rules/1",
+      "expected_interval_ns": 100000000
+    }
+  ],
+  "domain": {
+    "domain_id": "rp2-joint-domain",
+    "risk_domain": "rp2-joint-risk",
+    "venue": "sim",
+    "account": "sim-custody-acct",
+    "instrument": "BTCUSDT"
+  },
+  "product": "SPOT",
+  "base": "BTC",
+  "quote": "USDT",
+  "fee_bps": 10,
+  "balances": {
+    "USDT": "10000"
+  },
+  "allocations": [
+    {
+      "strategy": "rp2-joint-ema",
+      "asset": "USDT",
+      "amount": "5000"
+    }
+  ],
+  "inventory": [],
+  "max_events": 100000,
+  "runs": 1,
+  "data_quality": {
+    "accept_incomplete": true,
+    "allowed_issues": [
+      "DATASET_TIME_GAP",
+      "UNKNOWN_FIELDS"
+    ],
+    "accepted_by": "AGENT",
+    "note": "engineering fixture deliberately drops rows 100..102 and carries one unknown column; accepted for the data-quality propagation test only"
+  },
+  "risk": {
+    "capital": "5000",
+    "limits": {
+      "max_order_notional": "2000",
+      "min_order_notional": "1",
+      "max_in_flight_notional": "6000",
+      "max_open_orders": 16,
+      "price_band_bps": 500
+    }
+  }
+}

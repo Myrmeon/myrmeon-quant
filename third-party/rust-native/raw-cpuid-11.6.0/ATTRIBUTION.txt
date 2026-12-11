@@ -1,0 +1,9 @@
+Component: raw-cpuid 11.6.0
+Ecosystem: cargo-native
+License: MIT
+Authors: Gerd Zellweger <mail@gerdzellweger.com>
+Source: https://github.com/gz/rust-cpuid
+Package: https://crates.io/crates/raw-cpuid/11.6.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

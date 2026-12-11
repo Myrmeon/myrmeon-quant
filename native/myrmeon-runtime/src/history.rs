@@ -1,0 +1,808 @@
+//! Read-only history from the exact persisted Paper installation and Journal stream.
+use crate::{
+    journal::JournalConfig,
+    jsonutil,
+    recovery::{
+        load_durable_epochs, replay_durable_epochs, DurableEpoch, RecoveryConfig,
+        DEFAULT_MAX_REPLAY_EVENTS,
+    },
+    service::{configured_core, install_opening_state, ServiceConfig},
+};
+use myrmeon_core::{
+    core::EconomicCore,
+    error::{EconError, Result},
+    event::{DecisionProposal, DecisionReceipt, Disposition, DomainEvent, DomainEventType},
+    ids::{Digest, LogicalOrderId, Mode, Product, StrategyId},
+    json::Json,
+    oms::OrderEntry,
+    strategy::StrategyManifest,
+    time::TimelineId,
+};
+use myrmeon_platform::pg::PgConnection;
+use std::{
+    collections::BTreeSet,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+};
+
+fn unavailable(reason: &str) -> EconError {
+    EconError::InvalidInput(reason.into())
+}
+
+fn lane_file(lane: &Path, path: &Path) -> Result<PathBuf> {
+    let path = path
+        .canonicalize()
+        .map_err(|_| unavailable("HISTORY_FILE_UNAVAILABLE"))?;
+    if !path.starts_with(lane) || !path.is_file() {
+        return Err(unavailable("HISTORY_FILE_OUTSIDE_LANE"));
+    }
+    Ok(path)
+}
+
+fn page(items: impl Iterator<Item = Json>, offset: usize, limit: usize) -> (Json, Json) {
+    format_page(items.skip(offset).take(limit + 1).collect(), offset, limit)
+}
+
+fn format_page(mut rows: Vec<Json>, offset: usize, limit: usize) -> (Json, Json) {
+    let next = if rows.len() > limit {
+        rows.truncate(limit);
+        Json::int((offset + limit) as i64)
+    } else {
+        Json::Null
+    };
+    (Json::array(rows), next)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Anchor {
+    epoch: u64,
+    after_sequence: u64,
+}
+
+struct Install<'a> {
+    row: &'a Json,
+    owner: StrategyId,
+    anchor: Anchor,
+    stream: &'a str,
+    version: &'a str,
+    validation: &'a str,
+}
+
+impl<'a> Install<'a> {
+    fn load(row: &'a Json, config: &ServiceConfig) -> Result<Self> {
+        let mismatch = || unavailable("HISTORY_INSTALLATION_IDENTITY_MISMATCH");
+        let policy = config
+            .strategy_management
+            .as_ref()
+            .ok_or_else(|| unavailable("PAPER_MANAGEMENT_POLICY_REQUIRED"))?;
+        let owner = StrategyId::new(row.str_field("strategy_id")?)?;
+        if !policy
+            .get("managed_strategies")
+            .and_then(Json::as_array)
+            .is_some_and(|rows| rows.iter().any(|row| row.as_str() == Some(owner.as_str())))
+        {
+            return Err(unavailable("NOT_AUTHORIZED_STRATEGY"));
+        }
+
+        let timeline = row
+            .get("order_timeline")
+            .ok_or_else(|| unavailable("HISTORY_INSTALLATION_UNBOUND"))?;
+        let stream = timeline.str_field("stream_id")?;
+        let scope = row.get("execution_scope").ok_or_else(mismatch)?;
+        let instrument = scope.str_field("instrument")?;
+        let instrument_allowed = config.instrument == instrument
+            || config
+                .spot_instruments
+                .get(instrument)
+                .is_some_and(|(_, owners)| owners.contains(owner.as_str()));
+        if row.str_field("management_principal")? != policy.str_field("principal")?
+            || row.bool_field("production_execution")?
+            || timeline.str_field("schema")? != "myrmeon-order-journal-scope/1"
+            || timeline.str_field("account")? != config.account
+            || timeline.str_field("scope")? != config.scope.as_str()
+            || timeline.str_field("logical_run")? != config.logical_run
+            || stream != RecoveryConfig::stream_id_for_risk_domain(&config.risk_domain)
+            || timeline.str_field("quote_asset")? != config.quote
+            || scope.str_field("venue")? != config.venue_name
+            || scope.str_field("product")? != config.product.as_str()
+            || !instrument_allowed
+        {
+            return Err(mismatch());
+        }
+
+        let epoch = u64::try_from(timeline.int_field("epoch")?)
+            .ok()
+            .filter(|epoch| *epoch > 0)
+            .ok_or_else(|| unavailable("HISTORY_INSTALLATION_UNBOUND"))?;
+        let after_sequence = u64::try_from(timeline.int_field("after_sequence")?)
+            .map_err(|_| unavailable("HISTORY_INSTALLATION_UNBOUND"))?;
+        let version = row.str_field("strategy_version")?;
+        let validation = row.str_field("validation_digest")?;
+        if version.is_empty() || Digest::parse_hex(validation).is_err() {
+            return Err(mismatch());
+        }
+        Ok(Self {
+            row,
+            owner,
+            anchor: Anchor {
+                epoch,
+                after_sequence,
+            },
+            stream,
+            version,
+            validation,
+        })
+    }
+
+    fn has_own_ledger(&self, config: &ServiceConfig) -> bool {
+        self.row.get("previous_validation_digest").is_none()
+            && match self.row.get("exclusive_install_ledger") {
+                Some(Json::Bool(exclusive)) => *exclusive,
+                None => {
+                    self.anchor.after_sequence == 0
+                        && !config
+                            .inventory
+                            .iter()
+                            .any(|(owner, _, _, _)| owner == self.owner.as_str())
+                }
+                _ => false,
+            }
+    }
+}
+
+fn validate_anchor(anchor: Anchor, epochs: &[DurableEpoch]) -> Result<usize> {
+    let mut before_epoch = 0;
+    let mut through_epoch = 0;
+    for epoch in epochs
+        .iter()
+        .take_while(|epoch| epoch.epoch <= anchor.epoch)
+    {
+        through_epoch = epoch.durable_prefix;
+        if epoch.epoch < anchor.epoch {
+            before_epoch = through_epoch;
+        }
+    }
+    // The sequence is absolute. When the saved epoch emitted no durable events,
+    // the installation can only have been anchored at the previous epoch's head.
+    if !(before_epoch..=through_epoch).contains(&anchor.after_sequence) {
+        return Err(unavailable("HISTORY_INSTALLATION_ANCHOR_UNAVAILABLE"));
+    }
+    usize::try_from(anchor.after_sequence)
+        .map_err(|_| unavailable("HISTORY_INSTALLATION_ANCHOR_UNAVAILABLE"))
+}
+
+fn resolve_install<'a>(
+    registry: &'a Json,
+    config: &ServiceConfig,
+    id: &str,
+) -> Result<(Install<'a>, Option<Anchor>)> {
+    let mismatch = || unavailable("HISTORY_REGISTRY_IDENTITY_MISMATCH");
+    if registry.str_field("schema")? != "myrmeon-paper-registry/1"
+        || registry.str_field("scope")? != config.scope.as_str()
+        || registry.str_field("domain")? != config.risk_domain
+    {
+        return Err(mismatch());
+    }
+    let entries = registry
+        .get("entries")
+        .and_then(Json::as_object)
+        .ok_or_else(mismatch)?;
+    let history = registry
+        .get("history")
+        .map(|history| history.as_object().ok_or_else(mismatch))
+        .transpose()?;
+    let rows = || {
+        entries
+            .iter()
+            .map(|(key, row)| (key.as_str(), row, false))
+            .chain(
+                history
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, row)| (key.as_str(), row, true)),
+            )
+    };
+
+    let mut exact = rows().filter(|(key, row, archived)| {
+        row.str_field("install_id") == Ok(id) || (*archived && *key == id)
+    });
+    let (key, row, archived) = exact
+        .next()
+        .ok_or_else(|| unavailable("HISTORY_INSTALLATION_UNAVAILABLE"))?;
+    if exact.next().is_some() {
+        return Err(unavailable("HISTORY_INSTALLATION_AMBIGUOUS"));
+    }
+    let install = Install::load(row, config)?;
+    if row.str_field("install_id")? != id
+        || key != if archived { id } else { install.owner.as_str() }
+    {
+        return Err(mismatch());
+    }
+
+    // A replacement explicitly records the previous installation's validation digest.
+    // Find that link in the saved registry and use the replacement's own Journal anchor.
+    // The same artifact can recur after an intervening install, so its earliest later
+    // link is the successor. Never extend an archived interval without that boundary.
+    let mut successor = None;
+    for (_, candidate, _) in rows().filter(|(_, candidate, _)| {
+        candidate.str_field("previous_validation_digest") == Ok(install.validation)
+    }) {
+        let next = Install::load(candidate, config)?;
+        if next.owner != install.owner || next.stream != install.stream {
+            return Err(mismatch());
+        }
+        if next.anchor < install.anchor {
+            continue;
+        }
+        if next.anchor == install.anchor
+            || next.anchor.after_sequence < install.anchor.after_sequence
+            || successor == Some(next.anchor)
+        {
+            return Err(unavailable("HISTORY_INSTALLATION_BOUNDARY_AMBIGUOUS"));
+        }
+        successor =
+            Some(successor.map_or(next.anchor, |previous: Anchor| previous.min(next.anchor)));
+    }
+    if archived != successor.is_some() {
+        return Err(unavailable("HISTORY_INSTALLATION_BOUNDARY_UNAVAILABLE"));
+    }
+    Ok((install, successor))
+}
+
+fn checked_receipt(
+    event: &DomainEvent,
+    owner: &StrategyId,
+    version: &str,
+    expected_mode: Mode,
+) -> Result<(DecisionProposal, DecisionReceipt)> {
+    let mismatch = || unavailable("HISTORY_DECISION_IDENTITY_MISMATCH");
+    let proposal = DecisionProposal::from_json(
+        event
+            .payload
+            .get("original_proposal")
+            .ok_or_else(mismatch)?,
+    )?;
+    let receipt = DecisionReceipt::from_json(event.payload.get("receipt").ok_or_else(mismatch)?)?;
+    // Validate the recorded version as part of the durable decision key. Selection
+    // comes from the registry installation and interval even when a version recurs.
+    if proposal.strategy_instance != *owner
+        || proposal.decision_key.strategy_id != *owner
+        || proposal.decision_key.strategy_version != version
+        || proposal.logical_run != event.logical_run
+        || proposal.trigger_key.mode != expected_mode
+        || proposal.decision_key.as_string() != receipt.decision_key
+        || event.payload.str_field("decision_key")? != receipt.decision_key
+        || proposal.payload_digest()
+            != Digest::parse_hex(event.payload.str_field("payload_digest")?)?
+        || receipt.economic_revision != event.financial_revision
+    {
+        return Err(mismatch());
+    }
+    let consistent = match (&event.event_type, &receipt.disposition) {
+        (DomainEventType::DecisionAccepted, Disposition::Accepted) => {
+            proposal.auth_generation == event.auth_generation
+                && event.sequence.checked_add(receipt.order_refs.len() as u64)
+                    == Some(receipt.accepted_cursor)
+        }
+        (DomainEventType::DecisionRejected, Disposition::Rejected { .. }) => {
+            receipt.order_refs.is_empty()
+                && event.sequence.checked_sub(1) == Some(receipt.accepted_cursor)
+        }
+        _ => false,
+    };
+    if !consistent {
+        return Err(mismatch());
+    }
+    Ok((proposal, receipt))
+}
+
+fn installed_orders_and_decisions(
+    events: &[&DomainEvent],
+    owner: &StrategyId,
+    version: &str,
+    expected_mode: Mode,
+    decision_page: Option<RangeInclusive<usize>>,
+) -> Result<(Vec<LogicalOrderId>, Vec<Json>)> {
+    let mismatch = || unavailable("HISTORY_ORDER_IDENTITY_MISMATCH");
+    let mut seen_orders = BTreeSet::new();
+    let mut order_ids = Vec::new();
+    let mut decisions = Vec::new();
+    let mut decision_index = 0;
+    let mut installed_until = 0;
+    for (index, event) in events.iter().copied().enumerate() {
+        if event.strategy_instance.as_ref() != Some(owner) {
+            continue;
+        }
+        if event.event_type == DomainEventType::OrderInstalled {
+            if index >= installed_until {
+                return Err(mismatch());
+            }
+            continue;
+        }
+        if !matches!(
+            event.event_type,
+            DomainEventType::DecisionAccepted | DomainEventType::DecisionRejected
+        ) {
+            continue;
+        }
+
+        let (proposal, receipt) = checked_receipt(event, owner, version, expected_mode)?;
+        installed_until = index + 1 + receipt.order_refs.len();
+        for (order_index, order_ref) in receipt.order_refs.iter().enumerate() {
+            let id = order_ref.logical_order_id;
+            let installed = events.get(index + 1 + order_index).ok_or_else(mismatch)?;
+            if installed.event_type != DomainEventType::OrderInstalled
+                || installed.order_ref != Some(id)
+                || installed.strategy_instance.as_ref() != Some(owner)
+                || installed.stream_epoch != event.stream_epoch
+                || installed.auth_generation != event.auth_generation
+                || installed.payload.str_field("decision_key")? != receipt.decision_key
+                || order_ref.strategy_instance != *owner
+                || order_ref.mode != expected_mode
+                || order_ref.domain != event.domain_id
+                || order_ref.auth_generation != event.auth_generation
+                || order_ref.economic_revision != event.financial_revision
+                || order_ref.logical_payload_digest
+                    != Digest::parse_hex(event.payload.str_field("payload_digest")?)?
+                || !seen_orders.insert(id)
+            {
+                return Err(mismatch());
+            }
+            order_ids.push(id);
+        }
+        if decision_page
+            .as_ref()
+            .is_some_and(|page| page.contains(&decision_index))
+        {
+            decisions.push(
+                Json::object()
+                    .set("kind", Json::str(event.event_type.as_str()))
+                    .set("ordinal", Json::int(event.sequence as i64))
+                    .set("sequence", Json::int(event.sequence as i64))
+                    .set("stream_epoch", Json::int(event.stream_epoch as i64))
+                    .set("event_id", Json::str(event.event_id.hex()))
+                    .set("logical_ns", Json::int(event.logical_time.ticks_ns))
+                    .set("decision", Json::str(receipt.decision_key))
+                    .set("disposition", receipt.disposition.to_json())
+                    .set("orders", Json::int(receipt.order_refs.len() as i64))
+                    .set(
+                        "economic_revision",
+                        Json::int(receipt.economic_revision as i64),
+                    )
+                    .set("accepted_cursor", Json::int(receipt.accepted_cursor as i64))
+                    .set(
+                        "actions",
+                        Json::array(
+                            proposal
+                                .actions
+                                .iter()
+                                .map(|action| action.to_json())
+                                .collect(),
+                        ),
+                    ),
+            );
+        }
+        decision_index += 1;
+    }
+    Ok((order_ids, decisions))
+}
+
+fn project_section(
+    config: &ServiceConfig,
+    core: &EconomicCore,
+    orders: &[(&LogicalOrderId, &OrderEntry)],
+    owner: &StrategyId,
+    section: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Json, Json)> {
+    let ledger = || {
+        core.ledger()
+            .strategy(owner)
+            .ok_or_else(|| unavailable("HISTORY_LEDGER_UNAVAILABLE"))
+    };
+    Ok(match section {
+        "orders" => page(
+            orders.iter().map(|(_, order)| {
+                let mut json = order.to_state_json();
+                if let Json::Object(fields) = &mut json {
+                    fields.remove("fills");
+                }
+                json
+            }),
+            offset,
+            limit,
+        ),
+        "fills" => page(
+            orders.iter().flat_map(|(id, order)| {
+                order.fills.iter().map(move |fill| {
+                    fill.to_state_json()
+                        .set("order_id", Json::str(id.hex()))
+                        .set("instrument", Json::str(order.instrument.as_str()))
+                })
+            }),
+            offset,
+            limit,
+        ),
+        "positions" => {
+            let spot = ledger()?.lots.iter().cloned().map(|lot| {
+                lot.to_state_json()
+                    .set("product", Json::str(config.product.as_str()))
+            });
+            let perp = core
+                .perp()
+                .strategies()
+                .filter(|(strategy, _)| *strategy == owner)
+                .flat_map(|(_, by_instrument)| by_instrument.values())
+                .map(|position| {
+                    position
+                        .to_state_json()
+                        .set("product", Json::str("PERPETUAL"))
+                });
+            page(spot.chain(perp), offset, limit)
+        }
+        "assets" => (ledger()?.assets.to_state_json(), Json::Null),
+        "fees" => {
+            let book = ledger()?;
+            (
+                Json::object()
+                    .set("quote_asset", Json::str(&config.quote))
+                    .set("quote_fees", Json::str(book.fees_paid.to_canonical()))
+                    .set(
+                        "non_quote_fees",
+                        Json::array(
+                            book.non_quote_fees
+                                .iter()
+                                .map(|(asset, fee)| {
+                                    Json::object()
+                                        .set("asset", Json::str(asset.as_str()))
+                                        .set("amount", Json::str(fee.to_canonical()))
+                                })
+                                .collect(),
+                        ),
+                    ),
+                Json::Null,
+            )
+        }
+        "performance" => {
+            let book = ledger()?;
+            let (fills, unresolved, unknown) =
+                orders
+                    .iter()
+                    .fold((0, 0, 0), |(fills, unresolved, unknown), (_, order)| {
+                        (
+                            fills + order.fills.len() as i64,
+                            unresolved + i64::from(core.order_obligation_open(order)),
+                            unknown + i64::from(order.state.as_str() == "UNKNOWN"),
+                        )
+                    });
+            (
+                core.realized_performance(&*owner)?
+                    .set(
+                        "lifetime_bought",
+                        Json::str(book.lifetime_bought.to_canonical()),
+                    )
+                    .set(
+                        "lifetime_sold",
+                        Json::str(book.lifetime_sold.to_canonical()),
+                    )
+                    .set(
+                        "execution_metrics",
+                        Json::object()
+                            .set("orders", Json::int(orders.len() as i64))
+                            .set("fills", Json::int(fills))
+                            .set("unresolved_orders", Json::int(unresolved))
+                            .set("unknown_orders", Json::int(unknown)),
+                    ),
+                Json::Null,
+            )
+        }
+        _ => unreachable!(),
+    })
+}
+
+pub fn read(lane: &Path, id: &str, section: &str, offset: usize, limit: usize) -> Result<Json> {
+    if !(1..=100).contains(&limit) || offset > i64::MAX as usize - limit {
+        return Err(unavailable("HISTORY_PAGE_INVALID"));
+    }
+    if !matches!(
+        section,
+        "orders" | "fills" | "assets" | "positions" | "fees" | "performance" | "decisions"
+    ) {
+        return Err(unavailable("HISTORY_SECTION_UNAVAILABLE"));
+    }
+    if id.is_empty() || id.len() > 128 {
+        return Err(unavailable("HISTORY_INSTALLATION_ID_INVALID"));
+    }
+    if !lane.is_absolute() {
+        return Err(unavailable("HISTORY_LANE_INVALID"));
+    }
+    let lane = lane
+        .canonicalize()
+        .map_err(|_| unavailable("HISTORY_LANE_UNAVAILABLE"))?;
+    let config = ServiceConfig::load(&lane_file(&lane, &lane.join("service.json"))?)?;
+    if config.mode != Mode::Paper {
+        return Err(unavailable("HISTORY_LANE_NOT_PAPER"));
+    }
+    let registry_path = lane_file(
+        &lane,
+        &config.status_file.with_extension("paper-registry.json"),
+    )?;
+    let registry = jsonutil::load(&registry_path)?;
+    let (install, successor) = resolve_install(&registry, &config, id)?;
+    let wants_decisions = section == "decisions";
+    if !matches!(section, "orders" | "fills" | "decisions")
+        && (successor.is_some() || !install.has_own_ledger(&config))
+    {
+        return Err(unavailable("HISTORY_INSTALLATION_LEDGER_SHARED"));
+    }
+
+    let mut pg_config = JournalConfig::load(&lane_file(&lane, &lane.join("journal.json"))?)?.pg;
+    pg_config.application_name = "myrmeon-history".into();
+    let db_error = |_| unavailable("HISTORY_DATABASE_UNAVAILABLE");
+    let mut pg = PgConnection::connect(&pg_config).map_err(db_error)?;
+    pg.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .map_err(db_error)?;
+    let max_events = config
+        .recovery
+        .as_ref()
+        .and_then(|recovery| recovery.int_field("max_events").ok())
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_REPLAY_EVENTS);
+    let epochs = load_durable_epochs(&mut pg, install.stream, None, max_events)?;
+    pg.simple_query("COMMIT").map_err(db_error)?;
+    // A replacement can be installed while PostgreSQL is being read. Ensure the
+    // registry snapshot still describes every installation in the captured prefix.
+    if jsonutil::load(&registry_path)? != registry {
+        return Err(unavailable("HISTORY_REGISTRY_CHANGED"));
+    }
+    let head = epochs
+        .last()
+        .ok_or_else(|| unavailable("HISTORY_DURABLE_PREFIX_UNAVAILABLE"))?;
+    let events: Vec<_> = epochs.iter().flat_map(|epoch| &epoch.events).collect();
+    let head_event = events
+        .last()
+        .ok_or_else(|| unavailable("HISTORY_DURABLE_PREFIX_UNAVAILABLE"))?;
+    if events
+        .iter()
+        .any(|event| event.logical_run.as_str() != config.logical_run)
+    {
+        return Err(unavailable("HISTORY_STREAM_IDENTITY_MISMATCH"));
+    }
+    let start = validate_anchor(install.anchor, &epochs)?;
+    let end = successor
+        .map(|anchor| validate_anchor(anchor, &epochs))
+        .transpose()?
+        .unwrap_or(events.len());
+    let interval = events
+        .get(start..end)
+        .ok_or_else(|| unavailable("HISTORY_INSTALLATION_BOUNDARY_UNAVAILABLE"))?;
+    let decision_page = wants_decisions.then_some(offset..=offset + limit);
+    let (order_ids, decisions) =
+        installed_orders_and_decisions(interval, &install.owner, install.version, Mode::Paper, decision_page)?;
+
+    let response = Json::object()
+        .set("status", Json::str("HISTORICAL"))
+        .set("source", Json::str("journal"))
+        .set("mode", Json::str("PAPER"))
+        .set("section", Json::str(section))
+        .set("install_id", Json::str(id))
+        .set("strategy_id", Json::str(install.owner.as_str()))
+        .set("strategy_version", Json::str(install.version))
+        .set("durable_prefix", Json::int(head.durable_prefix as i64))
+        .set("durable_digest", Json::str(head.durable_digest.hex()))
+        .set(
+            "financial_revision",
+            Json::int(head_event.financial_revision as i64),
+        );
+    let finish = |response: Json, data, next| {
+        response
+            .set("data", data)
+            .set("next_offset", next)
+            .set("observed_at_ns", Json::int(jsonutil::now_ns()))
+    };
+    if wants_decisions {
+        let (data, next) = format_page(decisions, offset, limit);
+        return Ok(finish(
+            response.set("coverage", Json::str("JOURNAL_ACCEPTED_REJECTED")),
+            data,
+            next,
+        ));
+    }
+
+    // Replay the entire verified stream. After the replacement boundary, fills and
+    // terminal updates still belong to the original installation by their order refs.
+    let mut core = configured_core(&config, &TimelineId::new(config.timeline.clone())?)?;
+    install_opening_state(&config, &mut core)?;
+    replay_durable_epochs(&epochs, &mut core)?;
+    let orders = order_ids
+        .iter()
+        .map(|id| {
+            core.order(id)
+                .filter(|order| order.strategy == install.owner)
+                .map(|order| (id, order))
+                .ok_or_else(|| unavailable("HISTORY_ORDER_IDENTITY_MISMATCH"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (data, next) = project_section(&config, &core, orders.as_slice(), &install.owner, section, offset, limit)?;
+    let data = if section == "performance" && config.product == Product::Perpetual {
+        let breach = core.paper_maintenance_breach();
+        let source = core.paper_margin_policy_source();
+        let classification = if breach.is_some() {
+            "POST_BREACH_ACCOUNT_FACTS_ONLY_NON_EXECUTABLE"
+        } else if source == "UNVERIFIED" {
+            "UNVERIFIED_MARGIN_POLICY"
+        } else {
+            "JOURNAL_SETTLEMENT_ACCOUNTING_ONLY"
+        };
+        data.set(
+            "perp_maintenance",
+            Json::object()
+                .set("basis", Json::str("DURABLE_JOURNAL_SETTLEMENT"))
+                .set("margin_policy_source", Json::str(source))
+                .set(
+                    "first_confirmed_breach",
+                    breach.cloned().unwrap_or(Json::Null),
+                )
+                .set("performance_classification", Json::str(classification)),
+        )
+    } else {
+        data
+    };
+    Ok(finish(response, data, next))
+}
+
+/// Read one verified Live lane from the durable prefix of its own Journal stream.
+///
+/// Identity comes from the prepared lane itself (service.json + worker.json) and the
+/// Journal stream derived from risk_domain. No Paper registry, install hash, synthetic
+/// anchor or new persistence is involved. Events that cannot be proven to belong to
+/// this lane/worker are refused instead of guessed.
+pub fn read_live(lane: &Path, section: &str, offset: usize, limit: usize) -> Result<Json> {
+    if !(1..=100).contains(&limit) || offset > i64::MAX as usize - limit {
+        return Err(unavailable("HISTORY_PAGE_INVALID"));
+    }
+    if !matches!(
+        section,
+        "orders" | "fills" | "assets" | "positions" | "fees" | "performance" | "decisions"
+    ) {
+        return Err(unavailable("HISTORY_SECTION_UNAVAILABLE"));
+    }
+    if !lane.is_absolute() {
+        return Err(unavailable("HISTORY_LANE_INVALID"));
+    }
+    let lane = lane
+        .canonicalize()
+        .map_err(|_| unavailable("HISTORY_LANE_UNAVAILABLE"))?;
+    let config = ServiceConfig::load(&lane_file(&lane, &lane.join("service.json"))?)?;
+    if !matches!(config.mode, Mode::Live | Mode::LiveControlled) {
+        return Err(unavailable("HISTORY_LANE_NOT_LIVE"));
+    }
+    let worker = jsonutil::load(&lane_file(&lane, &lane.join("worker.json"))?)?;
+    let mismatch = || unavailable("HISTORY_LIVE_WORKER_IDENTITY_MISMATCH");
+    let manifest = StrategyManifest::from_json(
+        worker.get("manifest").ok_or_else(mismatch)?,
+    )?;
+    let owner = manifest.strategy_id.clone();
+    let version = manifest.strategy_version.clone();
+    if version.is_empty()
+        || worker.str_field("strategy_id").ok() != Some(owner.as_str())
+        || worker.str_field("mode").ok() != Some(config.mode.as_str())
+        || worker.str_field("logical_run").ok() != Some(config.logical_run.as_str())
+    {
+        return Err(mismatch());
+    }
+    let manifest_digest = manifest.digest().hex();
+    if !config.execution_authorizations.is_empty()
+        && !config.execution_authorizations.iter().any(|authorization| {
+            authorization.strategy_id == owner
+                && authorization.strategy_version == version
+                && authorization.manifest_digest.hex() == manifest_digest
+        })
+    {
+        return Err(mismatch());
+    }
+
+    let stream_id = RecoveryConfig::stream_id_for_risk_domain(&config.risk_domain);
+    let mut pg_config = JournalConfig::load(&lane_file(&lane, &lane.join("journal.json"))?)?.pg;
+    pg_config.application_name = "myrmeon-live-history".into();
+    let db_error = |_| unavailable("HISTORY_DATABASE_UNAVAILABLE");
+    let mut pg = PgConnection::connect(&pg_config).map_err(db_error)?;
+    pg.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .map_err(db_error)?;
+    let max_events = config
+        .recovery
+        .as_ref()
+        .and_then(|recovery| recovery.int_field("max_events").ok())
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_REPLAY_EVENTS);
+    let epochs = load_durable_epochs(&mut pg, &stream_id, None, max_events)?;
+    pg.simple_query("COMMIT").map_err(db_error)?;
+    let head = epochs
+        .last()
+        .ok_or_else(|| unavailable("HISTORY_DURABLE_PREFIX_UNAVAILABLE"))?;
+    let events: Vec<_> = epochs.iter().flat_map(|epoch| &epoch.events).collect();
+    let head_event = events
+        .last()
+        .ok_or_else(|| unavailable("HISTORY_DURABLE_PREFIX_UNAVAILABLE"))?;
+    // Every durable event must be provably from this lane/worker. A mixed stream is
+    // reported unavailable instead of silently attributing another run's records.
+    for event in &events {
+        if event.logical_run.as_str() != config.logical_run
+            || event.domain_id.as_str() != config.risk_domain
+            || event
+                .strategy_instance
+                .as_ref()
+                .is_some_and(|strategy| strategy != &owner)
+        {
+            return Err(unavailable("HISTORY_STREAM_IDENTITY_MISMATCH"));
+        }
+    }
+    let wants_decisions = section == "decisions";
+    let decision_page = wants_decisions.then_some(offset..=offset + limit);
+    let (order_ids, decisions) = installed_orders_and_decisions(
+        &events,
+        &owner,
+        &version,
+        config.mode,
+        decision_page,
+    )?;
+
+    let response = Json::object()
+        .set("status", Json::str("HISTORICAL"))
+        .set("source", Json::str("journal"))
+        .set("mode", Json::str(config.mode.as_str()))
+        .set("section", Json::str(section))
+        .set(
+            "lane_id",
+            Json::str(lane.file_name().and_then(|name| name.to_str()).unwrap_or("lane")),
+        )
+        .set("logical_run", Json::str(&config.logical_run))
+        .set("risk_domain", Json::str(&config.risk_domain))
+        .set("account", Json::str(&config.account))
+        .set("journal_stream", Json::str(&stream_id))
+        .set("strategy_id", Json::str(owner.as_str()))
+        .set("strategy_version", Json::str(&version))
+        .set("durable_prefix", Json::int(head.durable_prefix as i64))
+        .set("durable_digest", Json::str(head.durable_digest.hex()))
+        .set(
+            "financial_revision",
+            Json::int(head_event.financial_revision as i64),
+        );
+    let finish = |response: Json, data, next| {
+        response
+            .set("data", data)
+            .set("next_offset", next)
+            .set("observed_at_ns", Json::int(jsonutil::now_ns()))
+    };
+    if wants_decisions {
+        let (data, next) = format_page(decisions, offset, limit);
+        return Ok(finish(
+            response
+                .set("coverage", Json::str("LANE_JOURNAL_ACCEPTED_REJECTED")),
+            data,
+            next,
+        ));
+    }
+
+    let mut core = configured_core(&config, &TimelineId::new(config.timeline.clone())?)?;
+    install_opening_state(&config, &mut core)?;
+    replay_durable_epochs(&epochs, &mut core)?;
+    let orders = order_ids
+        .iter()
+        .map(|id| {
+            core.order(id)
+                .filter(|order| order.strategy == owner)
+                .map(|order| (id, order))
+                .ok_or_else(|| unavailable("HISTORY_ORDER_IDENTITY_MISMATCH"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (data, next) = project_section(&config, &core, orders.as_slice(), &owner, section, offset, limit)?;
+    Ok(finish(
+        response.set("coverage", Json::str("LANE_JOURNAL_STREAM")),
+        data,
+        next,
+    ))
+}

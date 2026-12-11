@@ -1,0 +1,367 @@
+{
+  "b13_kleene": [
+    {
+      "book_id": "b1",
+      "truths": {
+        "b13.low_probability.best_ask_lte_budget": "FALSE",
+        "b13.no_trade.impossible_ask": "FALSE",
+        "b13.parity.best_ask_lt_1": "FALSE",
+        "b13.wallet_copy.missing_wallet_delay": "UNKNOWN",
+        "mc.composition.all_any_not": "TRUE"
+      }
+    },
+    {
+      "book_id": "b2",
+      "truths": {
+        "b13.low_probability.best_ask_lte_budget": "TRUE",
+        "b13.no_trade.impossible_ask": "FALSE",
+        "b13.parity.best_ask_lt_1": "FALSE",
+        "b13.wallet_copy.missing_wallet_delay": "UNKNOWN",
+        "mc.composition.all_any_not": "TRUE"
+      }
+    },
+    {
+      "book_id": "b3",
+      "truths": {
+        "b13.low_probability.best_ask_lte_budget": "TRUE",
+        "b13.no_trade.impossible_ask": "FALSE",
+        "b13.parity.best_ask_lt_1": "FALSE",
+        "b13.wallet_copy.missing_wallet_delay": "UNKNOWN",
+        "mc.composition.all_any_not": "TRUE"
+      }
+    },
+    {
+      "book_id": "b4",
+      "truths": {
+        "b13.low_probability.best_ask_lte_budget": "UNKNOWN",
+        "b13.no_trade.impossible_ask": "UNKNOWN",
+        "b13.parity.best_ask_lt_1": "UNKNOWN",
+        "b13.wallet_copy.missing_wallet_delay": "UNKNOWN",
+        "mc.composition.all_any_not": "UNKNOWN"
+      }
+    }
+  ],
+  "b13_l1_features": [
+    {
+      "book_id": "b1",
+      "mid_exact": "100.25000000",
+      "values": {
+        "best_ask": "100.50000000",
+        "best_bid": "100.00000000",
+        "mid": "100.25000000",
+        "spread": "0.50000000"
+      }
+    },
+    {
+      "book_id": "b2",
+      "mid_exact": "99.95000000",
+      "values": {
+        "best_ask": "100.40000000",
+        "best_bid": "99.50000000",
+        "mid": "99.95000000",
+        "spread": "0.90000000"
+      }
+    },
+    {
+      "book_id": "b3",
+      "mid_exact": "100.000000015",
+      "values": {
+        "best_ask": "100.00000002",
+        "best_bid": "100.00000001",
+        "mid": "100.000000015",
+        "spread": "1E-8"
+      }
+    },
+    {
+      "book_id": "b4",
+      "mid_exact": null,
+      "values": {
+        "best_ask": null,
+        "best_bid": "99.90000000",
+        "mid": null,
+        "spread": null
+      }
+    }
+  ],
+  "component_trajectories": {
+    "ema_standard_period_3": [
+      {
+        "numeric": null,
+        "price": "100.00000000",
+        "samples": 1,
+        "sequence": 1,
+        "state": "NOT_READY"
+      },
+      {
+        "numeric": null,
+        "price": "102.00000000",
+        "samples": 2,
+        "sequence": 2,
+        "state": "NOT_READY"
+      },
+      {
+        "numeric": "102.50000000",
+        "price": "104.00000000",
+        "samples": 3,
+        "sequence": 3,
+        "state": "READY"
+      },
+      {
+        "numeric": "104.25000000",
+        "price": "106.00000000",
+        "samples": 4,
+        "sequence": 4,
+        "state": "READY"
+      }
+    ],
+    "funding_rate_raw": [
+      10000,
+      -2000
+    ],
+    "legacy_n_ema_period_3": [
+      {
+        "numeric": "33.33333333",
+        "price": "100.00000000",
+        "samples": 1,
+        "sequence": 1,
+        "state": "READY"
+      },
+      {
+        "numeric": "56.22222222",
+        "price": "102.00000000",
+        "samples": 2,
+        "sequence": 2,
+        "state": "READY"
+      },
+      {
+        "numeric": "72.14814814",
+        "price": "104.00000000",
+        "samples": 3,
+        "sequence": 3,
+        "state": "READY"
+      },
+      {
+        "numeric": "83.43209876",
+        "price": "106.00000000",
+        "samples": 4,
+        "sequence": 4,
+        "state": "READY"
+      }
+    ],
+    "spread_ratio": [
+      {
+        "book_id": "b1",
+        "mid": "100.25000000",
+        "ratio": "0.00498753",
+        "spread": "0.50000000"
+      },
+      {
+        "book_id": "b2",
+        "mid": "99.95000000",
+        "ratio": "0.00900450",
+        "spread": "0.90000000"
+      },
+      {
+        "book_id": "b3",
+        "mid": "100.00000002",
+        "ratio": "0.00000000",
+        "spread": "0.00000001"
+      },
+      {
+        "book_id": "b4",
+        "mid": null,
+        "ratio": null
+      }
+    ]
+  },
+  "declared_precision_features": [
+    {
+      "book_id": "b1",
+      "declared_precision": {
+        "best_ask": "100.50000000",
+        "best_bid": "100.00000000",
+        "mid": "100.25000000",
+        "spread": "0.50000000"
+      },
+      "raw": {
+        "best_ask": 10050000000,
+        "best_bid": 10000000000,
+        "mid": 10025000000,
+        "spread": 50000000
+      }
+    },
+    {
+      "book_id": "b2",
+      "declared_precision": {
+        "best_ask": "100.40000000",
+        "best_bid": "99.50000000",
+        "mid": "99.95000000",
+        "spread": "0.90000000"
+      },
+      "raw": {
+        "best_ask": 10040000000,
+        "best_bid": 9950000000,
+        "mid": 9995000000,
+        "spread": 90000000
+      }
+    },
+    {
+      "book_id": "b3",
+      "declared_precision": {
+        "best_ask": "100.00000002",
+        "best_bid": "100.00000001",
+        "mid": "100.00000002",
+        "spread": "0.00000001"
+      },
+      "raw": {
+        "best_ask": 10000000002,
+        "best_bid": 10000000001,
+        "mid": 10000000002,
+        "spread": 1
+      }
+    },
+    {
+      "book_id": "b4",
+      "declared_precision": {
+        "best_ask": null,
+        "best_bid": "99.90000000",
+        "mid": null,
+        "spread": null
+      },
+      "raw": {
+        "best_ask": null,
+        "best_bid": 9990000000,
+        "mid": null,
+        "spread": null
+      }
+    }
+  ],
+  "fixtures": {
+    "books": [
+      {
+        "best_ask": "100.50000000",
+        "best_bid": "100.00000000",
+        "book_id": "b1"
+      },
+      {
+        "best_ask": "100.40000000",
+        "best_bid": "99.50000000",
+        "book_id": "b2"
+      },
+      {
+        "best_ask": "100.00000002",
+        "best_bid": "100.00000001",
+        "book_id": "b3"
+      },
+      {
+        "best_ask": null,
+        "best_bid": "99.90000000",
+        "book_id": "b4"
+      }
+    ],
+    "funding": [
+      "0.00010000",
+      "-0.00002000"
+    ],
+    "rules": [
+      {
+        "ast": {
+          "field": "best_ask",
+          "kind": "compare",
+          "operator": "lt",
+          "value": "1"
+        },
+        "rule_id": "b13.parity.best_ask_lt_1",
+        "source": "b13 parity strategy module (parity.py) trigger_ast"
+      },
+      {
+        "ast": {
+          "field": "best_ask",
+          "kind": "compare",
+          "operator": "lte",
+          "value": "100.40000000"
+        },
+        "rule_id": "b13.low_probability.best_ask_lte_budget",
+        "source": "b13 low_probability strategy module (low_probability.py) trigger_ast (maximum_executable_ask)"
+      },
+      {
+        "ast": {
+          "field": "best_ask",
+          "kind": "compare",
+          "operator": "lt",
+          "value": "0"
+        },
+        "rule_id": "b13.no_trade.impossible_ask",
+        "source": "b13 no_trade strategy module (no_trade.py) trigger_ast (best_ask lt 0)"
+      },
+      {
+        "ast": {
+          "field": "wallet_delay_seconds",
+          "kind": "compare",
+          "operator": "eq",
+          "value": "30"
+        },
+        "rule_id": "b13.wallet_copy.missing_wallet_delay",
+        "source": "b13 wallet_copy strategy module (wallet_copy.py) trigger_ast (wallet_delay_seconds eq declared delay)"
+      },
+      {
+        "ast": {
+          "children": [
+            {
+              "field": "spread",
+              "kind": "compare",
+              "operator": "lte",
+              "value": "1"
+            },
+            {
+              "children": [
+                {
+                  "field": "best_bid",
+                  "kind": "compare",
+                  "operator": "gt",
+                  "value": "99.6"
+                },
+                {
+                  "child": {
+                    "field": "best_ask",
+                    "kind": "compare",
+                    "operator": "gt",
+                    "value": "500"
+                  },
+                  "kind": "not"
+                }
+              ],
+              "kind": "any"
+            }
+          ],
+          "kind": "all"
+        },
+        "rule_id": "mc.composition.all_any_not",
+        "source": "composition of approved b13 spec.py node kinds/fields/operators"
+      }
+    ],
+    "trades": [
+      "100.00000000",
+      "102.00000000",
+      "104.00000000",
+      "106.00000000"
+    ]
+  },
+  "fixtures_sha256": "427b2396c0d244abf7b2fc00925cf33ae7e9f99154ac112523ec4f87f3635a01",
+  "generated_by": "evidence/mc/oracle/b13_oracle.py",
+  "notes": [
+    "b13 mid for book b3 is the exact 9-decimal value because the raw 1e-8 sum is odd;",
+    "the candidate declares 8-digit output rounding (ROUND_HALF_EVEN) so the differential",
+    "compares declared_precision_features and records mid_exact separately."
+  ],
+  "python": "3.12.7",
+  "schema": "myrmeon-mc-b13-oracle/1",
+  "source_anchors": {
+    "book_features": "b13 feature pipeline module (pipeline.py):63-132 (_book_values/_exact_*)",
+    "declared_components": "supplement MC-03: alpha=2/(N+1), first valid sample, READY after N; 1e-8 ROUND_HALF_EVEN",
+    "kleene_rules": "b13 research rule specification (spec.py):93-229 (TruthValue/_evaluate_validated)",
+    "legacy_ema": "candidate V2.1 NativeProgramEngine::update_ema (legacy_n_ema@1 contract)",
+    "rule_asts": "b13 parity, low_probability, no_trade and wallet_copy strategy modules trigger_ast",
+    "target_features": "b13 composite features module (composite.py):25-27 (TARGET_FEATURE_SPEC frozen-replay-l1/1)"
+  }
+}

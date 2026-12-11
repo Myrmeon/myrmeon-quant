@@ -1,0 +1,252 @@
+//! Durable economic state: canonical snapshot/restore records and replay outcomes.
+//!
+//! The Recovery path reloads an `EconomicCore` from a canonical JSON snapshot and then
+//! folds the durable journal prefix through `EconomicCore::replay_event`. Both operations
+//! are exact fixed-point and deterministic: no floats, no locale, sorted keys, and every
+//! encoded record is validated on decode. The snapshot embeds the immutable domain
+//! configuration and the logical timeline so a restore needs no side channel.
+
+use crate::core::EconomicCoreConfig;
+use crate::error::{EconError, Result};
+use crate::event::DomainDescriptor;
+use crate::fixed::{Bps, Cash};
+use crate::ids::{
+    AccountId, AssetId, Digest, DomainId, InstrumentId, LogicalRunId, Mode, Product, RiskDomainId,
+    VenueId,
+};
+use crate::json::Json;
+use crate::risk::{CapitalAuthorization, CapitalPolicy, RiskLimits};
+
+pub const CORE_STATE_SCHEMA: &str = "myrmeon-core-state/1";
+
+/// Replay result for one durable domain event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayDisposition {
+    /// The event advanced live state exactly as it did when first emitted.
+    Applied,
+    /// The identical event was already applied (idempotent re-delivery).
+    Duplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayOutcome {
+    pub event_id: Digest,
+    pub sequence: u64,
+    pub stream_epoch: u64,
+    pub disposition: ReplayDisposition,
+}
+
+impl ReplayOutcome {
+    pub fn is_applied(&self) -> bool {
+        self.disposition == ReplayDisposition::Applied
+    }
+}
+
+/// Aggregate result of folding a durable event prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplaySummary {
+    pub applied: u64,
+    pub duplicates: u64,
+}
+
+impl ReplaySummary {
+    pub fn record(&mut self, outcome: ReplayOutcome) {
+        match outcome.disposition {
+            ReplayDisposition::Applied => self.applied += 1,
+            ReplayDisposition::Duplicate => self.duplicates += 1,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.applied + self.duplicates
+    }
+}
+
+fn cash_to_json(value: Cash) -> Json {
+    Json::str(value.to_canonical())
+}
+
+fn cash_from_json(value: &Json, key: &str) -> Result<Cash> {
+    Cash::parse(value.str_field(key)?)
+}
+
+fn descriptor_to_json(descriptor: &DomainDescriptor) -> Json {
+    descriptor.to_json()
+}
+
+fn descriptor_from_json(value: &Json) -> Result<DomainDescriptor> {
+    if value.str_field("schema")? != "myrmeon-domain-descriptor/1" {
+        return Err(EconError::Unsupported("domain descriptor schema"));
+    }
+    let settlement_assets = value
+        .get("settlement_assets")
+        .and_then(Json::as_array)
+        .ok_or_else(|| EconError::InvalidJson("missing settlement_assets".into()))?
+        .iter()
+        .map(|asset| {
+            AssetId::new(
+                asset
+                    .as_str()
+                    .ok_or_else(|| EconError::InvalidJson("asset not a string".into()))?,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(DomainDescriptor {
+        spot_fees: crate::event::SpotFeePolicy::read(value.get("spot_fees"))?,
+        domain_id: DomainId::new(value.str_field("domain_id")?)?,
+        risk_domain: RiskDomainId::new(value.str_field("risk_domain")?)?,
+        mode: Mode::parse(value.str_field("mode")?)?,
+        product: Product::parse(value.str_field("product")?)?,
+        venue: VenueId::new(value.str_field("venue")?)?,
+        instrument: InstrumentId::new(value.str_field("instrument")?)?,
+        account: AccountId::new(value.str_field("account")?)?,
+        settlement_assets,
+        contract_revision: value.str_field("contract_revision")?.to_string(),
+        stream_epoch: value.int_field("stream_epoch")? as u64,
+    })
+}
+
+fn limits_to_json(limits: &RiskLimits) -> Json {
+    Json::object()
+        .set("max_order_notional", cash_to_json(limits.max_order_notional))
+        .set("min_order_notional", cash_to_json(limits.min_order_notional))
+        .set(
+            "max_in_flight_notional",
+            cash_to_json(limits.max_in_flight_notional),
+        )
+        .set(
+            "max_open_orders",
+            Json::int(limits.max_open_orders as i64),
+        )
+        .set(
+            "max_position_notional",
+            cash_to_json(limits.max_position_notional),
+        )
+        .set("price_band_bps", Json::int(limits.price_band_bps.raw()))
+}
+
+fn limits_from_json(value: &Json) -> Result<RiskLimits> {
+    let price_band_raw = value.int_field("price_band_bps")?;
+    if !(0..=10_000).contains(&price_band_raw) {
+        return Err(EconError::InvalidJson("price band bps out of range".into()));
+    }
+    Ok(RiskLimits {
+        max_order_notional: cash_from_json(value, "max_order_notional")?,
+        min_order_notional: cash_from_json(value, "min_order_notional")?,
+        max_in_flight_notional: cash_from_json(value, "max_in_flight_notional")?,
+        max_open_orders: value.int_field("max_open_orders")? as usize,
+        max_position_notional: cash_from_json(value, "max_position_notional")?,
+        price_band_bps: Bps(price_band_raw),
+    })
+}
+
+fn capital_policy_str(policy: CapitalPolicy) -> &'static str {
+    match policy {
+        CapitalPolicy::FixedCapital => "FIXED_CAPITAL",
+        CapitalPolicy::ReinvestRealized => "REINVEST_REALIZED",
+    }
+}
+
+fn capital_policy_parse(text: &str) -> Result<CapitalPolicy> {
+    Ok(match text {
+        "FIXED_CAPITAL" => CapitalPolicy::FixedCapital,
+        "REINVEST_REALIZED" => CapitalPolicy::ReinvestRealized,
+        other => return Err(EconError::InvalidInput(format!("unknown capital policy {other}"))),
+    })
+}
+
+pub fn capital_to_json(capital: &CapitalAuthorization) -> Json {
+    let mut row = Json::object();
+    if let Some(max) = capital.max_cumulative_notional {
+        row = row.set("max_cumulative_notional", cash_to_json(max));
+    }
+    row.set("policy", Json::str(capital_policy_str(capital.policy)))
+        .set("cap", cash_to_json(capital.cap))
+        .set(
+            "reinvest_realized_approved",
+            Json::Bool(capital.reinvest_realized_approved),
+        )
+}
+
+pub fn capital_from_json(value: &Json) -> Result<CapitalAuthorization> {
+    Ok(CapitalAuthorization {
+        policy: capital_policy_parse(value.str_field("policy")?)?,
+        max_cumulative_notional: value
+            .get("max_cumulative_notional")
+            .map(|_| cash_from_json(value, "max_cumulative_notional"))
+            .transpose()?,
+        cap: cash_from_json(value, "cap")?,
+        reinvest_realized_approved: value
+            .get("reinvest_realized_approved")
+            .map(|_| value.bool_field("reinvest_realized_approved"))
+            .transpose()?
+            .unwrap_or(false),
+    })
+}
+
+impl EconomicCoreConfig {
+    /// Canonical encoding embedded in the durable snapshot.
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("schema", Json::str(CORE_STATE_SCHEMA))
+            .set("descriptor", descriptor_to_json(&self.descriptor))
+            .set("base", Json::str(self.base.as_str()))
+            .set("quote", Json::str(self.quote.as_str()))
+            .set("fee_bps", Json::int(self.fee_bps.raw()))
+            .set("limits", limits_to_json(&self.limits))
+            .set("capital", capital_to_json(&self.capital))
+            .set(
+                "client_namespace",
+                Json::str(self.client_namespace.clone()),
+            )
+            .set("logical_run", Json::str(self.logical_run.as_str()))
+            .set(
+                "next_client_ordinal",
+                Json::int(self.next_client_ordinal as i64),
+            )
+            .set("order_deadline_ns", Json::int(self.order_deadline_ns))
+            .set(
+                "risk_contract_version",
+                Json::str(self.risk_contract_version.clone()),
+            )
+    }
+
+    pub fn from_json(value: &Json) -> Result<EconomicCoreConfig> {
+        if value.str_field("schema")? != CORE_STATE_SCHEMA {
+            return Err(EconError::Unsupported("core config schema"));
+        }
+        let fee_raw = value.int_field("fee_bps")?;
+        if !(0..=10_000).contains(&fee_raw) {
+            return Err(EconError::InvalidJson("fee bps out of range".into()));
+        }
+        let config = EconomicCoreConfig {
+            descriptor: descriptor_from_json(
+                value
+                    .get("descriptor")
+                    .ok_or_else(|| EconError::InvalidJson("missing descriptor".into()))?,
+            )?,
+            base: AssetId::new(value.str_field("base")?)?,
+            quote: AssetId::new(value.str_field("quote")?)?,
+            fee_bps: Bps(fee_raw),
+            limits: limits_from_json(
+                value
+                    .get("limits")
+                    .ok_or_else(|| EconError::InvalidJson("missing limits".into()))?,
+            )?,
+            capital: capital_from_json(
+                value
+                    .get("capital")
+                    .ok_or_else(|| EconError::InvalidJson("missing capital".into()))?,
+            )?,
+            client_namespace: value.str_field("client_namespace")?.to_string(),
+            logical_run: LogicalRunId::new(value.str_field("logical_run")?)?,
+            next_client_ordinal: value.int_field("next_client_ordinal")? as u64,
+            order_deadline_ns: value.int_field("order_deadline_ns")?,
+            risk_contract_version: value.str_field("risk_contract_version")?.to_string(),
+        };
+        if config.descriptor.contract_revision != crate::CONTRACT_REVISION {
+            return Err(EconError::Unsupported("contract revision"));
+        }
+        Ok(config)
+    }
+}

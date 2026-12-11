@@ -1,0 +1,9 @@
+Component: fastrand 2.5.0
+Ecosystem: cargo-native
+License: Apache-2.0 OR MIT
+Authors: Stjepan Glavina <stjepang@gmail.com>
+Source: https://github.com/smol-rs/fastrand
+Package: https://crates.io/crates/fastrand/2.5.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

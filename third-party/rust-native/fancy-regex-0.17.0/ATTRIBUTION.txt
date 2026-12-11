@@ -1,0 +1,9 @@
+Component: fancy-regex 0.17.0
+Ecosystem: cargo-native
+License: MIT
+Authors: Raph Levien <raph@google.com>; Robin Stocker <robin@nibor.org>; Keith Hall <keith.hall@available.systems>
+Source: https://github.com/fancy-regex/fancy-regex
+Package: https://crates.io/crates/fancy-regex/0.17.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

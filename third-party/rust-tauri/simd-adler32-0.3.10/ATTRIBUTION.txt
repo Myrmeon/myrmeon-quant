@@ -1,0 +1,9 @@
+Component: simd-adler32 0.3.10
+Ecosystem: cargo-tauri-desktop
+License: MIT
+Authors: Marvin Countryman <me@maar.vin>
+Source: https://github.com/mcountryman/simd-adler32
+Package: https://crates.io/crates/simd-adler32/0.3.10
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

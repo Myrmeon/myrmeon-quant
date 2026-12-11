@@ -1,0 +1,9 @@
+Component: spki 0.7.3
+Ecosystem: cargo-native
+License: Apache-2.0 OR MIT
+Authors: RustCrypto Developers
+Source: https://github.com/RustCrypto/formats/tree/master/spki
+Package: https://crates.io/crates/spki/0.7.3
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,11 @@
+{
+  "schema": "myrmeon-mcp-backtest-presets/1",
+  "note": "Operator-owned, local-only backtest presets. The MCP facade accepts a preset id, never a filesystem path.",
+  "presets": [
+    {
+      "preset_id": "deterministic-ema",
+      "description": "Pre-approved deterministic EMA-cross backtest (3 identical runs, real myrmeon-replay binary).",
+      "config": "configs/backtest-ema.json"
+    }
+  ]
+}

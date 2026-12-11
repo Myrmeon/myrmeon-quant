@@ -1,0 +1,169 @@
+{
+  "logical_run": "mc-b",
+  "timeline": "mc-replay-timeline-b",
+  "mode": "BACKTEST",
+  "include_semantic_trace": false,
+  "strategy": {
+    "id": "mc-b-ema-spread",
+    "version": "1.0.0",
+    "component_plan": {
+      "schema": "myrmeon-calculation-plan/1",
+      "plan_id": "mc-b-ema-spread",
+      "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "instances": [
+        {
+          "instance_id": "ema",
+          "component_id": "ema.standard",
+          "semantic_version": "1",
+          "parameters": {"period": 3},
+          "inputs": [
+            {
+              "port": "in",
+              "source": {"kind": "SOURCE_FIELD", "alias": "spot-last", "field": "close"}
+            }
+          ]
+        },
+        {
+          "instance_id": "spread",
+          "component_id": "spread",
+          "semantic_version": "1",
+          "parameters": {},
+          "inputs": [
+            {
+              "port": "bid",
+              "source": {"kind": "SOURCE_FIELD", "alias": "spot-book", "field": "best_bid"}
+            },
+            {
+              "port": "ask",
+              "source": {"kind": "SOURCE_FIELD", "alias": "spot-book", "field": "best_ask"}
+            }
+          ]
+        }
+      ],
+      "edges": [],
+      "max_nodes": 8,
+      "max_depth": 4
+    },
+    "decision_triggers": ["OBSERVATION"],
+    "authorized_capabilities": ["READ_MARKET", "SPOT_IOC"],
+    "program": {
+      "schema": "myrmeon-strategy-ir/1",
+      "rules": [
+        {
+          "id": "buy-ema-high",
+          "when": {
+            "kind": "AND",
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "ema"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "1.00040000"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "spread"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "BASE_FREE"},
+                "op": "EQ",
+                "right": {"kind": "CONST", "value": "0"}
+              }
+            ]
+          },
+          "action": {"kind": "BUY_IOC", "cash_bps": 1000, "price_offset_bps": 5}
+        },
+        {
+          "id": "sell-ema-low",
+          "when": {
+            "kind": "AND",
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "ema"},
+                "op": "LT",
+                "right": {"kind": "CONST", "value": "0.99990000"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "spread"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "BASE_FREE"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0"}
+              }
+            ]
+          },
+          "action": {"kind": "SELL_ALL_IOC", "price_offset_bps": 5}
+        }
+      ]
+    }
+  },
+  "source_bindings": [
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-book",
+      "venue": "sim-spot",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "BOOK_SNAPSHOT",
+      "schema_version": "synthetic-spot-book/1",
+      "required_fields": ["bids", "asks", "best_bid", "best_ask"],
+      "required_depth": 5,
+      "freshness_ns": 150000000,
+      "authorized_scope": "data:spot:read"
+    },
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-last",
+      "venue": "sim-spot",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "OBSERVATION",
+      "schema_version": "synthetic-spot-observation/1",
+      "required_fields": ["close"],
+      "required_depth": 0,
+      "freshness_ns": 150000000,
+      "authorized_scope": "data:spot:read"
+    }
+  ],
+  "historical_feeds": [
+    {
+      "format": "SYNTHETIC_SPOT_BOOK_JSONL",
+      "path": "../../../datasets/synthetic-spot-600.jsonl",
+      "source": "spot-book",
+      "provenance": "synthetic-spot-600/1",
+      "rules_version": "synthetic-rules/1"
+    },
+    {
+      "format": "SYNTHETIC_SPOT_OBSERVATION_JSONL",
+      "path": "../../../datasets/synthetic-spot-600.jsonl",
+      "source": "spot-last",
+      "provenance": "synthetic-spot-600/1",
+      "rules_version": "synthetic-rules/1"
+    }
+  ],
+  "domain": {
+    "domain_id": "mc-replay-b-domain",
+    "risk_domain": "mc-replay-b-risk",
+    "venue": "sim-spot",
+    "account": "mc-replay-account",
+    "instrument": "BTCUSDT"
+  },
+  "product": "SPOT",
+  "base": "BTC",
+  "quote": "USDT",
+  "fee_bps": 10,
+  "balances": {"USDT": "10000", "BTC": "0"},
+  "allocations": [{"strategy": "mc-b-ema-spread", "asset": "USDT", "amount": "5000"}],
+  "inventory": [],
+  "max_events": 100000,
+  "runs": 2
+}

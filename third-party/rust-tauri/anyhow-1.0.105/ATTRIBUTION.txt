@@ -1,0 +1,9 @@
+Component: anyhow 1.0.105
+Ecosystem: cargo-tauri-desktop
+License: MIT OR Apache-2.0
+Authors: David Tolnay <dtolnay@gmail.com>
+Source: https://github.com/dtolnay/anyhow
+Package: https://crates.io/crates/anyhow/1.0.105
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,8 @@
+Component: zlib-rs 0.6.9
+Ecosystem: cargo-native
+License: Zlib
+Source: https://github.com/trifectatechfoundation/zlib-rs
+Package: https://crates.io/crates/zlib-rs/0.6.9
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

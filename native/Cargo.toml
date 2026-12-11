@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "myrmeon-core",
+    "myrmeon-platform",
+    "myrmeon-runtime",
+    "myrmeon-market-state",
+]
+
+[workspace.package]
+version = "2.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+
+[workspace.dependencies]
+myrmeon-core = { path = "myrmeon-core" }
+myrmeon-platform = { path = "myrmeon-platform" }
+# Mature synchronous PostgreSQL client: owns the wire protocol and SCRAM-SHA-256
+# authentication (postgres-protocol performs the auth crypto with sha2/hmac/pbkdf2).
+# No TLS dependency: the candidate only talks to loopback/private test PostgreSQL.
+postgres = { version = "0.19.14", default-features = false }
+# R08: mature, audited RustCrypto primitives replace the hand-written SHA-256/HMAC/
+# PBKDF2 in myrmeon-core. Canonical digests, event ids and durable state digests are an
+# identity contract, so the outputs stay byte-identical; compatibility is pinned by
+# myrmeon-core/tests/crypto_compat.rs. Exact versions/licenses: evidence/crypto/README.md.
+sha2 = { version = "0.11.3", default-features = false }
+hmac = { version = "0.13.0" }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "unwind"
+# R1 change (recorded in evidence/release + delivery-status): debuginfo disabled on the
+# release profile. The new read-only public-feed dependency graph includes ring 0.17,
+# whose C/asm objects are compiled by the MSVC compiler; on this host the cargo-spawned
+# cl.exe fails with D8050 ("failed to get command line into debug records") whenever
+# /Z7 debug records are requested, while a plain cl invocation succeeds. The release
+# profile previously requested debug = 1; the effective profile is now debug = 0 so the
+# shipped release builds reproducibly with the pinned 1.100.1 MSVC toolchain. This does
+# not change optimisation, overflow checks, panic strategy or runtime semantics.
+debug = 0
+
+# Same environment constraint for tests/dev builds: the D8050 issue only appears with
+# debug records. Tests still run with the same code, assertions and optimisation level 0.
+[profile.dev]
+debug = 0

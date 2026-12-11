@@ -1,0 +1,404 @@
+{
+  "books": [
+    {
+      "asks": [
+        {
+          "price": "101",
+          "quantity": "10",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "103",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "available_at": "2026-01-01T00:00:05Z",
+      "bids": [
+        {
+          "price": "100",
+          "quantity": "11",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "90",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "event_time": "2026-01-01T00:00:01Z",
+      "instrument_id": "engineering:binance:BTCUSDT",
+      "quality": "bounded_reconstructed",
+      "received_at": "2026-01-01T00:00:02Z",
+      "schema_version": "1.0",
+      "source": "binance_spot_snapshot_diff_reconstruction",
+      "state_hash": "61f618a74d05ea7ea4e7c501ed9d5b0be303c6e545315169de758a8cb9b158d7"
+    },
+    {
+      "asks": [
+        {
+          "price": "101",
+          "quantity": "12",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "103",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "available_at": "2026-01-01T00:00:09Z",
+      "bids": [
+        {
+          "price": "100",
+          "quantity": "11",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "90",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "event_time": "2026-01-01T00:00:06Z",
+      "instrument_id": "engineering:binance:BTCUSDT",
+      "quality": "bounded_reconstructed",
+      "received_at": "2026-01-01T00:00:07Z",
+      "schema_version": "1.0",
+      "source": "binance_spot_snapshot_diff_reconstruction",
+      "state_hash": "71b2cb631ec782b756a4c5e3e9f7f29aff64ff72ad18cc4cdc8b95a6ee887d16"
+    },
+    {
+      "asks": [
+        {
+          "price": "103",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "available_at": "2026-01-01T00:00:13Z",
+      "bids": [
+        {
+          "price": "102",
+          "quantity": "10",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "100",
+          "quantity": "11",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "90",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "event_time": "2026-01-01T00:00:10Z",
+      "instrument_id": "engineering:binance:BTCUSDT",
+      "quality": "bounded_reconstructed",
+      "received_at": "2026-01-01T00:00:11Z",
+      "schema_version": "1.0",
+      "source": "binance_spot_snapshot_diff_reconstruction",
+      "state_hash": "b7163dfb724bb885e1523977a5a511e996b72f18baac5d2252efe09d3a0b2e90"
+    },
+    {
+      "asks": [
+        {
+          "price": "103",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "available_at": "2026-01-01T00:00:17Z",
+      "bids": [
+        {
+          "price": "102",
+          "quantity": "12",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "100",
+          "quantity": "11",
+          "schema_version": "1.0"
+        },
+        {
+          "price": "90",
+          "quantity": "20",
+          "schema_version": "1.0"
+        }
+      ],
+      "event_time": "2026-01-01T00:00:14Z",
+      "instrument_id": "engineering:binance:BTCUSDT",
+      "quality": "bounded_reconstructed",
+      "received_at": "2026-01-01T00:00:15Z",
+      "schema_version": "1.0",
+      "source": "binance_spot_snapshot_diff_reconstruction",
+      "state_hash": "c66f0c0293afee685a02c21fa77b23e0eb94da009bf17aeefc8e83143cd68c7c"
+    }
+  ],
+  "classification": "LOCAL_BINANCE_RECONSTRUCTED_BOOK_ENGINEERING_REPLAY",
+  "coverage": [
+    {
+      "book_sha256": "8c159b0f4a2aa1f711d2ef065708df434ca412246dd4e522c22367699b79b515",
+      "completeness": "BOUNDED_FINITE_SNAPSHOT_PLUS_DIFFS",
+      "excluded_out_of_range_ask_levels": 0,
+      "excluded_out_of_range_bid_levels": 0,
+      "known_ask_boundary_price": "103",
+      "known_ask_levels": 2,
+      "known_bid_boundary_price": "90",
+      "known_bid_levels": 2,
+      "max_buy_quantity_base": "30",
+      "max_sell_quantity_base": "31",
+      "schema_version": "1.0",
+      "snapshot_ask_levels": 2,
+      "snapshot_bid_levels": 2,
+      "snapshot_limit": 2,
+      "unknown_depth_beyond_seed_boundary": true
+    },
+    {
+      "book_sha256": "0ea89e536262e619848bb0a6f8f8e821a6234533799b15ecd8db829b2ea3d818",
+      "completeness": "BOUNDED_FINITE_SNAPSHOT_PLUS_DIFFS",
+      "excluded_out_of_range_ask_levels": 0,
+      "excluded_out_of_range_bid_levels": 0,
+      "known_ask_boundary_price": "103",
+      "known_ask_levels": 2,
+      "known_bid_boundary_price": "90",
+      "known_bid_levels": 2,
+      "max_buy_quantity_base": "32",
+      "max_sell_quantity_base": "31",
+      "schema_version": "1.0",
+      "snapshot_ask_levels": 2,
+      "snapshot_bid_levels": 2,
+      "snapshot_limit": 2,
+      "unknown_depth_beyond_seed_boundary": true
+    },
+    {
+      "book_sha256": "4665955115f211daf419820c6fdf78903839fd1cd22753892d3500b070f3631e",
+      "completeness": "BOUNDED_FINITE_SNAPSHOT_PLUS_DIFFS",
+      "excluded_out_of_range_ask_levels": 0,
+      "excluded_out_of_range_bid_levels": 0,
+      "known_ask_boundary_price": "103",
+      "known_ask_levels": 1,
+      "known_bid_boundary_price": "90",
+      "known_bid_levels": 3,
+      "max_buy_quantity_base": "20",
+      "max_sell_quantity_base": "41",
+      "schema_version": "1.0",
+      "snapshot_ask_levels": 2,
+      "snapshot_bid_levels": 2,
+      "snapshot_limit": 2,
+      "unknown_depth_beyond_seed_boundary": true
+    },
+    {
+      "book_sha256": "e370d4b283eae3a5b1822878923983c34bae6233719ab84646bef7b6c5e90f5a",
+      "completeness": "BOUNDED_FINITE_SNAPSHOT_PLUS_DIFFS",
+      "excluded_out_of_range_ask_levels": 0,
+      "excluded_out_of_range_bid_levels": 0,
+      "known_ask_boundary_price": "103",
+      "known_ask_levels": 1,
+      "known_bid_boundary_price": "90",
+      "known_bid_levels": 3,
+      "max_buy_quantity_base": "20",
+      "max_sell_quantity_base": "43",
+      "schema_version": "1.0",
+      "snapshot_ask_levels": 2,
+      "snapshot_bid_levels": 2,
+      "snapshot_limit": 2,
+      "unknown_depth_beyond_seed_boundary": true
+    }
+  ],
+  "evidence_origin": "SYNTHETIC_FIXTURE",
+  "fee_assumption": {
+    "assumption_id": "binance-fixed-engineering-fee",
+    "description": "Positive synthetic cost, NOT Binance account commission.",
+    "fee_per_unit": "0.10",
+    "quantity_unit": "BTC",
+    "quote_asset_id": "binance:USDT",
+    "schema_version": "1.0",
+    "version": "1"
+  },
+  "instrument": {
+    "fee_per_unit": "0.10",
+    "fee_version": "assumed-fixed/1",
+    "instrument_id": "engineering:binance:BTCUSDT",
+    "minimum_notional": "1",
+    "minimum_quantity": "1",
+    "position_asset_id": "binance:BTC",
+    "price_tick": "1",
+    "price_unit": "binance:USDT/BTC",
+    "product_type": "spot_pair",
+    "quantity_step": "1",
+    "quantity_unit": "BTC",
+    "quote_asset_id": "binance:USDT",
+    "rules_version": "synthetic-engineering-rules/1"
+  },
+  "provenance": {
+    "evidence_origin": "SYNTHETIC_FIXTURE",
+    "execution": "SIMULATED_NEXT_OBSERVATION_IOC",
+    "fee": "ASSUMED_FIXED_QUOTE_FEE_PER_BASE_UNIT_PER_SIDE",
+    "full_depth": "NOT_ESTABLISHED",
+    "historical_pit": "NOT_ESTABLISHED",
+    "instrument_rules": "CALLER_DECLARED_NOT_AUTHENTICATED",
+    "live_admission": "BLOCKED",
+    "market_input": "BINANCE_SPOT_JSON_SNAPSHOT_DIFF_RECONSTRUCTION",
+    "oos_admission": "BLOCKED",
+    "paper_admission": "BLOCKED",
+    "processing_latency": "ENGINEERING_ZERO_FEATURE_COMPUTATION_LATENCY_NOT_MEASURED_PRODUCTION",
+    "source_authentication": "NOT_ESTABLISHED",
+    "timing": "CALLER_DECLARED_LOCAL_RECEIPT_PROCESSING_AVAILABILITY",
+    "venue_exact_execution": "NOT_ESTABLISHED"
+  },
+  "schema_version": "2.5",
+  "sessions": [
+    {
+      "base_asset_id": "binance:BTC",
+      "connection_epoch": 1,
+      "depth_limit": 2,
+      "evidence_origin": "SYNTHETIC_FIXTURE",
+      "failure_code": null,
+      "instrument_id": "engineering:binance:BTCUSDT",
+      "price_tick": "1",
+      "quantity_step": "1",
+      "quote_asset_id": "binance:USDT",
+      "schema_version": "1.0",
+      "session_id": "synthetic-binance-epoch-1",
+      "state": "STOPPED",
+      "symbol": "BTCUSDT",
+      "timeline": [
+        {
+          "applied_update_id": 101,
+          "available_at": "2026-01-01T00:00:05.000000Z",
+          "disposition": "APPLIED",
+          "event_time": "2026-01-01T00:00:01.000000Z",
+          "final_update_id": 101,
+          "first_update_id": 99,
+          "kind": "diff",
+          "processing_completed_at": "2026-01-01T00:00:04.000000Z",
+          "raw_json": "{\"e\": \"depthUpdate\", \"s\": \"BTCUSDT\", \"E\": 1767225601000, \"U\": 99, \"u\": 101, \"b\": [[\"100\", \"11\"]], \"a\": []}",
+          "raw_sha256": "bad5ce10010a78d1fb35db13273023fe28636c8b990a5e5633df44a602fe7ac2",
+          "received_at": "2026-01-01T00:00:02.000000Z"
+        },
+        {
+          "available_at": "2026-01-01T00:00:05.000000Z",
+          "disposition": "READY",
+          "kind": "snapshot",
+          "last_update_id": 100,
+          "processing_completed_at": "2026-01-01T00:00:04.000000Z",
+          "raw_json": "{\"lastUpdateId\": 100, \"bids\": [[\"100\", \"10\"], [\"90\", \"20\"]], \"asks\": [[\"101\", \"10\"], [\"103\", \"20\"]]}",
+          "raw_sha256": "4f79eed0c6437bf112d485970bec855bfe9781f878f07f95cbac398fae8397ff",
+          "received_at": "2026-01-01T00:00:03.000000Z"
+        },
+        {
+          "applied_update_id": 102,
+          "available_at": "2026-01-01T00:00:09.000000Z",
+          "disposition": "APPLIED",
+          "event_time": "2026-01-01T00:00:06.000000Z",
+          "final_update_id": 102,
+          "first_update_id": 102,
+          "kind": "diff",
+          "processing_completed_at": "2026-01-01T00:00:08.000000Z",
+          "raw_json": "{\"e\": \"depthUpdate\", \"s\": \"BTCUSDT\", \"E\": 1767225606000, \"U\": 102, \"u\": 102, \"b\": [], \"a\": [[\"101\", \"12\"]]}",
+          "raw_sha256": "e847e2cb6823fefec20667c756c35e6d401fa08357d6d741b1468010b831b700",
+          "received_at": "2026-01-01T00:00:07.000000Z"
+        },
+        {
+          "applied_update_id": 103,
+          "available_at": "2026-01-01T00:00:13.000000Z",
+          "disposition": "APPLIED",
+          "event_time": "2026-01-01T00:00:10.000000Z",
+          "final_update_id": 103,
+          "first_update_id": 103,
+          "kind": "diff",
+          "processing_completed_at": "2026-01-01T00:00:12.000000Z",
+          "raw_json": "{\"e\": \"depthUpdate\", \"s\": \"BTCUSDT\", \"E\": 1767225610000, \"U\": 103, \"u\": 103, \"b\": [[\"102\", \"10\"]], \"a\": [[\"101\", \"0\"]]}",
+          "raw_sha256": "dd7f21cf5d49821d1dbfdc63825e1838090b5b69bc1349190f1dbf5a77c13de2",
+          "received_at": "2026-01-01T00:00:11.000000Z"
+        },
+        {
+          "applied_update_id": 104,
+          "available_at": "2026-01-01T00:00:17.000000Z",
+          "disposition": "APPLIED",
+          "event_time": "2026-01-01T00:00:14.000000Z",
+          "final_update_id": 104,
+          "first_update_id": 104,
+          "kind": "diff",
+          "processing_completed_at": "2026-01-01T00:00:16.000000Z",
+          "raw_json": "{\"e\": \"depthUpdate\", \"s\": \"BTCUSDT\", \"E\": 1767225614000, \"U\": 104, \"u\": 104, \"b\": [[\"102\", \"12\"]], \"a\": []}",
+          "raw_sha256": "2fd7d9809c2975ba04ac0f0b7354aeb154accb6f370ae680567b1e7720a6f518",
+          "received_at": "2026-01-01T00:00:15.000000Z"
+        },
+        {
+          "at": "2026-01-01T00:00:18.000000Z",
+          "kind": "clean_stop"
+        }
+      ]
+    }
+  ],
+  "timings": [
+    {
+      "available_at": "2026-01-01T00:00:05.000000Z",
+      "book_sha256": "8c159b0f4a2aa1f711d2ef065708df434ca412246dd4e522c22367699b79b515",
+      "event_final_update_id": "101",
+      "event_first_update_id": "99",
+      "event_raw_sha256": "bad5ce10010a78d1fb35db13273023fe28636c8b990a5e5633df44a602fe7ac2",
+      "event_time": "2026-01-01T00:00:01.000000Z",
+      "evidence_origin": "SYNTHETIC_FIXTURE",
+      "processing_completed_at": "2026-01-01T00:00:04.000000Z",
+      "received_at": "2026-01-01T00:00:02.000000Z",
+      "schema_version": "1.0",
+      "snapshot_last_update_id": "100",
+      "snapshot_raw_sha256": "4f79eed0c6437bf112d485970bec855bfe9781f878f07f95cbac398fae8397ff",
+      "stage": "binance_reconstructed_book/1",
+      "timing_model": "binance_snapshot_diff_observed_pipeline"
+    },
+    {
+      "available_at": "2026-01-01T00:00:09.000000Z",
+      "book_sha256": "0ea89e536262e619848bb0a6f8f8e821a6234533799b15ecd8db829b2ea3d818",
+      "event_final_update_id": "102",
+      "event_first_update_id": "102",
+      "event_raw_sha256": "e847e2cb6823fefec20667c756c35e6d401fa08357d6d741b1468010b831b700",
+      "event_time": "2026-01-01T00:00:06.000000Z",
+      "evidence_origin": "SYNTHETIC_FIXTURE",
+      "processing_completed_at": "2026-01-01T00:00:08.000000Z",
+      "received_at": "2026-01-01T00:00:07.000000Z",
+      "schema_version": "1.0",
+      "snapshot_last_update_id": "100",
+      "snapshot_raw_sha256": "4f79eed0c6437bf112d485970bec855bfe9781f878f07f95cbac398fae8397ff",
+      "stage": "binance_reconstructed_book/1",
+      "timing_model": "binance_snapshot_diff_observed_pipeline"
+    },
+    {
+      "available_at": "2026-01-01T00:00:13.000000Z",
+      "book_sha256": "4665955115f211daf419820c6fdf78903839fd1cd22753892d3500b070f3631e",
+      "event_final_update_id": "103",
+      "event_first_update_id": "103",
+      "event_raw_sha256": "dd7f21cf5d49821d1dbfdc63825e1838090b5b69bc1349190f1dbf5a77c13de2",
+      "event_time": "2026-01-01T00:00:10.000000Z",
+      "evidence_origin": "SYNTHETIC_FIXTURE",
+      "processing_completed_at": "2026-01-01T00:00:12.000000Z",
+      "received_at": "2026-01-01T00:00:11.000000Z",
+      "schema_version": "1.0",
+      "snapshot_last_update_id": "100",
+      "snapshot_raw_sha256": "4f79eed0c6437bf112d485970bec855bfe9781f878f07f95cbac398fae8397ff",
+      "stage": "binance_reconstructed_book/1",
+      "timing_model": "binance_snapshot_diff_observed_pipeline"
+    },
+    {
+      "available_at": "2026-01-01T00:00:17.000000Z",
+      "book_sha256": "e370d4b283eae3a5b1822878923983c34bae6233719ab84646bef7b6c5e90f5a",
+      "event_final_update_id": "104",
+      "event_first_update_id": "104",
+      "event_raw_sha256": "2fd7d9809c2975ba04ac0f0b7354aeb154accb6f370ae680567b1e7720a6f518",
+      "event_time": "2026-01-01T00:00:14.000000Z",
+      "evidence_origin": "SYNTHETIC_FIXTURE",
+      "processing_completed_at": "2026-01-01T00:00:16.000000Z",
+      "received_at": "2026-01-01T00:00:15.000000Z",
+      "schema_version": "1.0",
+      "snapshot_last_update_id": "100",
+      "snapshot_raw_sha256": "4f79eed0c6437bf112d485970bec855bfe9781f878f07f95cbac398fae8397ff",
+      "stage": "binance_reconstructed_book/1",
+      "timing_model": "binance_snapshot_diff_observed_pipeline"
+    }
+  ]
+}

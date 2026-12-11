@@ -1,0 +1,9 @@
+Component: unicode-segmentation 1.13.3
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: kwantam <kwantam@gmail.com>; Manish Goregaokar <manishsmail@gmail.com>
+Source: https://github.com/unicode-rs/unicode-segmentation
+Package: https://crates.io/crates/unicode-segmentation/1.13.3
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

@@ -1,0 +1,198 @@
+{
+  "action": "compose",
+  "strategy_id": "rolling-spot-flow",
+  "strategy_version": "1.0.0",
+  "execution_scope": {
+    "venue": "binance-spot",
+    "instrument": "BTCUSDT",
+    "product": "SPOT"
+  },
+  "source_bindings": [
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "spot-trade",
+      "venue": "binance-spot",
+      "instrument": "BTCUSDT",
+      "product": "SPOT",
+      "channel": "TRADE",
+      "schema_version": "binance-spot-wire/1",
+      "required_fields": [
+        "trade_notional",
+        "aggressor_side",
+        "aggregate_trade_qty"
+      ],
+      "required_depth": 0,
+      "freshness_ns": 0,
+      "authorized_scope": "data:controlled:read"
+    }
+  ],
+  "decision_triggers": [
+    "TRADE"
+  ],
+  "component_plan": {
+    "plan_id": "rolling-spot-flow",
+    "max_nodes": 3,
+    "max_depth": 1,
+    "instances": [
+      {
+        "instance_id": "buy",
+        "component_id": "rolling",
+        "semantic_version": "1",
+        "parameters": {
+          "operation": "SUM",
+          "aggressor": "BUY",
+          "window_ns": 10000000000
+        },
+        "inputs": [
+          {
+            "port": "in",
+            "source": {
+              "kind": "SOURCE_FIELD",
+              "alias": "spot-trade",
+              "field": "trade_notional"
+            }
+          }
+        ]
+      },
+      {
+        "instance_id": "sell",
+        "component_id": "rolling",
+        "semantic_version": "1",
+        "parameters": {
+          "operation": "SUM",
+          "aggressor": "SELL",
+          "window_ns": 10000000000
+        },
+        "inputs": [
+          {
+            "port": "in",
+            "source": {
+              "kind": "SOURCE_FIELD",
+              "alias": "spot-trade",
+              "field": "trade_notional"
+            }
+          }
+        ]
+      },
+      {
+        "instance_id": "count",
+        "component_id": "rolling",
+        "semantic_version": "1",
+        "parameters": {
+          "operation": "COUNT",
+          "aggressor": "ANY",
+          "window_ns": 10000000000
+        },
+        "inputs": [
+          {
+            "port": "in",
+            "source": {
+              "kind": "SOURCE_FIELD",
+              "alias": "spot-trade",
+              "field": "trade_notional"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "program": {
+    "schema": "myrmeon-strategy-ir/1",
+    "rules": [
+      {
+        "id": "buy_notional",
+        "when": {
+          "kind": "ALWAYS"
+        },
+        "action": {
+          "kind": "SET_STATE",
+          "name": "buy_notional",
+          "value": {
+            "kind": "COMPONENT",
+            "instance_id": "buy"
+          }
+        }
+      },
+      {
+        "id": "sell_notional",
+        "when": {
+          "kind": "ALWAYS"
+        },
+        "action": {
+          "kind": "SET_STATE",
+          "name": "sell_notional",
+          "value": {
+            "kind": "COMPONENT",
+            "instance_id": "sell"
+          }
+        }
+      },
+      {
+        "id": "net_flow",
+        "when": {
+          "kind": "ALWAYS"
+        },
+        "action": {
+          "kind": "SET_STATE",
+          "name": "net_flow",
+          "value": {
+            "kind": "CALC",
+            "op": "SUB",
+            "left": {
+              "kind": "COMPONENT",
+              "instance_id": "buy"
+            },
+            "right": {
+              "kind": "COMPONENT",
+              "instance_id": "sell"
+            }
+          }
+        }
+      },
+      {
+        "id": "buy_intensity",
+        "when": {
+          "kind": "ALWAYS"
+        },
+        "action": {
+          "kind": "SET_STATE",
+          "name": "buy_intensity",
+          "value": {
+            "kind": "CALC",
+            "op": "DIV",
+            "left": {
+              "kind": "COMPONENT",
+              "instance_id": "buy"
+            },
+            "right": {
+              "kind": "CALC",
+              "op": "ADD",
+              "left": {
+                "kind": "COMPONENT",
+                "instance_id": "buy"
+              },
+              "right": {
+                "kind": "COMPONENT",
+                "instance_id": "sell"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "aggregate_count",
+        "when": {
+          "kind": "ALWAYS"
+        },
+        "action": {
+          "kind": "SET_STATE",
+          "name": "aggregate_count",
+          "value": {
+            "kind": "COMPONENT",
+            "instance_id": "count"
+          }
+        }
+      }
+    ]
+  }
+}

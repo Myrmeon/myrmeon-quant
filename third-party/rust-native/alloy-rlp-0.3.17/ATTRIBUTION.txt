@@ -1,0 +1,9 @@
+Component: alloy-rlp 0.3.17
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: Alloy Contributors
+Source: https://github.com/alloy-rs/rlp
+Package: https://crates.io/crates/alloy-rlp/0.3.17
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

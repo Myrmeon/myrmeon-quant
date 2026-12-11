@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="438" viewBox="0 0 1280 438" role="img" aria-labelledby="title desc">
+<title id="title">Myrmeon Quant — market data lifecycle</title><desc id="desc">Data adapters and Reader deliver market events to runtime strategies or to a compressed raw archive. Normalize closed archives into registered datasets; local and verified remote datasets can also be registered. Data quality checks precede historical replay.</desc>
+<defs>
+<marker id="a-muted" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#52657A"/></marker>
+<marker id="a-orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#B65D13"/></marker>
+<marker id="a-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#247D76"/></marker>
+<marker id="a-blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#40708C"/></marker>
+</defs>
+<rect x="1" y="1" width="1278" height="436" rx="16" fill="#F8FAFC" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="36" y="43" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" fill="#172435">Market data lifecycle</text>
+<text x="36" y="69" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#52657A">From live market observations to reproducible historical experiments.</text>
+<rect x="36" y="104" width="350" height="82" rx="10" fill="#EDF5FA" stroke="#A9C9DA" stroke-width="1.3"/>
+<text x="52" y="131" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#40708C">Exchange Market Data</text>
+<text x="52" y="154" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Venue-specific channels &amp; protocols</text>
+<rect x="466" y="104" width="350" height="82" rx="10" fill="#EDF5FA" stroke="#A9C9DA" stroke-width="1.3"/>
+<text x="482" y="131" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#40708C">Native Market Reader</text>
+<text x="482" y="154" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Adapters · normalization · book state</text>
+<rect x="896" y="104" width="348" height="82" rx="10" fill="#FFF4E8" stroke="#E4AB75" stroke-width="1.3"/>
+<text x="912" y="131" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#B65D13">Runtime Strategy Inputs</text>
+<text x="912" y="154" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Paper / Live · typed observations</text>
+<path d="M386 145 H466" fill="none" stroke="#40708C" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M816 145 H896" fill="none" stroke="#40708C" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M641 186 V231" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<text x="652" y="211" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="12" font-weight="400" fill="#247D76">archive</text>
+<rect x="466" y="232" width="350" height="74" rx="10" fill="#EAF5F1" stroke="#A9CEC1" stroke-width="1.3"/>
+<text x="482" y="259" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#247D76">Compressed Raw Archive</text>
+<text x="482" y="282" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Checksummed JSONL.zst</text>
+<rect x="36" y="232" width="350" height="74" rx="10" fill="#EAF5F1" stroke="#A9CEC1" stroke-width="1.3"/>
+<text x="52" y="259" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#247D76">Other Data Sources</text>
+<text x="52" y="282" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Local or operator-verified remote files</text>
+<rect x="896" y="232" width="348" height="74" rx="10" fill="#EAF5F1" stroke="#A9CEC1" stroke-width="1.3"/>
+<text x="912" y="259" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#247D76">Normalized Historical Data</text>
+<text x="912" y="282" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#52657A">Closed archives → JSONL / Parquet</text>
+<path d="M816 269 H896" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<rect x="466" y="350" width="350" height="70" rx="10" fill="#FFF4E8" stroke="#E4AB75" stroke-width="1.3"/>
+<text x="482" y="377" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#B65D13">Dataset Catalog &amp; Quality</text>
+<text x="482" y="400" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Identity · time · coverage · continuity</text>
+<rect x="896" y="350" width="348" height="70" rx="10" fill="#FFFFFF" stroke="#CAD6E2" stroke-width="1.3"/>
+<text x="912" y="377" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#172435">Native Replay &amp; Research</text>
+<text x="912" y="400" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#52657A">Historical experiments / backtests</text>
+<path d="M211 306 V385 H466" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<path d="M1070 306 V326 H685 V350" fill="none" stroke="#247D76" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-green)"/>
+<path d="M816 385 H896" fill="none" stroke="#B65D13" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a-orange)"/>
+</svg>

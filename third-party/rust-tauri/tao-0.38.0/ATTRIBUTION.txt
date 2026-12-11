@@ -1,0 +1,9 @@
+Component: tao 0.38.0
+Ecosystem: cargo-tauri-desktop
+License: Apache-2.0
+Authors: Tauri Programme within The Commons Conservancy; The winit contributors
+Source: https://github.com/tauri-apps/tao
+Package: https://crates.io/crates/tao/0.38.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

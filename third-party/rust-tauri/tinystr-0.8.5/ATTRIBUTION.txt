@@ -1,0 +1,9 @@
+Component: tinystr 0.8.5
+Ecosystem: cargo-tauri-desktop
+License: Unicode-3.0
+Authors: The ICU4X Project Developers
+Source: https://github.com/unicode-org/icu4x
+Package: https://crates.io/crates/tinystr/0.8.5
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

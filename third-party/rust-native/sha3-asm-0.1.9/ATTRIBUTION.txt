@@ -1,0 +1,9 @@
+Component: sha3-asm 0.1.9
+Ecosystem: cargo-native
+License: BSD-3-Clause
+Authors: DaniPopes <57450786+DaniPopes@users.noreply.github.com>
+Source: https://github.com/danipopes/keccak-asm
+Package: https://crates.io/crates/sha3-asm/0.1.9
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

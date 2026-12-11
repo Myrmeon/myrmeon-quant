@@ -1,0 +1,90 @@
+{
+  "schema": "myrmeon-lane/1",
+  "mode": "LIVE",
+  "principal": "local-research",
+  "service": {
+    "domain": {
+      "venue": "binance",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "account": "replace-with-vault-account"
+    },
+    "base": "BTC",
+    "quote": "USDT",
+    "fee_bps": 0,
+    "balances": {
+      "BTC": "0",
+      "USDT": "0"
+    },
+    "allocations": [],
+    "inventory": [],
+    "capital": {
+      "policy": "FIXED_CAPITAL",
+      "cap": "0"
+    },
+    "limits": {
+      "min_order_notional": "1",
+      "max_order_notional": "0",
+      "max_in_flight_notional": "0",
+      "max_open_orders": 0,
+      "price_band_bps": 500
+    },
+    "risk_contract_version": "risk/1",
+    "order_deadline_ns": 5000000000,
+    "market_sources": [
+      {
+        "venue": "binance-spot",
+        "product": "SPOT",
+        "instrument": "BTCUSDT",
+        "authorized_scope": "data:public:binance-spot",
+        "channels": [
+          "BOOK_SNAPSHOT",
+          "BOOK_DELTA",
+          "TRADE",
+          "QUOTE"
+        ]
+      }
+    ],
+    "allow_auto_recovery": false,
+    "venue": {
+      "adapter": "BINANCE_NATIVE_LIVE",
+      "credential_ref": "replace-with-vault-account",
+      "credential_revision": 1,
+      "timeout_ms": 5000,
+      "recv_window_ms": 5000
+    }
+  },
+  "reader": {
+    "venue": "binance-spot",
+    "product": "SPOT",
+    "instrument": "BTCUSDT",
+    "authorized_scope": "data:public:binance-spot",
+    "channels": [
+      "BOOK_SNAPSHOT",
+      "BOOK_DELTA",
+      "TRADE",
+      "QUOTE"
+    ],
+    "feed_mode": "wire",
+    "interval_ms": 100,
+    "publish_depth": 2,
+    "snapshot_depth": 5000,
+    "active_refresh": true,
+    "refresh_low_watermark_factor": 2,
+    "refresh_sustain_ms": 1000,
+    "refresh_cooldown_ms": 30000,
+    "refresh_max_backoff_ms": 120000,
+    "refresh_poll_ms": 100,
+    "refresh_history": 4096,
+    "refresh_timeout_ms": 5000,
+    "wire_protocol": "binance-spot",
+    "wire_public_ws": "OFFICIAL",
+    "wire_rest_base": "https://api.binance.com"
+  },
+  "worker_request": "approved-worker-request.json",
+  "live_grant": {
+    "authorization_ref": "replace-with-approved-reference",
+    "auth_generation": 1,
+    "max_order_deadline_ns": 2000000000
+  }
+}

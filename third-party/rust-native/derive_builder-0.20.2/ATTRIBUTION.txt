@@ -1,0 +1,9 @@
+Component: derive_builder 0.20.2
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: Colin Kiegel <kiegel@gmx.de>; Pascal Hertleif <killercup@gmail.com>; Jan-Erik Rediger <janerik@fnordig.de>; Ted Driggs <ted.driggs@outlook.com>
+Source: https://github.com/colin-kiegel/rust-derive-builder
+Package: https://crates.io/crates/derive_builder/0.20.2
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

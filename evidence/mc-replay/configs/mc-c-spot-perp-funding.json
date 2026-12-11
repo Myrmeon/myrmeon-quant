@@ -1,0 +1,166 @@
+{
+  "logical_run": "mc-c",
+  "timeline": "mc-replay-timeline-c",
+  "mode": "BACKTEST",
+  "include_semantic_trace": true,
+  "strategy": {
+    "id": "mc-c-spot-perp-funding",
+    "version": "1.0.0",
+    "component_plan": {
+      "schema": "myrmeon-calculation-plan/1",
+      "plan_id": "mc-c-spot-perp-funding",
+      "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "instances": [
+        {
+          "instance_id": "spread_ratio",
+          "component_id": "spread_ratio",
+          "semantic_version": "1",
+          "parameters": {},
+          "inputs": [
+            {
+              "port": "bid",
+              "source": {"kind": "SOURCE_FIELD", "alias": "b13-spot-book", "field": "best_bid"}
+            },
+            {
+              "port": "ask",
+              "source": {"kind": "SOURCE_FIELD", "alias": "b13-spot-book", "field": "best_ask"}
+            }
+          ]
+        },
+        {
+          "instance_id": "funding",
+          "component_id": "funding_rate",
+          "semantic_version": "1",
+          "parameters": {},
+          "inputs": []
+        }
+      ],
+      "edges": [],
+      "max_nodes": 8,
+      "max_depth": 4
+    },
+    "decision_triggers": ["BOOK_SNAPSHOT"],
+    "authorized_capabilities": ["READ_MARKET", "SPOT_IOC"],
+    "program": {
+      "schema": "myrmeon-strategy-ir/1",
+      "rules": [
+        {
+          "id": "buy-on-positive-funding",
+          "when": {
+            "kind": "AND",
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "spread_ratio"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0.00500000"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "funding"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "BASE_FREE"},
+                "op": "EQ",
+                "right": {"kind": "CONST", "value": "0"}
+              }
+            ]
+          },
+          "action": {"kind": "BUY_IOC", "cash_bps": 2000, "price_offset_bps": 5}
+        },
+        {
+          "id": "sell-on-negative-funding",
+          "when": {
+            "kind": "AND",
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "spread_ratio"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0.00500000"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "COMPONENT", "instance_id": "funding"},
+                "op": "LT",
+                "right": {"kind": "CONST", "value": "0"}
+              },
+              {
+                "kind": "COMPARE",
+                "left": {"kind": "BASE_FREE"},
+                "op": "GT",
+                "right": {"kind": "CONST", "value": "0"}
+              }
+            ]
+          },
+          "action": {"kind": "SELL_ALL_IOC", "price_offset_bps": 5}
+        }
+      ]
+    }
+  },
+  "source_bindings": [
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "b13-spot-book",
+      "venue": "binance-spot",
+      "product": "SPOT",
+      "instrument": "BTCUSDT",
+      "channel": "BOOK_SNAPSHOT",
+      "schema_version": "binance-spot-book/2.5",
+      "required_fields": ["bids", "asks", "best_bid", "best_ask"],
+      "required_depth": 2,
+      "freshness_ns": 0,
+      "authorized_scope": "data:spot:read"
+    },
+    {
+      "schema": "myrmeon-source-binding/1",
+      "alias": "perp-funding",
+      "venue": "binance-perp",
+      "product": "PERP",
+      "instrument": "BTCUSDT",
+      "channel": "PERP_FUNDING",
+      "schema_version": "usdm-funding-observation/2",
+      "required_fields": ["rate"],
+      "required_depth": 0,
+      "freshness_ns": 6000000000,
+      "authorized_scope": "data:perp:read"
+    }
+  ],
+  "historical_feeds": [
+    {
+      "format": "B13_BINANCE_BOOK_DATASET",
+      "path": "../fixtures/b13-binance-books.json",
+      "source": "b13-spot-book",
+      "provenance": "b13:engineering:binance:BTCUSDT:SYNTHETIC_FIXTURE",
+      "rules_version": "synthetic-engineering-rules/1",
+      "dataset_instrument": "engineering:binance:BTCUSDT",
+      "expected_evidence_origin": "SYNTHETIC_FIXTURE"
+    },
+    {
+      "format": "B13_FUNDING_OBSERVATION_JSONL",
+      "path": "../fixtures/b13-funding-observations.jsonl",
+      "source": "perp-funding",
+      "provenance": "b13:usdm-funding-observation/2:SYNTHETIC_FIXTURE",
+      "rules_version": "funding-observation/2"
+    }
+  ],
+  "domain": {
+    "domain_id": "mc-replay-c-domain",
+    "risk_domain": "mc-replay-c-risk",
+    "venue": "binance-spot",
+    "account": "mc-replay-account",
+    "instrument": "BTCUSDT"
+  },
+  "product": "SPOT",
+  "base": "BTC",
+  "quote": "USDT",
+  "fee_bps": 10,
+  "balances": {"USDT": "10000", "BTC": "0"},
+  "allocations": [{"strategy": "mc-c-spot-perp-funding", "asset": "USDT", "amount": "5000"}],
+  "inventory": [],
+  "max_events": 1000,
+  "runs": 3
+}

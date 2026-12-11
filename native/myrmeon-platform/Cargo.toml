@@ -1,0 +1,23 @@
+[package]
+name = "myrmeon-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "myrmeon_platform"
+path = "src/lib.rs"
+
+[dependencies]
+myrmeon-core = { workspace = true }
+postgres = { workspace = true }
+# The existing postgres wrapper already locks these versions. Use the async driver
+# directly so a response deadline can retire the actual socket, not just a waiter.
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time"] }
+tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime"] }
+# T15 PG capacity: `Stream` lets the client drain `simple_query_raw` row by row so the
+# row/byte/in-flight caps are enforced while the response arrives instead of after the
+# driver has materialized the whole result. This crate is already locked transitively at
+# 0.3.34 by tokio-postgres/futures-util (no new crate, no version change, trait only).
+futures-core = "=0.3.34"

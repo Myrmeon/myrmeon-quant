@@ -1,0 +1,9 @@
+Component: fixed-cache 0.1.11
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: DaniPopes <57450786+DaniPopes@users.noreply.github.com>
+Source: https://github.com/DaniPopes/fixed-cache
+Package: https://crates.io/crates/fixed-cache/0.1.11
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

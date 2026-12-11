@@ -1,0 +1,9 @@
+Component: dirs-sys 0.5.0
+Ecosystem: cargo-tauri-desktop
+License: MIT OR Apache-2.0
+Authors: Simon Ochsenreither <simon@ochsenreither.de>
+Source: https://github.com/dirs-dev/dirs-sys-rs
+Package: https://crates.io/crates/dirs-sys/0.5.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

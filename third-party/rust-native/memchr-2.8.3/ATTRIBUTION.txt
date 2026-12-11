@@ -1,0 +1,9 @@
+Component: memchr 2.8.3
+Ecosystem: cargo-native
+License: Unlicense OR MIT
+Authors: Andrew Gallant <jamslam@gmail.com>; bluss
+Source: https://github.com/BurntSushi/memchr
+Package: https://crates.io/crates/memchr/2.8.3
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

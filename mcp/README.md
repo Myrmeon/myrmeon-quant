@@ -1,0 +1,144 @@
+# Myrmeon local MCP product
+
+Begin with [installation](../INSTALL.md), the [capability manual](../CAPABILITIES.md) and the [agent guide](../AGENTS.md) to find tools, run a backtest, interpret results or look up a Paper strategy.
+
+An MCP host can discover markets, compose a strategy, run historical research, manage approved Paper strategies and use a scoped capital grant through the local stdio server. It uses the official MCP Python SDK and the same Rust manifest validator, component registry, replay engine and Worker as the native product.
+
+For fees, cost sensitivity, virtual order arrival, account valuation and data-window conventions, see the [research parameter reference](../docs/research-parameters.md).
+
+## Connect a client
+
+The Windows release includes the server under `mcp/`, native executables under `bin/`, and the compiled registry and manifest helpers under `bin/examples/`. In a source checkout the server uses `native/target/release/`. Reuse a compatible CPython 3.12 x64 environment, or install missing dependencies into a dedicated environment using the [Python setup](../INSTALL.md#prepare-the-python-environment).
+
+```powershell
+$myrPython = & "$myrProgram/scripts/Prepare-MyrmeonPython.ps1" -VenvPath $myrVenv
+```
+
+Configure the MCP host’s stdio server using absolute paths and the Python path returned by setup. The host starts one server process per connection. The format below is accepted by hosts using an `mcpServers` map. Supply the grant file created for the client’s principal in the new ConfigRoot. Keep the state, approved configuration and audit log under that ConfigRoot, and select your existing DataRoot for user-owned research files.
+
+```json
+{
+  "mcpServers": {
+    "myrmeon": {
+      "command": "C:/Myrmeon/.venv-mcp/Scripts/python.exe",
+      "args": ["C:/Myrmeon/src/myrmeon/runtime/mcp_server.py"],
+      "env": {
+        "MYRMEON_MCP_PRINCIPAL": "research-agent",
+        "MYRMEON_MCP_GRANT_FILE": "C:/Myrmeon/Operator/research-agent-grants.json",
+        "MYRMEON_MCP_STATE_DIR": "C:/Myrmeon/Operator/runtime/mcp",
+        "MYRMEON_DATA_ROOT": "C:/Myrmeon/Data",
+        "MYRMEON_MCP_AUDIT_LOG": "C:/Myrmeon/Operator/runtime/logs/mcp-audit.jsonl"
+      }
+    }
+  }
+}
+```
+
+A research principal’s grant file has schema `myrmeon-mcp-grants/1`, the matching `principal` and a `grants` array. Each grant contains a `grant_id`, a list of `scopes` such as `["research","data"]`, and an integer `expires_at_ns` in Unix nanoseconds. The operator provisions grants and Paper approvals outside the MCP process. For connected market or Paper queries supply `MYRMEON_MCP_CONTROL_CONFIG`. Installation also needs `MYRMEON_MCP_APPROVAL_FILE` and an already configured Paper Service. See [Paper lifecycle](LIFECYCLE.md).
+
+### Connect an agent to an operator-issued capital grant
+
+Use local `capital delegate` for a private task capability and set `MYRMEON_MCP_CAPITAL_CAPABILITY_FILE` to its path. Keep the operator's `control.json` outside this connection. Set `MYRMEON_MCP_PRINCIPAL` to the approved principal recorded by the capability. The operator supplies an unexpired entry like this in that principal's grant file using the exact timeline, grant ID, generation and task from the capability receipt.
+
+```json
+{
+  "schema": "myrmeon-mcp-grants/1",
+  "principal": "local-research",
+  "grants": [
+    {
+      "grant_id": "trusted-host-spot-use",
+      "scopes": ["capital_use"],
+      "expires_at_ns": 1798390800000000000,
+      "capital_grant": {"lane": "lane-review-id", "grant_id": "spot-budget-2026-12", "grant_generation": 1, "task_id": "trend-study"}
+    }
+  ]
+}
+```
+
+`capital_use` permits contract preflight, continuous activation and managed `submit_single_contract`. `capital_manage` permits allocating, splitting, topping up and managing profit. Both permit status within the task and allowed books. Each operation requires the matching capability permission as well as the host scope. The operator issues and revokes the economic grant locally. Host access expiry leaves already installed contracts subject to their own deadlines and native STOP gates. Call `get_local_activity` to inspect trusted host scopes and `capital_status` to verify native authority and allocations. Use the exact preflight `activation_arguments` for execution and verify actual Worker and venue status independently. Use one configured scope per host connection. [Capital-managed Live procedure](../docs/lane-operations.md#set-up-a-capital-managed-live-owner)
+
+For Binance USD-M, `capital_status` exposes the operator's account-liability scope alongside the task's trading limit. `FULL_USD_M_WALLET` includes subsequent deposits and retained gains in the one covered wallet. The separately approved principal still caps trading. The operator grants this authority locally for a dedicated account. [USD-M authorization](../docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
+
+For relevant research tasks, call `read_research_method {}` with a research grant to read the active catalogue. Pass `method` and `revision` together to read the catalogue's chosen retained entry or an explicitly selected revision. Filesystem-capable hosts can open the entries from the same external DataRoot. See [RSI Workspace](../RSI-WORKSPACE.md). For real sending through an authorized local host, follow the [native lane workflow](../docs/lane-operations.md#native-execution-and-live). With `{"source":"program"}` the same tool reads the common AGENTS file. Add `"method":"myrmeon-strategy-operations"` to inspect the packaged method. The adopted catalogue remains the default selection.
+
+### Run a durable backtest
+
+An authorized `submit_backtest` starts the existing local Supervisor on demand for its principal and queues one durable task. Use the same command ID on retry. Closing the MCP host leaves accepted work with the independent Supervisor. On reconnect, use `get_local_activity` and `get_task` for the existing record. The foreground `Myrmeon.py backtest-service` entry remains available for an operator-managed deployment.
+
+## Candle strategies
+
+The release includes Candle CPU. Strategies choose online learning through their component plans for local Backtest and Paper. Managed continuous contracts can use ordered CPU `online.candle` version 2 through the exact preflight flow. [Candle setup and examples](CANDLE.md) · [Managed contract deployment](../docs/lane-operations.md#set-up-a-capital-managed-live-owner)
+
+## Research from an agent
+
+Binance Spot and USD-M Readers publish their default `@aggTrade` stream on the existing
+`spot-trade` and `perp-trade` bindings (channel `TRADE`). For individual Spot prints,
+add e.g. `"wire_subscribe":"btcusdt@trade"` to the BTCUSDT Reader and include
+`INDIVIDUAL_TRADE` in an explicit data-channel grant. A strategy can then bind
+`spot-individual-trade`, the aggregate binding, or both. Bind separate component inputs
+to compare them. Their quantities cover overlapping executions. Historical studies that
+require proven aggregates can include `aggregate_trade_qty` in the feed's
+`required_fields`. Pre-upgrade typed rows contain price and quantity but do not identify
+which native trade stream produced them.
+
+Use `rolling@1` for source-bound time or count statistics and an optional BUY/SELL aggressor filter. The catalog accepts checksum-pinned Binance Spot and USD-M trade and aggregate ZIPs with a declared visibility delay. Replay can combine the trade dataset with contemporaneous normalized Reader book recordings. [Fields, window semantics and archive setup](../docs/research-rolling.md)
+
+| Goal | Tools and returned information |
+| --- | --- |
+| Discover feeds, symbols and fields | `list_market_sources` lists compiled adapters, typed channels and field meanings. `list_datasets` returns allowed recorded bindings and simulated execution targets. `get_market_snapshot` reads current Reader facts, timestamps and continuity from the connected Service. |
+| Choose a historical interval | `get_dataset_quality` returns actual adapter coverage, gap samples, unknown fields, depth and input identity. `read_market_history` supports inclusive `start_ns`/`end_ns` in observation-availability time and `offset`/`limit` pagination. |
+| Reuse an existing Reader capture | `list_market_captures` shows captures under the configured DataRoot. `read_recent_market` queries active written frames by local availability. `read_market_capture` reads a verified finalized archive by venue occurrence time. Both archive reads run outside the Reader and Service. [Capture, snapshots and current limits](../docs/capabilities/Market-data.md#research-without-an-installed-strategy) |
+| Submit one prepared native contract | `submit_single_contract` requires `execute_once`, the existing authorized Service and the exact ID and digests printed by `prepare`. Repeat the same inputs to inspect the original execution. [Single-execution procedure](../docs/lane-operations.md#submit-a-prepared-single-execution-contract) |
+| Understand and build a strategy | `list_components` returns one descriptor per compiled component version, including ports, parameters, output precision, warmup and recovery. `get_strategy_language` shows exact keys for nested conditions, aliased fields, operands and actions, with copyable examples. `compose_strategy` accepts typed source bindings, a component plan, an execution scope and a program. Supply `instances: []` for zero indicators. |
+| Reuse and validate | Save the returned `plan_id`, read it with `get_component_plan` and pass it to `compose_strategy` to reuse the plan. Each component instance may choose a supported parameter window. Each strategy can declare its own `order_deadline_ns`. `validate_strategy_manifest` checks the final request and returns its exact validation digest. |
+| Run an arbitrary supported backtest | Pass `command_id`, the composed `request`, a catalog `target_id` and any explicit `datasets: [{"dataset_id":"…","alias":"…"}]` selections to `submit_backtest`. An omitted alias resolves when exactly one registered dataset matches its binding. Optional `window` carries `start_ns` and `end_ns`. Optional `event_limit` bounds processing. Data-quality exceptions require explicit issue codes in `quality.allowed_issues` and an explanatory `quality.note`. A legacy `preset_id` is also supported. |
+| Cancel a backtest | Call `cancel_backtest` with the task ID and a command ID for the cancellation. An optional `reason` is recorded. The principal needs `research` and `data` and must own the task. Poll `get_task` for confirmed `CANCELLED` or the native outcome if Replay finished before it could be stopped. |
+| Read a result | Poll `get_task` until terminal. `read_backtest_result` returns the full native report, a selected top-level `field`, or base64 byte pages with `next_offset`, total bytes and SHA-256. Read `outcome`, quality, input and time coverage before presenting economic results. `ABORTED` and `REFUSED` preserve the native outcome. `INVALID_BACKTEST_CONFIG` identifies a native configuration error at submission and includes the parser detail. A failed job retains the observed Replay exit code and diagnostic. |
+| Operate Paper | `submit_strategy_plan` requests approved installation. `get_strategy_versions` queries current and superseded installations. `request_paper_activation` completes activation when the Worker becomes ready after the first wait. `get_paper_strategy` reads assets, positions, orders, fills, fees, risk, performance, exceptions and versioned Worker decisions. `request_stop` accepts an explicit strategy tag. `status` and `system_status` query the trusted Service. |
+
+Operators can register other supported adapter files and simulation targets using `MYRMEON_MCP_RESEARCH_CATALOG`. The user archive starts with an empty catalog. Controlled fixtures and their sample catalog are in the source repository. Dataset paths are absolute operator paths or relative to the catalog document. A Paper network subscription and a historical file have independent identities and permissions. Historical runs persist a SHA-256 snapshot of each selected file. For an archived input, attach `archive_quality_file` containing the schema `myrmeon-dataset-archive-quality/1`, the exact `dataset_sha256`, and `archive` from the Reader’s verified archive report. Native replay applies the archive’s quality policy together with issues detected in the events.
+
+To research an observation from a running Reader, register its typed `event` objects as one file per binding with format `NORMALIZED_MARKET_EVENT_JSONL`. Preserve each event's original digest, authorized binding, provenance, generation, sequence and timestamps. Register both the initial depth snapshot and its incremental updates. The replay engine rebuilds the book from that snapshot and rejects deltas without a contiguous baseline. For an interval starting mid-book it warms the book from earlier registered observations and runs the strategy only inside the requested interval.
+
+## Backtest workspace
+
+Register sealed normalized Parquet in the operator research catalogue with `feed.format` set to `NORMALIZED_MARKET_EVENT_PARQUET`, the existing typed source binding, and the file `path`. Supply the file's SHA-256 as `sha256` to pin its bytes. Research history, quality and native replay decode the same format and use the same per-principal immutable cache when a local file is checksum-pinned. The existing archive attestation remains separate from file format and must bind to the registered file checksum.
+
+On a closed Reader segment, run `myrmeon-replay --research` with an `action` of `normalize_parquet`, the configured typed `feed` with the full `feed.binding`, format `NORMALIZED_MARKET_EVENT_JSONL` and the closed source path, `reader_archive: true`, and the destination `output`. Omit `reader_archive` for exact native event JSONL. The output is one market/channel per file and becomes visible after validation and completion. It preserves occurrence, receive and availability timestamps and fixed-point values. Exact same-generation redeliveries are counted and dropped. Conflicting content with the same event identity fails the conversion. Raw feed health and retention remain with the Raw archive and its attestation.
+
+Backtest uses the configured MCP principal with both `research` and `data` grants. It discovers the principal’s validated compositions and submissions. The operator can also add a top-level `strategies` array to the research catalog, with one object containing the validation request’s `path` per entry. The request must pass the native validator and declare Backtest for its exact execution market. Strategy links use `strategy_id`, `strategy_version` and `manifest_digest`.
+
+Select one registered dataset per required binding, an inclusive UTC availability window, and an initial amount in the target’s quote asset. The configured allocation caps that amount. Use **Prepare and inspect selected data** to snapshot local files and review decoded coverage before running. For a public downloadable archive, configure `download` with `url` (HTTPS without credentials), `size_bytes` and `sha256` in place of `path`. The MCP server verifies downloaded bytes before publishing them to the principal’s cache. A principal with the data scope can use `prepare_backtest_data`; an authorized Backtest also materializes its selected checksum-pinned sources. The source still needs a supported historical adapter and the correct binding.
+
+Completed runs reopen by task ID. Fees come from exact fills. Equity uses the native strategy ledger and data visible during replay, so an unavailable valuation leaves an empty observation. The execution workbench displays the recorded replay order IDs, fill times and simulated fills. Supported Binance markets can also display a bounded window of public exchange candles as chart context.
+
+## Reproduce the Paper workflow
+
+Run the SDK probe from the source repository against the extracted user release and the loopback PostgreSQL test configuration authorized for its Journal. It creates distinct account, risk-domain, stream, approval, temporary control tokens and state directories. Select a new output directory on each run. The generated local authority/configuration files reside in that directory. `results.json` contains the checks, binary identities and economic observations for sharing.
+
+```powershell
+& $myrPython .\mcp\product_probe.py --bin-dir "$myrProgram/bin" --pg-config $isolatedJournalConfig --out $newVerificationDirectory
+```
+
+The probe runs a separate native Reader, PostgreSQL Journal, Trading Service and simulated venue, and the Service launches each strategy Worker. In a source build, pass `--bin-dir native/target/debug` or `native/target/release`. Candidate fixture and earlier compatibility probes remain in the source repository.
+
+## Polymarket outcome markets
+
+The local tools discover outcomes by market version, read public books and trades, and compose pUSD-budget strategies. Controlled native execution uses the optional Polymarket build. [Polymarket setup and order units](POLYMARKET.md)
+## Local storage management
+
+Set `MYRMEON_STORAGE_CONFIG` to a local configuration file, or use `storage.json` in the MCP configuration directory. Configure disjoint absolute directories for the data classes being measured. For example:
+
+    {"roots":{"raw":"D:/Myrmeon/raw","normalized":"D:/Myrmeon/history"},"retention_principals":["local-parent"]}
+
+The MCP data grant permits `get_storage_usage`. The result reports file bytes, count, free volume space, and net change per second since that principal's preceding measurement. The first reading has no rate. Inventory measures files on the local filesystem. PostgreSQL tables are managed by PostgreSQL.
+
+Retention starts disabled. Set `retention_days` by class in local configuration, or call `set_storage_retention` with the class and positive days. MCP policy changes also require a principal explicitly listed in `retention_principals`. Omit days to disable that class. Runtime overrides are stored beside the configuration. Each cleanup pass reloads the current policy.
+
+Stage closed files that have been released by all readers and removed from research catalogs in the corresponding root's `retired` directory. Age is measured from the file modification time. The maintenance command lists eligible files by default. Schedule it as a separate process, for example:
+
+    python mcp/myrmeon_storage.py --config D:/Myrmeon/storage.json --apply --interval-seconds 3600
+
+Only regular retired .zst or .parquet files in the matching archive class are eligible. All existing historical files elsewhere remain available. Original JSONL archives are still readable. New Reader acquisitions produce separate checksummed Zstandard streams; the completed Reader report records the archive filename.
+
+The external DataRoot skills catalogue, retained revisions and candidates remain in place across upgrades. The optional host Parent entry locates the selected workspace method. A modified older host copy is preserved as a pinned compatibility copy.

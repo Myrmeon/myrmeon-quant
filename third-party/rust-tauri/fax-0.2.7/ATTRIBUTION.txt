@@ -1,0 +1,9 @@
+Component: fax 0.2.7
+Ecosystem: cargo-tauri-desktop
+License: MIT
+Authors: Sebastian K <s3bk@protonmail.com>
+Source: https://github.com/pdf-rs/fax
+Package: https://crates.io/crates/fax/0.2.7
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

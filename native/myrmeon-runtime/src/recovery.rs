@@ -1,0 +1,3813 @@
+//! Durable-replay economic restore and independent venue-tape reconciliation.
+//!
+//! # What recovery does
+//!
+//! A restarted Trading Service starts BLOCKED. Its Economic Core must be restored from
+//! the durable authority before any sending authority can be re-installed:
+//!
+//! 1. Read, read-only, the contiguous durable prefix (D) that the independent Journal
+//!    committed to PostgreSQL for this stable `stream_id` (`myrmeon_journal.journal_streams` /
+//!    `myrmeon_journal.journal_events`). R02: the economic sequence is ONE continuous logical
+//!    stream and `epoch` is only the runtime generation, so the per-`(stream, epoch)`
+//!    watermark rows hold ABSOLUTE durable prefixes and recovery concatenates epochs
+//!    (epoch 1: `1..N`, epoch 2: `N+1..M`, ...) instead of assuming each epoch restarts
+//!    at 1. A gap, a digest mismatch, a prefix regression or a sequence regression is a
+//!    hard failure (fail closed) - the candidate never fills a gap with invented history.
+//! 2. Deserialize each `DomainEvent` and replay it in absolute durable order through a
+//!    narrow [`RecoveryKernel`] interface. Events at or below the kernel's current
+//!    sequence are already applied (snapshot/partial restore) and are skipped; the first
+//!    replayed event must be exactly `kernel.current_sequence() + 1`. The concrete
+//!    adapter for `EconomicCore` is one thin implementation of this trait. Replay order
+//!    is exactly the durable order and therefore deterministic.
+//! 3. Reconcile against the independent simulated-venue trade tape (JSONL written by
+//!    `myrmeon-sim-venue`). Every observed native fill that the replayed state does not know
+//!    is installed as a `RECOVERY_OBSERVED_*` economic fact; every unresolved fill,
+//!    unattributable trade and still-open local order without an observable venue fact
+//!    is recorded and keeps the domain blocked. `restore_complete` is only `true` when
+//!    all of them are empty and a tape was actually checked.
+//!
+//! Recovery never appends to the Journal, never creates a second durable path and never
+//! fabricates orders or decisions. The Journal's P/R/D, resend and per-epoch watermark
+//! behaviour is absolute-sequence based (R02): a new runtime epoch continues the same
+//! logical stream at the prior absolute durable prefix `D+1` and the ACK watermarks are
+//! absolute.
+//!
+//! The runtime supplies its authority clock and target epoch. Once the old durable
+//! prefix is verified and replayed, reconciliation emits corrections under that target
+//! epoch. The Service exposes completion only after the Journal verifies their full
+//! durable prefix. The Core retains old receipt identities across each transition.
+//!
+//! The Economic Core must be constructed with the same static configuration (or the
+//! recovery replay must start from the same persisted base state) that produced the
+//! durable events; the core's `replay_event` is responsible for idempotently applying
+//! the event transitions and rejecting conflicting duplicates.
+
+use crate::jsonutil;
+use crate::venue::VenueTerminalWitness;
+use myrmeon_core::core::{EconomicCore, ObservedVenueState, ReconcileReport};
+use myrmeon_core::error::{EconError, Result};
+use myrmeon_core::event::{DomainEvent, VenueReportKind};
+use myrmeon_core::fixed::{Cash, Price, Qty};
+use myrmeon_core::ids::{Digest, Side};
+use myrmeon_core::json::Json;
+use myrmeon_core::simulation::VenueTrade;
+use myrmeon_core::time::{AuthorityClock, AuthorityClockHandle, LogicalTime, MonoTime, TimelineId};
+use myrmeon_platform::clock::boot_namespace;
+use myrmeon_platform::durable::DurableLog;
+use myrmeon_platform::pg::{self, PgConfig, PgConnection, PgError, QueryBudget};
+use std::path::{Path, PathBuf};
+
+/// PostgreSQL schema shared with the independent Journal.
+pub const JOURNAL_SCHEMA: &str = "myrmeon_journal";
+/// Hard bound on the number of replayed events; recovery refuses to allocate unbounded.
+pub const DEFAULT_MAX_REPLAY_EVENTS: usize = 2_000_000;
+
+/// Narrow interface the Economic Core exposes to durable replay.
+///
+/// The implementation must be faithful to the live state transitions:
+/// - `replay_event` applies exactly the event's economic effect (no I/O, no clock reads),
+///   is idempotent for an identical already-applied event, and returns an error for a
+///   conflicting duplicate or a transition that cannot be applied.
+/// - `semantic_state_json` returns the deterministic economic state (the same document
+///   used by `EconomicCore::to_state_json`), excluding ephemeral outbox/clock values.
+/// - `open_client_order_ids` reports locally open orders so recovery can prove that every
+///   one of them has an observing venue fact before `restore_complete` can be set.
+/// - `reconcile_observed` installs observed native fills without fabricating orders and
+///   returns the Economic Core reconciliation report.
+pub trait RecoveryKernel {
+    /// Select the new writer generation only after the old prefix was verified and replayed.
+    fn begin_recovery_epoch(&mut self, _epoch: u64) {}
+    fn reconcile_terminal(&mut self, _record: &VenueTerminalWitness, _logical: &LogicalTime, _mono: &MonoTime) -> Result<()> {
+        Err(EconError::Unsupported("terminal order witness"))
+    }
+    fn reconcile_account(&mut self, _witness: &Json, _logical: &LogicalTime, _mono: &MonoTime) -> Result<Vec<String>> {
+        Err(EconError::Unsupported("account witness"))
+    }
+    fn replay_event(&mut self, event: &DomainEvent) -> Result<()>;
+    fn replay_batch(&mut self, events: &[&DomainEvent]) -> Result<()> {
+        for event in events {
+            self.replay_event(event).map_err(|error| EconError::InvalidInput(format!(
+                "durable replay failed at epoch {} sequence {}: {error}", event.stream_epoch, event.sequence)))?;
+        }
+        Ok(())
+    }
+    fn semantic_state_json(&self) -> Json;
+    fn capture_economic_image(&self) -> Result<Json> {
+        Err(EconError::Unsupported("economic recovery image"))
+    }
+    fn install_economic_image(&mut self, _image: Json, _anchor: &RecoveryAnchor) -> Result<()> {
+        Err(EconError::Unsupported("economic recovery image"))
+    }
+    fn current_stream_epoch(&self) -> Option<u64> { None }
+    /// A fully attributed fill may still carry an unfunded debit or await projection.
+    fn has_unresolved_settlement(&self) -> bool {
+        false
+    }
+    fn open_client_order_ids(&self) -> Vec<String>;
+    fn reconcile_observed(
+        &mut self,
+        observed: &ObservedVenueState,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<ReconcileReport>;
+    /// Optional: identity of the last applied durable event. Recovery cross-checks it
+    /// after replay when the kernel can report it (`EconomicCore::last_event_id`), which
+    /// proves the replay landed exactly on the durable prefix.
+    fn last_event_id(&self) -> Option<Digest> {
+        None
+    }
+    /// Current absolute economic sequence of the kernel (`0` for a freshly constructed
+    /// core). Recovery skips durable events at or below it and requires the first replayed
+    /// event to be exactly `current_sequence() + 1`.
+    fn current_sequence(&self) -> u64 {
+        0
+    }
+}
+
+/// Adapter for the trusted Economic Core (task-1 replay API).
+///
+/// This is the only place where the recovery driver touches the financial kernel. The
+/// Economic Core's `replay_event` already provides idempotent, transactional,
+/// live-equivalent transitions; `semantic_snapshot` is the deterministic state document
+/// whose digest is `EconomicCore::semantic_digest()`.
+impl RecoveryKernel for EconomicCore {
+    fn begin_recovery_epoch(&mut self, epoch: u64) {
+        self.set_stream_epoch(epoch);
+    }
+
+    fn reconcile_account(&mut self, witness: &Json, logical: &LogicalTime, mono: &MonoTime) -> Result<Vec<String>> {
+        self.reconcile_account_witness(witness, logical, mono)
+    }
+
+    fn reconcile_terminal(&mut self, record: &VenueTerminalWitness, logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
+        let report = &record.report;
+        let descriptor = &self.config().descriptor;
+        if descriptor.account != report.account || descriptor.venue != report.venue
+            || descriptor.product != record.product || self.instrument_base(&report.instrument).is_none()
+        {
+            return Err(EconError::Conflict { what: "terminal witness is outside the account scope" });
+        }
+        self.ensure_historical_client(&report.client_order_id, logical, mono)?;
+        let order = self.order_by_client_id(&report.client_order_id).ok_or(EconError::NotFound { what: "terminal witness order mapping" })?;
+        if order.product != record.product || order.venue != report.venue || order.instrument != report.instrument
+            || self.config().descriptor.account != report.account
+            || order.venue_order_id.as_ref().is_some_and(|id| *id != report.venue_order_id)
+            || order.filled_qty != Cash::from(record.cumulative_qty) {
+            return Err(EconError::Conflict { what: "terminal witness identity or cumulative fill differs" });
+        }
+        let expected = match report.kind {
+            VenueReportKind::Filled => myrmeon_core::oms::OrderState::Filled,
+            VenueReportKind::Canceled => myrmeon_core::oms::OrderState::Canceled,
+            VenueReportKind::Expired => myrmeon_core::oms::OrderState::Expired,
+            VenueReportKind::Rejected => myrmeon_core::oms::OrderState::Rejected,
+            _ => return Err(EconError::Unsupported("witness lacks a terminal order state")),
+        };
+        if order.state == expected && order.terminal_fills_complete() { return Ok(()); }
+        let mut terminal = report.clone();
+        if matches!(terminal.kind, VenueReportKind::Canceled | VenueReportKind::Expired) {
+            terminal.qty = record.cumulative_qty;
+        }
+        terminal.provenance = format!("recovery-terminal:{}", report.provenance);
+        self.apply_report(&terminal, logical, mono)?;
+        Ok(())
+    }
+
+    fn replay_event(&mut self, event: &DomainEvent) -> Result<()> {
+        EconomicCore::replay_event(self, event).map(|_| ())
+    }
+
+    fn replay_batch(&mut self, events: &[&DomainEvent]) -> Result<()> {
+        EconomicCore::replay_batch_atomic(self, events)
+    }
+
+    fn has_unresolved_settlement(&self) -> bool {
+        EconomicCore::has_unresolved_settlement(self)
+    }
+
+    fn semantic_state_json(&self) -> Json {
+        EconomicCore::semantic_snapshot(self)
+    }
+    fn capture_economic_image(&self) -> Result<Json> { self.recovery_image() }
+    fn current_stream_epoch(&self) -> Option<u64> { Some(self.stream_epoch()) }
+    fn install_economic_image(&mut self, image: Json, anchor: &RecoveryAnchor) -> Result<()> {
+        let candidate = EconomicCore::from_recovery_image(image)?;
+        if candidate.seq() != anchor.sequence || candidate.last_event_id() != Some(anchor.event_id)
+            || candidate.stream_epoch() != anchor.epoch {
+            return Err(EconError::Conflict { what: "economic image does not match verified Journal anchor" });
+        }
+        *self = candidate;
+        Ok(())
+    }
+
+    fn open_client_order_ids(&self) -> Vec<String> {
+        self.orders()
+            .filter(|(_, order)| order.is_open())
+            .map(|(_, order)| order.client_order_id.as_str().to_string())
+            .collect()
+    }
+
+    fn reconcile_observed(
+        &mut self,
+        observed: &ObservedVenueState,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<ReconcileReport> {
+        EconomicCore::reconcile(self, observed, logical, mono)
+    }
+
+    fn last_event_id(&self) -> Option<Digest> {
+        EconomicCore::last_event_id(self)
+    }
+
+    fn current_sequence(&self) -> u64 {
+        EconomicCore::seq(self)
+    }
+}
+
+/// Recovery configuration: the journal's PostgreSQL block, the stable stream identity,
+/// the independent venue tape and the run clocks. Deliberately separate from
+/// `ServiceConfig`, because PostgreSQL credentials belong to the Journal boundary.
+#[derive(Debug, Clone)]
+pub struct RecoveryConfig {
+    pub pg: PgConfig,
+    pub stream_id: String,
+    /// Inclusive upper bound on the epoch to read (`None` = every durable epoch).
+    /// `restore_economic_state` scopes this to `current_epoch - 1`.
+    pub replay_through_epoch: Option<u64>,
+    /// Independent venue trade tape. Required for a complete restore of a restarted
+    /// service; `None` keeps the domain blocked.
+    pub venue_tape: Option<PathBuf>,
+    pub timeline: String,
+    pub boot_file: PathBuf,
+    pub max_events: usize,
+}
+
+impl RecoveryConfig {
+    pub fn load(path: &Path) -> Result<RecoveryConfig> {
+        let value = jsonutil::load(path)?;
+        RecoveryConfig::from_json(&value)
+    }
+
+    pub fn from_json(value: &Json) -> Result<RecoveryConfig> {
+        let pg = jsonutil::object(value, "pg")?;
+        let port = jsonutil::int(pg, "port")?;
+        if !(1..=65535).contains(&port) {
+            return Err(EconError::InvalidInput(format!(
+                "recovery pg port out of range: {port}"
+            )));
+        }
+        let connect_timeout_ms = jsonutil::opt_int(value, "connect_timeout_ms")?
+            .unwrap_or(5_000)
+            .max(1) as u64;
+        Ok(RecoveryConfig {
+            pg: PgConfig {
+                host: jsonutil::string(pg, "host")?,
+                port: port as u16,
+                user: jsonutil::string(pg, "user")?,
+                password: jsonutil::opt_string(pg, "password")?.unwrap_or_default(),
+                database: jsonutil::string(pg, "database")?,
+                application_name: "myrmeon-c-recovery".into(),
+                connect_timeout_ms,
+            },
+            stream_id: jsonutil::string(value, "stream_id")?,
+            replay_through_epoch: jsonutil::opt_int(value, "replay_through_epoch")?
+                .map(|epoch| epoch as u64),
+            venue_tape: jsonutil::opt_string(value, "venue_tape")?.map(PathBuf::from),
+            timeline: jsonutil::string(value, "timeline")?,
+            boot_file: PathBuf::from(jsonutil::string(value, "boot_file")?),
+            max_events: jsonutil::opt_int(value, "max_events")?
+                .unwrap_or(DEFAULT_MAX_REPLAY_EVENTS as i64)
+                .max(1) as usize,
+        })
+    }
+
+    /// The Journal's stable stream identity for a risk domain is `domain:<risk_domain>`.
+    pub fn stream_id_for_risk_domain(risk_domain: &str) -> String {
+        format!("domain:{risk_domain}")
+    }
+}
+
+/// Identity-index coverage proof accepted by the additive restore gate (contract §06b/§07a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityCoverageProof {
+    pub schema: String,
+    pub stream_id: String,
+    pub index_version: u32,
+    pub generation: u64,
+    pub coverage_epoch: u64,
+    pub coverage_sequence: u64,
+    pub coverage_event_id: Digest,
+    pub coverage_chain: Digest,
+    pub row_ordinal: u64,
+    pub journal_head_sequence: u64,
+    pub journal_head_event_id: Digest,
+}
+
+/// Additive 06b restore gate: verify the durable identity-index coverage is exactly the
+/// verified Journal head before an economic restore is installed/continued.
+///
+/// The additive index is default-disabled, so this gate is only invoked once the Journal
+/// has been switched to `identity_index.enabled = true`, the additive schema applied and
+/// the existing streams backfilled (`journal::rebuild_identity_index`). Missing, corrupt,
+/// stale or version-mismatched coverage fails closed with a stable `IDENTITY_INDEX_*`
+/// reason code and no economic state is mutated here. The legacy full-replay path without
+/// the index remains unchanged (that is the disabled default).
+pub fn verify_identity_index_for_restore(
+    config: &RecoveryConfig,
+    required_version: u32,
+) -> Result<IdentityCoverageProof> {
+    let mut pg = PgConnection::connect(&config.pg).map_err(|error| {
+        EconError::InvalidInput(format!(
+            "IDENTITY_INDEX_UNAVAILABLE: recovery identity gate connect failed: {error}"
+        ))
+    })?;
+    let identity = crate::journal::IdentityIndexConfig {
+        enabled: true,
+        required_version,
+    };
+    let coverage =
+        crate::journal::identity_coverage_for_restore(&mut pg, &identity, &config.stream_id)?;
+    parse_identity_coverage_proof(&coverage, &config.stream_id)
+}
+
+fn parse_identity_coverage_proof(
+    coverage: &Json,
+    stream_id: &str,
+) -> Result<IdentityCoverageProof> {
+    let corrupt = || {
+        EconError::InvalidInput(format!(
+            "IDENTITY_INDEX_CORRUPT: stream {stream_id} identity coverage proof"
+        ))
+    };
+    if coverage.str_field("schema").map_err(|_| corrupt())?
+        != crate::journal::IDENTITY_INDEX_SCHEMA
+    {
+        return Err(EconError::InvalidInput(
+            "IDENTITY_INDEX_VERSION_MISMATCH: unsupported identity coverage schema".into(),
+        ));
+    }
+    if coverage.str_field("stream_id").map_err(|_| corrupt())? != stream_id {
+        return Err(corrupt());
+    }
+    Ok(IdentityCoverageProof {
+        schema: crate::journal::IDENTITY_INDEX_SCHEMA.to_string(),
+        stream_id: stream_id.to_string(),
+        index_version: coverage.uint_field("index_version").map_err(|_| corrupt())?,
+        generation: coverage.uint_field("generation").map_err(|_| corrupt())?,
+        coverage_epoch: coverage.uint_field("coverage_epoch").map_err(|_| corrupt())?,
+        coverage_sequence: coverage
+            .uint_field("coverage_sequence")
+            .map_err(|_| corrupt())?,
+        coverage_event_id: Digest::parse_hex(
+            coverage.str_field("coverage_event_id").map_err(|_| corrupt())?,
+        )?,
+        coverage_chain: Digest::parse_hex(
+            coverage.str_field("coverage_chain").map_err(|_| corrupt())?,
+        )?,
+        row_ordinal: coverage.uint_field("row_ordinal").map_err(|_| corrupt())?,
+        journal_head_sequence: coverage
+            .uint_field("journal_head_sequence")
+            .map_err(|_| corrupt())?,
+        journal_head_event_id: Digest::parse_hex(
+            coverage
+                .str_field("journal_head_event_id")
+                .map_err(|_| corrupt())?,
+        )?,
+    })
+}
+
+/// One replayed durable epoch: the watermark row plus the verified contiguous events.
+///
+/// R02: `durable_prefix` is the ABSOLUTE durable prefix of the stream at the end of this
+/// epoch (e.g. epoch 1 may end at 3, epoch 2 at 6), and the events carry absolute
+/// sequences continuing from the prior epoch's prefix. Epoch 1 starts at sequence 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableEpoch {
+    pub epoch: u64,
+    pub durable_prefix: u64,
+    pub durable_digest: Digest,
+    pub events: Vec<DomainEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplayOutcome {
+    pub replayed_epochs: Vec<u64>,
+    /// Events actually replayed into the kernel.
+    pub events: usize,
+    /// Events at/below the kernel's pre-existing sequence, already applied and skipped.
+    pub skipped_events: usize,
+    /// Absolute sequence the kernel state now ends at.
+    pub last_sequence: u64,
+    pub last_event_id: Digest,
+    /// `Digest::of_json(kernel.semantic_state_json())` after replay.
+    pub semantic_digest: Digest,
+}
+
+/// Result of checking the independent venue tape against the replayed state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReconciliationOutcome {
+    /// False when no tape was configured: completion can never be claimed then.
+    pub attempted: bool,
+    pub tape_records: usize,
+    pub observed_trades: usize,
+    pub installed_fills: Vec<String>,
+    pub unresolved_fills: Vec<String>,
+    pub unknown_open_orders: Vec<String>,
+    pub unattributable_trades: Vec<String>,
+    /// The Economic Core's own send gate after reconciliation (diagnostic only: a
+    /// restarted core is intentionally stopped, so this is not the restore gate).
+    pub core_can_send: bool,
+    /// True iff a tape was checked and every unresolved/unknown/unattributable list is
+    /// empty.
+    pub complete: bool,
+}
+
+impl ReconciliationOutcome {
+    fn not_attempted() -> ReconciliationOutcome {
+        ReconciliationOutcome::default()
+    }
+}
+
+/// Final recovery decision handed to the Trading Service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    /// Only `true` after the full durable prefix replayed and reconciliation completed.
+    pub restore_complete: bool,
+    pub reason: String,
+    pub durable_prefix: u64,
+    pub durable_digest: Digest,
+    pub replay: ReplayOutcome,
+    pub reconciliation: ReconciliationOutcome,
+    pub diagnostics: Json,
+}
+
+impl RecoveryOutcome {
+    fn blocked(reason: &str, replay: ReplayOutcome, reconciliation: ReconciliationOutcome) -> RecoveryOutcome {
+        RecoveryOutcome {
+            restore_complete: false,
+            reason: reason.to_string(),
+            durable_prefix: 0,
+            durable_digest: Digest::ZERO,
+            replay,
+            reconciliation,
+            diagnostics: Json::object()
+                .set("status", Json::str("BLOCKED"))
+                .set("reason", Json::str(reason)),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// PostgreSQL read path (read-only; the Journal remains the only writer)
+// -----------------------------------------------------------------------------------
+
+fn row_text<'a>(row: &'a [Option<String>], index: usize, what: &str) -> Result<&'a str> {
+    row.get(index)
+        .and_then(|value| value.as_ref())
+        .map(|value| value.as_str())
+        .ok_or_else(|| EconError::InvalidJson(format!("recovery missing {what} column {index}")))
+}
+
+fn row_u64(row: &[Option<String>], index: usize, what: &str) -> Result<u64> {
+    let text = row_text(row, index, what)?;
+    text.parse::<u64>()
+        .map_err(|_| EconError::InvalidJson(format!("recovery invalid {what}: {text}")))
+}
+
+/// Read every committed durable epoch for `stream_id` (read-only), concatenating the
+/// absolute durable prefix across runtime generations (R02).
+///
+/// The per-`(stream, epoch)` watermark holds the ABSOLUTE durable prefix, not a per-epoch
+/// `1..N` value. Epochs are read in ascending order: the first durable epoch starts at
+/// sequence 1, every later epoch must start exactly at the previous epoch's
+/// `durable_prefix + 1`. An epoch can repeat the prior prefix and digest before it
+/// makes any events durable.
+/// Each event's sequence, epoch, stored `event_id`/`event_type`, domain identity and the
+/// final `event_id` (equal to `durable_digest`) are verified. A gap, digest mismatch or
+/// prefix regression is a hard error: the durable prefix is only replayed when it
+/// verifies exactly.
+pub fn load_durable_epochs(
+    pg: &mut PgConnection,
+    stream_id: &str,
+    replay_through_epoch: Option<u64>,
+    max_events: usize,
+) -> Result<Vec<DurableEpoch>> {
+    load_durable_epochs_after(pg, stream_id, replay_through_epoch, max_events, None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryAnchor {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub event_id: Digest,
+}
+
+/// Verify the checkpoint's own stored event, all epoch watermark transitions and
+/// every event after the checkpoint. The pre-checkpoint state must already be trusted.
+/// This intentionally does NOT re-read all pre-checkpoint event bodies.
+fn load_durable_epochs_after(
+    pg: &mut PgConnection, stream_id: &str, replay_through_epoch: Option<u64>,
+    max_events: usize, anchor: Option<RecoveryAnchor>,
+) -> Result<Vec<DurableEpoch>> {
+    if stream_id.is_empty() {
+        return Err(EconError::InvalidInput("recovery stream_id is empty".into()));
+    }
+    if anchor.is_some_and(|a| a.sequence == 0 || a.epoch == 0) {
+        return Err(EconError::Conflict { what: "invalid economic checkpoint anchor" });
+    }
+    let mut anchor_verified = anchor.is_none();
+    let watermark_sql = format!(
+        "SELECT epoch, durable_prefix, durable_digest FROM {}.journal_streams WHERE stream_id = {} ORDER BY epoch",
+        JOURNAL_SCHEMA,
+        pg::quote_literal(stream_id)
+    );
+    let watermark_rows = match pg.simple_query(&watermark_sql) {
+        Ok(rows) => rows,
+        // A pristine database (no candidate schema yet) has no durable prefix at all;
+        // recovery reports that as BLOCKED rather than inventing one.
+        Err(PgError::Server { code, .. }) if code == "42P01" || code == "3F000" => {
+            if anchor.is_some() { return Err(EconError::Conflict { what: "economic checkpoint Journal absent" }); }
+            return Ok(Vec::new())
+        }
+        Err(error) => {
+            return Err(EconError::InvalidInput(format!(
+                "recovery watermark read failed: {error}"
+            )))
+        }
+    };
+    let mut epochs = Vec::new();
+    let mut total_events = 0usize;
+    let mut durable_so_far = 0u64;
+    let mut digest_so_far = Digest::ZERO;
+    for row in watermark_rows {
+        let epoch = row_u64(&row, 0, "epoch")?;
+        if let Some(limit) = replay_through_epoch {
+            if epoch > limit {
+                continue;
+            }
+        }
+        let durable_prefix = row_u64(&row, 1, "durable_prefix")?;
+        let durable_digest = Digest::parse_hex(row_text(&row, 2, "durable_digest")?)?;
+        if durable_prefix < durable_so_far {
+            return Err(EconError::Conflict {
+                what: "durable prefix regressed across runtime epochs",
+            });
+        }
+        if durable_prefix == durable_so_far {
+            if durable_digest != digest_so_far {
+                return Err(EconError::Conflict {
+                    what: "durable digest changed without advancing the prefix",
+                });
+            }
+            // A writer can persist the inherited watermark when switching epoch,
+            // before it makes its first new event durable.
+            if durable_prefix > 0 && anchor_verified {
+                epochs.push(DurableEpoch {
+                    epoch,
+                    durable_prefix,
+                    durable_digest,
+                    events: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let mut first_sequence = durable_so_far + 1;
+        if let Some(a) = anchor.filter(|_| !anchor_verified) {
+            if durable_prefix < a.sequence {
+                durable_so_far = durable_prefix;
+                digest_so_far = durable_digest;
+                continue;
+            }
+            if epoch != a.epoch || a.sequence < first_sequence {
+                return Err(EconError::Conflict { what: "economic checkpoint anchor epoch/sequence mismatch" });
+            }
+            // Use the same full event-envelope validation as normal recovery.
+            load_epoch_events(pg, stream_id, epoch, a.sequence, a.sequence, a.event_id)?;
+            if durable_prefix == a.sequence && durable_digest != a.event_id {
+                return Err(EconError::Conflict { what: "economic checkpoint anchor watermark mismatch" });
+            }
+            // Synthetic empty epoch represents the verified already-applied boundary.
+            // Do not append a duplicate epoch when its tail also contains events.
+            anchor_verified = true;
+            if durable_prefix == a.sequence {
+                epochs.push(DurableEpoch { epoch, durable_prefix, durable_digest, events: Vec::new() });
+                durable_so_far = durable_prefix;
+                digest_so_far = durable_digest;
+                continue;
+            }
+            first_sequence = a.sequence.checked_add(1).ok_or(EconError::Overflow("checkpoint tail start"))?;
+        }
+        let count = usize::try_from(durable_prefix - first_sequence + 1)
+            .map_err(|_| EconError::Overflow("recovery event count"))?;
+        if total_events.saturating_add(count) > max_events {
+            return Err(EconError::LimitExceeded {
+                rule: "recovery_event_capacity",
+                limit: max_events.to_string(),
+                observed: total_events.saturating_add(count).to_string(),
+            });
+        }
+        let events = load_epoch_events(
+            pg,
+            stream_id,
+            epoch,
+            first_sequence,
+            durable_prefix,
+            durable_digest,
+        )?;
+        total_events += events.len();
+        durable_so_far = durable_prefix;
+        digest_so_far = durable_digest;
+        epochs.push(DurableEpoch {
+            epoch,
+            durable_prefix,
+            durable_digest,
+            events,
+        });
+    }
+    if !anchor_verified {
+        return Err(EconError::Conflict { what: "economic checkpoint anchor not found in durable history" });
+    }
+    Ok(epochs)
+}
+
+fn load_epoch_events(
+    pg: &mut PgConnection,
+    stream_id: &str,
+    epoch: u64,
+    first_sequence: u64,
+    durable_prefix: u64,
+    durable_digest: Digest,
+) -> Result<Vec<DomainEvent>> {
+    let mut events = Vec::new();
+    visit_epoch_event_pages(
+        pg, stream_id, epoch, first_sequence, durable_prefix, durable_digest,
+        |_, page| { events.extend(page); Ok(()) },
+    )?;
+    Ok(events)
+}
+
+/// Visit validated PG pages in absolute sequence order. Consumers that mutate state
+/// must stage it privately or hold a transaction until the final watermark verifies.
+pub(crate) fn visit_epoch_event_pages(
+    pg: &mut PgConnection,
+    stream_id: &str,
+    epoch: u64,
+    first_sequence: u64,
+    durable_prefix: u64,
+    durable_digest: Digest,
+    mut visit: impl FnMut(&mut PgConnection, Vec<DomainEvent>) -> Result<()>,
+) -> Result<()> {
+    visit_epoch_event_pages_until(pg, stream_id, epoch, first_sequence, durable_prefix, durable_digest,
+        |pg, events| { visit(pg, events)?; Ok(true) })
+}
+
+/// A background consumer can stop after a validated page, before fetching another.
+pub(crate) fn visit_epoch_event_pages_until(
+    pg: &mut PgConnection, stream_id: &str, epoch: u64, first_sequence: u64,
+    durable_prefix: u64, durable_digest: Digest,
+    mut visit: impl FnMut(&mut PgConnection, Vec<DomainEvent>) -> Result<bool>,
+) -> Result<()> {
+    if first_sequence == 0 || first_sequence > durable_prefix {
+        return Err(EconError::Conflict { what: "invalid Journal page range" });
+    }
+    let expected_domain = stream_id.strip_prefix("domain:");
+    let mut page_first = first_sequence;
+    const PAGE_ROWS: u64 = 1024;
+    loop {
+        let page_last = page_first.saturating_add(PAGE_ROWS - 1).min(durable_prefix);
+        let sql = format!(
+            "SELECT sequence, event_id, event_type, payload::text, logical_run, auth_generation, financial_revision FROM {}.journal_events \
+             WHERE stream_id = {} AND epoch = {} AND sequence >= {} AND sequence <= {} ORDER BY sequence",
+            JOURNAL_SCHEMA,
+            pg::quote_literal(stream_id),
+            epoch,
+            page_first,
+            page_last
+        );
+        let rows = pg
+            .simple_query_bounded(&sql, QueryBudget::RECOVERY_PAGE)
+            .map_err(|error| EconError::InvalidInput(format!("recovery event read failed: {error}")))?;
+        let expected_rows = page_last - page_first + 1;
+        if rows.len() as u64 != expected_rows {
+            return Err(EconError::InvalidInput(format!(
+                "durable prefix gap for stream {stream_id} epoch {epoch}: expected {} stored rows (absolute sequences {}..={}), found {}",
+                expected_rows, page_first, page_last, rows.len()
+            )));
+        }
+        let mut events = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let expected_sequence = page_first + index as u64;
+            let sequence = row_u64(row, 0, "sequence")?;
+            if sequence != expected_sequence {
+                return Err(EconError::InvalidInput(format!(
+                    "durable prefix gap for stream {stream_id} epoch {epoch}: expected absolute sequence {expected_sequence}, found {sequence}"
+                )));
+            }
+            let stored_event_id = Digest::parse_hex(row_text(row, 1, "event_id")?)?;
+            let stored_event_type = row_text(row, 2, "event_type")?;
+            let payload_text = row_text(row, 3, "payload")?;
+            let payload = Json::parse(payload_text).map_err(|error| {
+                EconError::InvalidJson(format!(
+                    "journal payload is not canonical JSON at epoch {epoch} sequence {sequence}: {error}"
+                ))
+            })?;
+            let event = DomainEvent::from_json(&payload).map_err(|error| {
+                EconError::InvalidInput(format!(
+                    "journal event does not verify at epoch {epoch} sequence {sequence}: {error}"
+                ))
+            })?;
+            if event.sequence != expected_sequence {
+                return Err(EconError::InvalidInput(format!(
+                    "journal event sequence mismatch: column {sequence}, payload {}",
+                    event.sequence
+                )));
+            }
+            if event.stream_epoch != epoch {
+                return Err(EconError::InvalidInput(format!(
+                    "journal event epoch mismatch: row {epoch}, payload {}",
+                    event.stream_epoch
+                )));
+            }
+            if event.event_id != stored_event_id {
+                return Err(EconError::InvalidInput(format!(
+                    "journal event_id mismatch at epoch {epoch} sequence {sequence}"
+                )));
+            }
+            if event.event_type.as_str() != stored_event_type {
+                return Err(EconError::InvalidInput(format!(
+                    "journal event_type mismatch at epoch {epoch} sequence {sequence}"
+                )));
+            }
+            if event.payload_digest != Digest::of_json(&event.payload)
+                || event.logical_run.as_str() != row_text(row, 4, "logical_run")?
+                || event.auth_generation != row_u64(row, 5, "auth_generation")?
+                || event.financial_revision != row_u64(row, 6, "financial_revision")?
+            {
+                return Err(EconError::Conflict {
+                    what: "durable journal event payload or execution context mismatch",
+                });
+            }
+            if let Some(domain) = expected_domain {
+                if event.domain_id.as_str() != domain {
+                    return Err(EconError::InvalidInput(format!(
+                        "journal event domain mismatch at epoch {epoch} sequence {sequence}: expected {domain}, found {}",
+                        event.domain_id.as_str()
+                    )));
+                }
+            }
+            events.push(event);
+        }
+        drop(rows);
+        if page_last == durable_prefix {
+            let last_event_id = events.last().expect("nonempty verified page").event_id;
+            if last_event_id != durable_digest {
+                return Err(EconError::InvalidInput(format!(
+                    "durable digest mismatch for stream {stream_id} epoch {epoch}: watermark {}, last event {}",
+                    durable_digest.hex(), last_event_id.hex()
+                )));
+            }
+        }
+        if !visit(pg, events)? || page_last == durable_prefix {
+            return Ok(());
+        }
+        page_first = page_last.checked_add(1).ok_or(EconError::Overflow("recovery page sequence"))?;
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// Deterministic replay
+// -----------------------------------------------------------------------------------
+
+/// Replay verified durable epochs through the kernel in absolute durable order (R02).
+///
+/// The durable prefix is one continuous absolute sequence across runtime epochs. The
+/// kernel's current sequence is the already-applied boundary: events at or below it are
+/// skipped (already represented by a restored snapshot or a partial replay), the first
+/// replayed event must be exactly `current_sequence() + 1`, and every following event must
+/// continue contiguously in absolute order. Identical duplicate events are offered to the
+/// kernel's idempotent `replay_event`, so replaying the same captured set twice leaves the
+/// state digest unchanged.
+pub fn replay_durable_epochs<K: RecoveryKernel>(
+    epochs: &[DurableEpoch],
+    kernel: &mut K,
+) -> Result<ReplayOutcome> {
+    let already_applied = kernel.current_sequence();
+    let kernel_last_before = kernel.last_event_id();
+    let mut expected_sequence = already_applied;
+    let mut last_event_id = kernel_last_before.unwrap_or(Digest::ZERO);
+    let mut last_skipped_id: Option<Digest> = None;
+    let mut replayed_epochs = Vec::with_capacity(epochs.len());
+    let mut events = 0usize;
+    let mut tail: Vec<&DomainEvent> = Vec::new();
+    let mut skipped_events = 0usize;
+    let mut last_durable_sequence = already_applied;
+    for epoch in epochs {
+        // An epoch's verified events must end exactly at its absolute durable prefix.
+        match epoch.events.last() {
+            Some(last) if last.sequence == epoch.durable_prefix => {}
+            Some(last) => {
+                return Err(EconError::InvalidInput(format!(
+                    "epoch {} declared absolute durable prefix {} but its last verified event is sequence {}",
+                    epoch.epoch, epoch.durable_prefix, last.sequence
+                )))
+            }
+            None if epoch.durable_prefix > last_durable_sequence => {
+                return Err(EconError::InvalidInput(format!(
+                    "epoch {} declared absolute durable prefix {} but carries no verified events",
+                    epoch.epoch, epoch.durable_prefix
+                )))
+            }
+            None => {}
+        }
+        for event in &epoch.events {
+            if event.stream_epoch != epoch.epoch {
+                return Err(EconError::InvalidInput(format!(
+                    "durable replay epoch mismatch: event {} declares epoch {}, row epoch {}",
+                    event.sequence, event.stream_epoch, epoch.epoch
+                )));
+            }
+            if event.sequence <= already_applied {
+                // Already applied by the restored snapshot/partial replay.
+                skipped_events += 1;
+                last_skipped_id = Some(event.event_id);
+                continue;
+            }
+            let expected = expected_sequence
+                .checked_add(1)
+                .ok_or(EconError::Overflow("recovery sequence"))?;
+            if event.sequence != expected {
+                return Err(EconError::InvalidInput(format!(
+                    "durable replay is not a globally contiguous absolute prefix: epoch {} sequence {} does not follow {} (the durable prefix would skip or repeat a sequence across epochs)",
+                    epoch.epoch, event.sequence, expected_sequence
+                )));
+            }
+            tail.push(event);
+            expected_sequence = expected;
+            last_event_id = event.event_id;
+            events += 1;
+        }
+        last_durable_sequence = epoch.durable_prefix;
+        replayed_epochs.push(epoch.epoch);
+    }
+    // The kernel must never be ahead of the durable authority.
+    if already_applied > last_durable_sequence {
+        return Err(EconError::Conflict {
+            what: "kernel sequence is ahead of the durable prefix",
+        });
+    }
+    if skipped_events > 0 {
+        if kernel_last_before != last_skipped_id {
+            return Err(EconError::InvalidInput(format!(
+                "kernel last event does not match the durable prefix boundary: kernel {} vs durable {}",
+                kernel_last_before.map(|digest| digest.hex()).unwrap_or_else(|| "none".into()),
+                last_skipped_id.map(|digest| digest.hex()).unwrap_or_else(|| "none".into())
+            )));
+        }
+    }
+    // The entire prefix and restored boundary have been checked before mutation.
+    // EconomicCore keeps a single rollback image for this verified tail.
+    if expected_sequence != last_durable_sequence {
+        return Err(EconError::Conflict { what: "replay did not reach the declared durable prefix" });
+    }
+    kernel.replay_batch(&tail)?;
+    if events == 0 {
+        if already_applied != last_durable_sequence {
+            return Err(EconError::Conflict {
+                what: "kernel sequence is not on the durable prefix",
+            });
+        }
+    } else if let Some(kernel_last) = kernel.last_event_id() {
+        if kernel_last != last_event_id {
+            return Err(EconError::InvalidInput(format!(
+                "replay did not land on the durable prefix: kernel last event {} but durable last event {}",
+                kernel_last.hex(),
+                last_event_id.hex()
+            )));
+        }
+    }
+    let final_last_event_id = if events == 0 {
+        kernel.last_event_id().unwrap_or(Digest::ZERO)
+    } else {
+        last_event_id
+    };
+    let semantic_digest = Digest::of_json(&kernel.semantic_state_json());
+    Ok(ReplayOutcome {
+        replayed_epochs,
+        events,
+        skipped_events,
+        last_sequence: expected_sequence,
+        last_event_id: final_last_event_id,
+        semantic_digest,
+    })
+}
+
+// -----------------------------------------------------------------------------------
+// Independent venue-tape reconciliation
+// -----------------------------------------------------------------------------------
+
+/// Read the independent simulated-venue tape, verifying its durable digest chain.
+/// A missing tape is an error: an empty/missing observation must never be treated as
+/// proof that nothing happened at the venue.
+pub fn read_venue_tape(path: &Path) -> Result<Vec<VenueTrade>> {
+    if !path.exists() {
+        return Err(EconError::NotFound {
+            what: "independent venue trade tape",
+        });
+    }
+    let records = DurableLog::read_verified(path).map_err(|error| {
+        EconError::InvalidInput(format!("venue tape {}: {error}", path.display()))
+    })?;
+    let mut trades = Vec::with_capacity(records.len());
+    for record in records {
+        let payload = &record.payload;
+        trades.push(VenueTrade {
+            gross_quote: payload.get("gross_quote").map(|_|myrmeon_core::fixed::Cash::parse(payload.str_field("gross_quote")?)).transpose()?,
+            instrument: payload
+                .get("instrument")
+                .map(|_| myrmeon_core::ids::InstrumentId::new(payload.str_field("instrument")?))
+                .transpose()?,
+            fee_asset: payload
+                .get("fee_asset")
+                .map(|_| myrmeon_core::ids::AssetId::new(payload.str_field("fee_asset")?))
+                .transpose()?,
+            venue_order_id: payload.str_field("venue_order_id")?.to_string(),
+            client_order_id: payload.str_field("client_order_id")?.to_string(),
+            native_trade_id: payload.str_field("native_trade_id")?.to_string(),
+            side: Side::parse(payload.str_field("side")?)?,
+            qty: Qty::parse(payload.str_field("qty")?)?,
+            price: Price::parse(payload.str_field("price")?)?,
+            fee: Cash::parse(payload.str_field("fee")?)?,
+            at_ns: payload.int_field("at_ns")?,
+        });
+    }
+    Ok(trades)
+}
+
+/// Reconcile an already-loaded independent trade tape against the replayed kernel.
+pub fn reconcile_observed_trades<K: RecoveryKernel>(
+    kernel: &mut K,
+    trades: &[VenueTrade],
+    timeline: &TimelineId,
+    boot: &str,
+    logical_ns: i64,
+    mono_ns: i64,
+) -> Result<ReconciliationOutcome> {
+    // The simulated venue tape records executed trades only. A real adapter supplies the
+    // actually-open order ids it observed; with the sim venue an empty open set is the
+    // truthful observation, and any local order that remains open afterwards is treated
+    // as an unproven UNKNOWN and keeps the domain blocked.
+    let observed = ObservedVenueState {
+        trades: trades.to_vec(),
+        open_client_order_ids: Vec::new(),
+    };
+    let visible = trades.iter().map(|trade| trade.at_ns).fold(logical_ns, i64::max);
+    let logical = LogicalTime::new(timeline.clone(), visible);
+    let mono = MonoTime::new(boot, mono_ns);
+    let report = kernel.reconcile_observed(&observed, &logical, &mono)?;
+    let mut unknown_open_orders = report.unknown_open_orders.clone();
+    for client in kernel.open_client_order_ids() {
+        if !observed.open_client_order_ids.contains(&client)
+            && !unknown_open_orders.contains(&client)
+        {
+            unknown_open_orders.push(client);
+        }
+    }
+    unknown_open_orders.sort();
+    unknown_open_orders.dedup();
+    let complete = !kernel.has_unresolved_settlement()
+        && report.unresolved_fills.is_empty()
+        && unknown_open_orders.is_empty()
+        && report.unattributable_trades.is_empty();
+    Ok(ReconciliationOutcome {
+        attempted: true,
+        tape_records: trades.len(),
+        observed_trades: trades.len(),
+        installed_fills: report.installed_fills,
+        unresolved_fills: report.unresolved_fills,
+        unknown_open_orders,
+        unattributable_trades: report.unattributable_trades,
+        core_can_send: report.can_send,
+        complete,
+    })
+}
+
+/// Convenience wrapper: read the tape file and reconcile it.
+pub fn reconcile_venue_tape<K: RecoveryKernel>(
+    kernel: &mut K,
+    tape_path: &Path,
+    timeline: &TimelineId,
+    boot: &str,
+    logical_ns: i64,
+    mono_ns: i64,
+) -> Result<ReconciliationOutcome> {
+    let trades = read_venue_tape(tape_path)?;
+    reconcile_observed_trades(kernel, &trades, timeline, boot, logical_ns, mono_ns)
+}
+
+// -----------------------------------------------------------------------------------
+// Restore orchestration
+// -----------------------------------------------------------------------------------
+
+/// Restore a restarted Trading Service from the Journal's durable prefix and gate on
+/// independent venue reconciliation.
+///
+/// `restore_complete == true` only when:
+/// - at least one durable epoch verified and every durable event replayed, and
+/// - a configured independent venue tape was reconciled with no unresolved fill,
+///   unattributable trade or unknown open order.
+///
+/// PostgreSQL being unavailable is an `Err` and touches only the read path: the durable
+/// prefix is unchanged and the kernel is not offered a single event.
+pub fn restore<K: RecoveryKernel>(
+    config: &RecoveryConfig,
+    kernel: &mut K,
+) -> Result<RecoveryOutcome> {
+    let boot = boot_namespace(&config.boot_file)
+        .map_err(|error| EconError::InvalidInput(format!("recovery boot namespace: {error}")))?;
+    restore_prefix(config, kernel, None, &AuthorityClockHandle::new(boot), RecoveryAccount::TradeTapeOnly, None, None)
+}
+
+/// A generic tape-reader has no account adapter. The Service supplies its actual lane authority.
+#[derive(Clone, Copy)]
+pub(crate) enum RecoveryAccount<'a> {
+    TradeTapeOnly,
+    ClosedLocalSimulator,
+    External(Option<(&'a Path, Option<Digest>)>),
+}
+
+/// Private disk checkpoint for the trusted economic authority. Identity includes
+/// the exact opening state and stream, plus reconciliation metadata that would
+/// otherwise be lost when the historical event bodies are skipped.
+struct EconomicCheckpoint {
+    anchor: RecoveryAnchor,
+    prior_horizon: i64,
+    witnessed_account: bool,
+    image: Json,
+}
+
+const ECONOMIC_CHECKPOINT_SCHEMA: &str = "myrmeon-economic-checkpoint/1";
+fn read_economic_checkpoint(path: &Path, stream: &str, opening: Digest) -> Result<Option<EconomicCheckpoint>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(EconError::InvalidInput(format!("economic checkpoint open: {e}"))),
+    };
+    let max = myrmeon_core::json::MAX_PERSISTED_ECONOMIC_STATE_BYTES;
+    let mut raw = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut raw)
+        .map_err(|e| EconError::InvalidInput(format!("economic checkpoint read: {e}")))?;
+    if raw.len() > max { return Err(EconError::InvalidInput("economic checkpoint too large".into())); }
+    let mut value = Json::parse_persisted_economic_state(std::str::from_utf8(&raw)
+        .map_err(|_| EconError::InvalidJson("economic checkpoint UTF-8".into()))?)?;
+    drop(raw);
+    if value.str_field("schema")? != ECONOMIC_CHECKPOINT_SCHEMA || value.str_field("stream_id")? != stream
+        || Digest::parse_hex(value.str_field("opening_digest")?)? != opening {
+        return Err(EconError::Conflict { what: "economic checkpoint scope/opening state mismatch" });
+    }
+    let seal = Digest::parse_hex(value.str_field("checkpoint_digest")?)?;
+    if let Json::Object(ref mut fields) = value { fields.remove("checkpoint_digest"); }
+    if Digest::of_json(&value) != seal { return Err(EconError::Conflict { what: "economic checkpoint seal mismatch" }); }
+    let anchor = RecoveryAnchor { epoch: value.uint_field("epoch")?, sequence: value.uint_field("sequence")?,
+        event_id: Digest::parse_hex(value.str_field("event_id")?)? };
+    let prior_horizon = value.int_field("prior_horizon")?;
+    let witnessed_account = value.bool_field("witnessed_account")?;
+    let Json::Object(mut fields) = value else { return Err(EconError::InvalidJson("economic checkpoint object".into())); };
+    let image = fields.remove("image").ok_or(EconError::NotFound { what: "economic checkpoint image" })?;
+    Ok(Some(EconomicCheckpoint { anchor, prior_horizon, witnessed_account, image }))
+}
+
+fn save_economic_checkpoint(path: &Path, stream: &str, opening: Digest, checkpoint: EconomicCheckpoint) -> Result<()> {
+    let a = checkpoint.anchor;
+    let body = Json::object().set("schema", Json::str(ECONOMIC_CHECKPOINT_SCHEMA))
+        .set("stream_id", Json::str(stream)).set("opening_digest", Json::str(opening.hex()))
+        .set("epoch", Json::int(a.epoch as i64)).set("sequence", Json::int(a.sequence as i64))
+        .set("event_id", Json::str(a.event_id.hex())).set("prior_horizon", Json::int(checkpoint.prior_horizon))
+        .set("witnessed_account", Json::Bool(checkpoint.witnessed_account)).set("image", checkpoint.image);
+    let seal = Digest::of_json(&body);
+    let bytes = body.set("checkpoint_digest", Json::str(seal.hex())).canonical_bytes();
+    if bytes.len() > myrmeon_core::json::MAX_PERSISTED_ECONOMIC_STATE_BYTES {
+        return Err(EconError::InvalidInput("economic checkpoint exceeds local parser budget".into()));
+    }
+    // Validate the actual serialized form before replacing the old checkpoint.
+    Json::parse_persisted_economic_state(std::str::from_utf8(&bytes).map_err(|_| EconError::InvalidJson("economic checkpoint UTF-8".into()))?)?;
+    jsonutil::save_bytes_durable(path, &bytes)
+}
+
+fn restore_prefix<K: RecoveryKernel>(
+    config: &RecoveryConfig,
+    kernel: &mut K,
+    target_epoch: Option<u64>,
+    clock: &AuthorityClockHandle,
+    account_source: RecoveryAccount<'_>,
+    journal_head: Option<(u64, Digest)>,
+    checkpoint_path: Option<&Path>,
+) -> Result<RecoveryOutcome> {
+    // A checkpoint is allowed only with an independent, current Journal head.
+    if checkpoint_path.is_some() && (journal_head.is_none() || kernel.current_sequence() != 0) {
+        return Err(EconError::Conflict { what: "economic checkpoint needs opening kernel and verified Journal head" });
+    }
+    let opening = checkpoint_path.map(|_| Digest::of_json(&kernel.semantic_state_json()));
+    let checkpoint = match (checkpoint_path, opening) {
+        (Some(path), Some(digest)) => read_economic_checkpoint(path, &config.stream_id, digest)?,
+        _ => None,
+    };
+    let checkpoint_anchor = checkpoint.as_ref().map(|c| c.anchor);
+    let checkpoint_horizon = checkpoint.as_ref().map_or(0, |c| c.prior_horizon);
+    let checkpoint_account = checkpoint.as_ref().is_some_and(|c| c.witnessed_account);
+    // 1. PostgreSQL read-only; fails before the kernel is mutated.
+    let mut pg_connection = PgConnection::connect(&config.pg).map_err(|error| {
+        EconError::InvalidInput(format!("recovery pg connect failed: {error}"))
+    })?;
+    let epochs = load_durable_epochs_after(
+        &mut pg_connection, &config.stream_id, config.replay_through_epoch,
+        config.max_events, checkpoint_anchor,
+    )?;
+    if let Some(expected) = journal_head {
+        let observed = epochs.last().map(|epoch| (epoch.durable_prefix, epoch.durable_digest))
+            .unwrap_or((0, Digest::ZERO));
+        if observed != expected {
+            return Ok(RecoveryOutcome::blocked("JOURNAL_RECOVERY_HEAD_MISMATCH",
+                ReplayOutcome::default(), ReconciliationOutcome::not_attempted()));
+        }
+    }
+    if epochs.is_empty() {
+        return Ok(RecoveryOutcome::blocked(
+            "NO_DURABLE_PREFIX",
+            ReplayOutcome::default(),
+            ReconciliationOutcome::not_attempted(),
+        ));
+    }
+    let previously_witnessed_account = checkpoint_account || epochs.iter().flat_map(|epoch| &epoch.events).any(|event|
+        matches!(event.payload.get("disposition").and_then(Json::as_str), Some("ACCOUNT_SETTLEMENT" | "ACCOUNT_DIFFERENCES")));
+    let observations = load_reconciliation_inputs(config, account_source, previously_witnessed_account);
+    let timeline = TimelineId::new(config.timeline.clone())?;
+    let prior_epoch = epochs.last().expect("nonempty durable history").epoch;
+    let next_epoch = target_epoch.unwrap_or(prior_epoch.checked_add(1)
+        .ok_or(EconError::Overflow("recovery epoch"))?);
+    if next_epoch <= prior_epoch {
+        return Err(EconError::Conflict { what: "recovery writer epoch does not supersede durable history" });
+    }
+    // 3. Deterministic replay. No checkpoint is installed until its exact event and
+    // the active Journal head have both been verified.
+    if let Some(checkpoint) = checkpoint {
+        kernel.install_economic_image(checkpoint.image, &checkpoint.anchor)?;
+    }
+    let replay = replay_durable_epochs(&epochs, kernel)?;
+    let tail_horizon = epochs.iter().flat_map(|epoch| &epoch.events)
+        .filter(|event| event.logical_time.timeline_id == timeline)
+        .map(|event| event.logical_time.ticks_ns).max();
+    let prior_horizon = if checkpoint_anchor.is_some() {
+        tail_horizon.map_or(checkpoint_horizon, |tail| checkpoint_horizon.max(tail))
+    } else { tail_horizon.unwrap_or(0) };
+    // Publish only the verified old durable state, before reconciliation emits new
+    // facts. A failed save is a recorded diagnostic, never permission to discard
+    // the previous image or claim a newer durable boundary.
+    let mut checkpoint_status = "DISABLED".to_string();
+    if let (Some(path), Some(opening), Some(epoch)) = (checkpoint_path, opening, kernel.current_stream_epoch()) {
+        if replay.last_sequence > 0 {
+            let anchor = RecoveryAnchor { epoch, sequence: replay.last_sequence, event_id: replay.last_event_id };
+            checkpoint_status = match kernel.capture_economic_image().and_then(|image| save_economic_checkpoint(path, &config.stream_id, opening,
+                EconomicCheckpoint { anchor, prior_horizon, witnessed_account: previously_witnessed_account, image })) {
+                Ok(()) => "VERIFIED_PREFIX_SAVED".into(),
+                Err(e) => format!("SAVE_FAILED: {e}"),
+            };
+        }
+    }
+    reconcile_restored(config, kernel, clock, next_epoch, observations, RestoredPrefix {
+        replay, prior_horizon, checkpoint_status,
+        checkpoint_base: checkpoint_anchor.map_or(0, |anchor| anchor.sequence),
+        checkpoint_details: Json::Null,
+    })
+}
+
+struct ReconciliationInputs {
+    differences: Vec<String>,
+    observed_trades: Option<Vec<VenueTrade>>,
+    terminals: Vec<VenueTerminalWitness>,
+    account: Option<Json>,
+    account_witness_configured: bool,
+    account_source: &'static str,
+}
+
+fn load_reconciliation_inputs(
+    config: &RecoveryConfig,
+    account_source: RecoveryAccount<'_>,
+    previously_witnessed_account: bool,
+) -> ReconciliationInputs {
+    // 2. Load the independent tape before mutating the kernel, so an unavailable tape
+    //    cannot leave a half-restored core behind.
+    let mut differences = Vec::new();
+    let observed_trades = config.venue_tape.as_deref().and_then(|path| match read_venue_tape(path) {
+        Ok(trades) => Some(trades),
+        Err(err) => { differences.push(format!("VENUE_TAPE: {err}")); None }
+    });
+    let terminals = config.venue_tape.as_deref().map(crate::venue::read_terminal_witness).transpose()
+        .unwrap_or_else(|err| { differences.push(format!("TERMINAL_WITNESS: {err}")); None }).unwrap_or_default();
+    let account_witness_path = match account_source {
+        RecoveryAccount::External(source) => source,
+        _ => None,
+    };
+    let external_account = matches!(account_source, RecoveryAccount::External(_)) || previously_witnessed_account;
+    if external_account && account_witness_path.is_none() {
+        differences.push("EXTERNAL_ACCOUNT_WITNESS_REQUIRED: balances, settlements and coverage are unobserved".into());
+    }
+    let account = account_witness_path.map(|(path, pin)| {
+        let value = jsonutil::load(path)?;
+        if pin.is_some_and(|expected| Digest::of_json(&value) != expected) {
+            return Err(EconError::Conflict { what: "configured external account witness digest differs" });
+        }
+        Ok(value)
+    }).transpose()
+        .unwrap_or_else(|err| { differences.push(format!("ACCOUNT_WITNESS: {err}")); None });
+    let source = if external_account { "EXTERNAL" } else {
+        match account_source {
+            RecoveryAccount::ClosedLocalSimulator => "CLOSED_LOCAL_SIMULATOR",
+            _ => "TRADE_TAPE_ONLY",
+        }
+    };
+    ReconciliationInputs {
+        differences, observed_trades, terminals, account, account_source: source,
+        account_witness_configured: account_witness_path.is_some(),
+    }
+}
+
+struct RestoredPrefix {
+    replay: ReplayOutcome,
+    prior_horizon: i64,
+    checkpoint_status: String,
+    checkpoint_base: u64,
+    checkpoint_details: Json,
+}
+
+fn reconcile_restored<K: RecoveryKernel>(
+    config: &RecoveryConfig,
+    kernel: &mut K,
+    clock: &AuthorityClockHandle,
+    next_epoch: u64,
+    observations: ReconciliationInputs,
+    prefix: RestoredPrefix,
+) -> Result<RecoveryOutcome> {
+    let ReconciliationInputs {
+        mut differences, observed_trades, terminals, account, account_source,
+        account_witness_configured,
+    } = observations;
+    let RestoredPrefix { replay, prior_horizon, checkpoint_status, checkpoint_base, checkpoint_details } = prefix;
+    let timeline = TimelineId::new(config.timeline.clone())?;
+    kernel.begin_recovery_epoch(next_epoch);
+    let mono = clock.now();
+    let observed_utc_ns = clock.utc_now_ns();
+    let trade_horizon = observed_trades.iter().flatten().map(|trade| trade.at_ns).max().unwrap_or(0);
+    let terminal_horizon = terminals.iter().filter(|r| r.report.time.timeline_id == timeline)
+        .map(|r| r.report.time.ticks_ns).max().unwrap_or(0);
+    let logical_ns = prior_horizon.max(observed_utc_ns).max(trade_horizon).max(terminal_horizon);
+    let logical = LogicalTime::new(timeline.clone(), logical_ns);
+    // 4. Independent venue reconciliation.
+    let mut reconciliation = match observed_trades {
+        Some(trades) => reconcile_observed_trades(
+            kernel,
+            &trades,
+            &timeline,
+            &mono.boot_namespace,
+            logical_ns,
+            mono.ticks_ns,
+        ).unwrap_or_else(|err| {
+            differences.push(format!("TRADE_RECONCILIATION: {err}"));
+            ReconciliationOutcome::not_attempted()
+        }),
+        None => ReconciliationOutcome::not_attempted(),
+    };
+    for record in &terminals {
+        if let Err(err) = kernel.reconcile_terminal(record, &logical, &mono) {
+            differences.push(format!("TERMINAL {}: {err}", record.report.client_order_id));
+        }
+    }
+    if !terminals.is_empty() { reconciliation.unknown_open_orders = kernel.open_client_order_ids(); }
+    if let Some(witness) = &account {
+        match witness.int_field("cutoff_ns") {
+            Ok(cutoff) if cutoff >= trade_horizon.max(terminal_horizon) && cutoff <= observed_utc_ns => {
+                match kernel.reconcile_account(witness, &logical, &mono) {
+                    Ok(items) => differences.extend(items),
+                    Err(err) => differences.push(format!("ACCOUNT_WITNESS: {err}")),
+                }
+            }
+            _ => differences.push("ACCOUNT_WITNESS: cutoff does not cover the observed venue history at recovery".into()),
+        }
+    }
+    reconciliation.complete = reconciliation.attempted && !kernel.has_unresolved_settlement()
+        && reconciliation.unknown_open_orders.is_empty() && reconciliation.unresolved_fills.is_empty()
+        && reconciliation.unattributable_trades.is_empty() && differences.is_empty();
+    let (restore_complete, reason) = if !reconciliation.attempted {
+        (false, "VENUE_TAPE_NOT_CONFIGURED")
+    } else if !reconciliation.complete {
+        (false, "VENUE_RECONCILIATION_INCOMPLETE")
+    } else {
+        (true, "DURABLE_REPLAY_AND_VENUE_RECONCILIATION_COMPLETE")
+    };
+    let diagnostics = Json::object()
+        .set("status", Json::str(if restore_complete { "RECONCILED" } else { "BLOCKED" }))
+        .set("reason", Json::str(reason))
+        .set("current_epoch", Json::int(next_epoch as i64))
+        .set("terminal_witnesses", Json::int(terminals.len() as i64))
+        .set("account_authority", Json::str(account_source))
+        .set("account_witness_configured", Json::Bool(account_witness_configured))
+        .set("account_witness_digest", account.as_ref().map(|w| Json::str(Digest::of_json(w).hex())).unwrap_or(Json::Null))
+        .set("account_coverage", account.as_ref().and_then(|w| w.get("coverage")).cloned().unwrap_or(Json::Null))
+        .set("witness_differences", Json::array(differences.iter().map(Json::str).collect()))
+        .set("reconciled_in_memory", Json::Bool(restore_complete))
+        .set("correction_end", Json::int(kernel.current_sequence() as i64))
+        .set("prior_durable_logical_ns", Json::int(prior_horizon))
+        .set("observation_utc_ns", Json::int(observed_utc_ns))
+        .set("installation_logical_time", Json::object()
+            .set("timeline", Json::str(timeline.as_str())).set("ticks_ns", Json::int(logical_ns)))
+        .set("observation_mono_time", Json::object()
+            .set("boot", Json::str(&mono.boot_namespace)).set("ticks_ns", Json::int(mono.ticks_ns)))
+        .set("stream_id", Json::str(config.stream_id.clone()))
+        .set("replay_through_epoch", match config.replay_through_epoch {
+            Some(epoch) => Json::int(epoch as i64),
+            None => Json::Null,
+        })
+        .set("durable_prefix", Json::int(replay.last_sequence as i64))
+        .set("durable_digest", Json::str(replay.last_event_id.hex()))
+        .set("semantic_digest", Json::str(replay.semantic_digest.hex()))
+        .set(
+            "replayed_epochs",
+            Json::array(
+                replay
+                    .replayed_epochs
+                    .iter()
+                    .map(|epoch| Json::int(*epoch as i64))
+                    .collect(),
+            ),
+        )
+        .set("replayed_events", Json::int(replay.events as i64))
+        .set("economic_checkpoint", Json::str(checkpoint_status))
+        .set("economic_checkpoint_base", Json::int(checkpoint_base as i64))
+        .set("tape_records", Json::int(reconciliation.tape_records as i64))
+        .set("installed_fills", Json::int(reconciliation.installed_fills.len() as i64))
+        .set(
+            "unresolved_fills",
+            Json::int(reconciliation.unresolved_fills.len() as i64),
+        )
+        .set(
+            "unknown_open_orders",
+            Json::int(reconciliation.unknown_open_orders.len() as i64),
+        )
+        .set(
+            "unattributable_trades",
+            Json::int(reconciliation.unattributable_trades.len() as i64),
+        )
+        .set("core_can_send", Json::Bool(reconciliation.core_can_send));
+    let diagnostics = if checkpoint_details == Json::Null { diagnostics } else {
+        diagnostics.set("economic_checkpoint_details", checkpoint_details)
+    };
+    Ok(RecoveryOutcome {
+        restore_complete,
+        reason: reason.to_string(),
+        durable_prefix: replay.last_sequence,
+        durable_digest: replay.last_event_id,
+        replay,
+        reconciliation,
+        diagnostics,
+    })
+}
+
+pub(crate) fn restore_with_periodic_checkpoint(
+    store: &crate::economic_checkpoint::Store,
+    opening: &mut EconomicCore,
+    next_epoch: u64,
+    clock: &AuthorityClockHandle,
+    account: RecoveryAccount<'_>,
+) -> Result<RecoveryOutcome> {
+    let mut recovered = store.recover(opening)?;
+    if recovered.range.head.sequence == 0 {
+        return Ok(RecoveryOutcome::blocked("NO_DURABLE_PREFIX", ReplayOutcome::default(),
+            ReconciliationOutcome::not_attempted()));
+    }
+    if next_epoch <= recovered.range.head.epoch {
+        return Err(EconError::Conflict { what: "recovery writer epoch does not supersede durable history" });
+    }
+    let observations = load_reconciliation_inputs(&store.recovery, account, recovered.witnessed_account);
+    let mut scoped = store.recovery.clone();
+    scoped.replay_through_epoch = Some(next_epoch - 1);
+    let range = recovered.range;
+    let replay = ReplayOutcome {
+        replayed_epochs: range.epochs,
+        events: range.events,
+        skipped_events: 0,
+        last_sequence: range.anchor.position.sequence,
+        last_event_id: range.anchor.position.event_id,
+        semantic_digest: Digest::of_json(&recovered.core.semantic_snapshot()),
+    };
+    let checkpoint_status = if recovered.fallback { "FALLBACK_PREVIOUS_GENERATION" } else if recovered.generation == 0 {
+        "NONE_FULL_REPLAY"
+    } else { "VERIFIED_PREFIX_AND_TAIL" };
+    let outcome = reconcile_restored(&scoped, &mut recovered.core, clock, next_epoch, observations, RestoredPrefix {
+        replay, prior_horizon: recovered.prior_horizon,
+        checkpoint_status: checkpoint_status.into(), checkpoint_base: recovered.base_sequence,
+        checkpoint_details: Json::object()
+            .set("generation", Json::int(recovered.generation as i64))
+            .set("pages", Json::int(range.pages as i64))
+            .set("tail_rows", Json::int(range.events as i64))
+            .set("canonical_tail_bytes", Json::int(range.canonical_bytes as i64))
+            .set("startup_seed", recovered.startup_seed)
+            .set("identity_coverage_at_head", recovered.identity_coverage),
+    })?;
+    *opening = recovered.core;
+    Ok(outcome)
+}
+
+/// Entry point for `service.rs`: handles the first start (`current_epoch <= 1`, nothing
+/// to restore) and scopes a restart to every epoch before `current_epoch`.
+///
+/// Call this on the freshly constructed Economic Core BEFORE the local restart STOP
+/// event is produced (otherwise the core's sequence no longer starts at zero and the
+/// replay prefix is rejected as a conflict). After a successful restore the service may
+/// re-apply its local durable STOP state and must continue the economic sequence from
+/// `outcome.durable_prefix + 1` (the Journal's epoch-crossing watermark stays monotone).
+pub fn restore_economic_state<K: RecoveryKernel>(
+    config: &RecoveryConfig,
+    kernel: &mut K,
+    current_epoch: u64,
+) -> Result<RecoveryOutcome> {
+    let boot = boot_namespace(&config.boot_file)
+        .map_err(|error| EconError::InvalidInput(format!("recovery boot namespace: {error}")))?;
+    restore_with_clock(config, kernel, current_epoch, &AuthorityClockHandle::new(boot), RecoveryAccount::TradeTapeOnly, None)
+}
+
+pub(crate) fn restore_with_clock<K: RecoveryKernel>(
+    config: &RecoveryConfig,
+    kernel: &mut K,
+    current_epoch: u64,
+    clock: &AuthorityClockHandle,
+    account_source: RecoveryAccount<'_>,
+    journal_head: Option<(u64, Digest)>,
+) -> Result<RecoveryOutcome> {
+    if current_epoch <= 1 {
+        return Ok(RecoveryOutcome {
+            restore_complete: true,
+            reason: "FRESH_START_NO_RESTORE_REQUIRED".into(),
+            durable_prefix: 0,
+            durable_digest: Digest::ZERO,
+            replay: ReplayOutcome::default(),
+            reconciliation: ReconciliationOutcome::not_attempted(),
+            diagnostics: Json::object()
+                .set("status", Json::str("FRESH_START"))
+                .set("reason", Json::str("FRESH_START_NO_RESTORE_REQUIRED")),
+        });
+    }
+    let mut scoped = config.clone();
+    scoped.replay_through_epoch = Some(current_epoch - 1);
+    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, journal_head, None)
+}
+
+/// Startup-only checkpoint pilot for a Service with an exclusive writer lease.
+/// Ordinary generic restore remains full replay. No live path serializes Core here.
+pub(crate) fn restore_with_economic_checkpoint(
+    config: &RecoveryConfig, kernel: &mut EconomicCore, current_epoch: u64,
+    clock: &AuthorityClockHandle, account_source: RecoveryAccount<'_>,
+    journal_head: (u64, Digest), path: &Path,
+) -> Result<RecoveryOutcome> {
+    if current_epoch <= 1 { return Err(EconError::Conflict { what: "economic checkpoint only for restart" }); }
+    let mut scoped = config.clone();
+    scoped.replay_through_epoch = Some(current_epoch - 1);
+    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, Some(journal_head), Some(path))
+}
+
+// -----------------------------------------------------------------------------------
+// Strategy private state: EQUIVALENT_RESTORE / APPROVED_REINITIALIZATION / UNRECOVERABLE
+// -----------------------------------------------------------------------------------
+//
+// Economic replay proves the *economic* state. It says nothing about a strategy worker's
+// private state (indicator history, warmup/init progress, last applied market sequence) or
+// about the decision cursor the worker believes it has already applied. Those are separate
+// proofs (see [`RecoveryProofs`]); recovery must never pretend one implies another.
+//
+// The worker private state is restored only in one of three explicit modes:
+//
+// - `EQUIVALENT_RESTORE`: the persisted private-state document is byte-verified, belongs to
+//   the same strategy instance + installed manifest digest + expected state schema, and its
+//   `accepted_cursor` equals the Economic Core's accepted decision cursor. Warmup/init
+//   progress is preserved exactly as persisted; recovery does not re-run or reset warmup.
+// - `APPROVED_REINITIALIZATION`: a state is missing/unreadable/mismatched, but an explicit
+//   approval reference authorizes rebuilding it. Warmup is reset on purpose (and recorded),
+//   and the worker cursor is set to the Core's accepted decision cursor - never a silent 0.
+// - `UNRECOVERABLE`: anything else. The strategy stays blocked; there is no silent
+//   cursor=0 fallback and no "recovered" claim from an unverified private state.
+
+/// Identity of the last decision the Economic Core accepted (the `accepted_cursor` carried by
+/// a `DecisionReceipt`). A worker private state can only be restored EQUIVALENT at exactly
+/// this cursor: otherwise the worker may re-apply or skip decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct CoreAcceptedDecisionCursor(pub u64);
+
+impl CoreAcceptedDecisionCursor {
+    pub fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for CoreAcceptedDecisionCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// How the restored strategy state is allowed to be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrategyStateMode {
+    /// Byte-verified equivalent private state at the exact Core accepted decision cursor.
+    EquivalentRestore,
+    /// Explicit, approval-authorized rebuild; warmup/init semantics are deliberately reset.
+    ApprovedReinitialization,
+    /// No safe restore: the strategy must stay blocked (never cursor=0 silently).
+    Unrecoverable,
+}
+
+impl StrategyStateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StrategyStateMode::EquivalentRestore => "EQUIVALENT_RESTORE",
+            StrategyStateMode::ApprovedReinitialization => "APPROVED_REINITIALIZATION",
+            StrategyStateMode::Unrecoverable => "UNRECOVERABLE",
+        }
+    }
+}
+
+/// What happens to the strategy's warmup/initialization progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupDisposition {
+    /// The exact persisted progress is restored; recovery must not change it.
+    Preserved { samples: u64 },
+    /// Explicit approved reinitialization resets warmup; the prior progress is recorded.
+    ResetForApprovedReinitialization { previous_samples: u64 },
+    /// Blocked: warmup semantics are not silently changed.
+    Blocked { previous_samples: u64 },
+}
+
+impl WarmupDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarmupDisposition::Preserved { .. } => "PRESERVED",
+            WarmupDisposition::ResetForApprovedReinitialization { .. } => {
+                "RESET_FOR_APPROVED_REINITIALIZATION"
+            }
+            WarmupDisposition::Blocked { .. } => "BLOCKED",
+        }
+    }
+
+    pub fn samples(self) -> u64 {
+        match self {
+            WarmupDisposition::Preserved { samples } => samples,
+            WarmupDisposition::ResetForApprovedReinitialization { previous_samples } => {
+                previous_samples
+            }
+            WarmupDisposition::Blocked { previous_samples } => previous_samples,
+        }
+    }
+}
+
+/// Whether the persisted worker decision cursor corresponds to the Core accepted cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorDisposition {
+    Corresponded { cursor: u64 },
+    /// Explicit approved reinitialization: the cursor is set to the Core value (not 0); both
+    /// the persisted and the new value are recorded.
+    ResetForApprovedReinitialization { persisted: Option<u64>, core: u64 },
+    /// Unproven correspondence: the worker cannot know which decisions were already applied.
+    Mismatch { persisted: u64, core: u64 },
+    Missing,
+}
+
+impl CursorDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CursorDisposition::Corresponded { .. } => "CORRESPONDED",
+            CursorDisposition::ResetForApprovedReinitialization { .. } => {
+                "RESET_FOR_APPROVED_REINITIALIZATION"
+            }
+            CursorDisposition::Mismatch { .. } => "MISMATCH",
+            CursorDisposition::Missing => "MISSING",
+        }
+    }
+}
+
+/// Whether the private state can be attributed to the installed strategy artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestIdentity {
+    /// Persisted manifest digest equals the installed manifest digest.
+    Proven,
+    /// The persisted document carries no manifest identity (legacy raw snapshot).
+    Unproven,
+    Mismatch { persisted: Digest, installed: Digest },
+}
+
+/// Persisted strategy private state exactly as the Worker stored it.
+///
+/// The preferred durable form is the envelope produced by [`to_envelope_json`] (it carries
+/// the strategy identity, installed manifest digest and a state digest). A legacy raw
+/// `WorkerState::to_bytes` snapshot can still be inspected, but its manifest identity is
+/// `Unproven` and therefore not sufficient for an EQUIVALENT_RESTORE by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategyPrivateState {
+    pub strategy_instance: String,
+    pub manifest_digest: Option<Digest>,
+    pub state_schema: String,
+    pub state_digest: Digest,
+    pub warmup_samples: u64,
+    pub accepted_cursor: u64,
+    pub raw_state: Vec<u8>,
+}
+
+impl StrategyPrivateState {
+    /// Parse the durable envelope written by the Worker: manifest/strategy identity, state
+    /// schema, warmup progress, accepted cursor, state digest and the raw snapshot bytes.
+    pub fn from_envelope_json(value: &Json) -> Result<StrategyPrivateState> {
+        let raw_hex = value.str_field("state_bytes")?;
+        let raw_state = decode_hex(raw_hex).ok_or_else(|| {
+            EconError::InvalidJson("strategy private state has invalid state_bytes hex".into())
+        })?;
+        Self::from_metadata_and_raw(value, raw_state)
+    }
+
+    pub(crate) fn from_metadata_and_raw(value: &Json, raw_state: Vec<u8>) -> Result<StrategyPrivateState> {
+        let declared_digest = Digest::parse_hex(value.str_field("state_digest")?)?;
+        let computed = Digest::of(&raw_state);
+        if declared_digest != computed {
+            return Err(EconError::InvalidInput(format!(
+                "strategy private state digest mismatch: declared {}, computed {}",
+                declared_digest.hex(),
+                computed.hex()
+            )));
+        }
+        Ok(StrategyPrivateState {
+            strategy_instance: value.str_field("strategy_instance")?.to_string(),
+            manifest_digest: Some(Digest::parse_hex(value.str_field("manifest_digest")?)?),
+            state_schema: value.str_field("state_schema")?.to_string(),
+            state_digest: declared_digest,
+            warmup_samples: value.int_field("warmup_samples")? as u64,
+            accepted_cursor: value.int_field("accepted_cursor")? as u64,
+            raw_state,
+        })
+    }
+
+    pub fn to_envelope_json(&self) -> Json {
+        self.to_metadata_json().set("state_bytes", Json::str(encode_hex(&self.raw_state)))
+    }
+
+    pub(crate) fn to_metadata_json(&self) -> Json {
+        Json::object()
+            .set("schema", Json::str("myrmeon-worker-private-state/1"))
+            .set(
+                "strategy_instance",
+                Json::str(self.strategy_instance.clone()),
+            )
+            .set(
+                "manifest_digest",
+                match self.manifest_digest {
+                    Some(digest) => Json::str(digest.hex()),
+                    None => Json::Null,
+                },
+            )
+            .set("state_schema", Json::str(self.state_schema.clone()))
+            .set("state_digest", Json::str(self.state_digest.hex()))
+            .set("warmup_samples", Json::int(self.warmup_samples as i64))
+            .set("accepted_cursor", Json::int(self.accepted_cursor as i64))
+    }
+
+    /// Parse a legacy raw worker snapshot (`WorkerState::to_bytes` JSON). The state digest is
+    /// computed over the exact persisted bytes; manifest identity is `Unproven`.
+    pub fn from_worker_snapshot(
+        bytes: &[u8],
+        strategy_instance: &str,
+    ) -> Result<StrategyPrivateState> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| EconError::InvalidJson("worker snapshot is not UTF-8".into()))?;
+        let value = Json::parse(text)?;
+        Ok(StrategyPrivateState {
+            strategy_instance: strategy_instance.to_string(),
+            manifest_digest: None,
+            state_schema: value.str_field("schema")?.to_string(),
+            state_digest: Digest::of(bytes),
+            warmup_samples: value.int_field("samples")? as u64,
+            accepted_cursor: value.int_field("accepted_cursor")? as u64,
+            raw_state: bytes.to_vec(),
+        })
+    }
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let high = (bytes[index] as char).to_digit(16)?;
+        let low = (bytes[index + 1] as char).to_digit(16)?;
+        out.push(((high << 4) | low) as u8);
+        index += 2;
+    }
+    Some(out)
+}
+
+/// What the recovery driver found on disk for the strategy private state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistedStrategyState {
+    Present(StrategyPrivateState),
+    /// No state file exists (or the state store was erased).
+    Missing,
+    /// A state file exists but is unreadable/does not verify.
+    Unreadable { reason: String },
+}
+
+/// All inputs of the private-state restore decision. The Economic Core cursor is supplied by
+/// the economic restore (not inferred from the worker snapshot).
+#[derive(Debug, Clone)]
+pub struct StrategyStateInput {
+    pub strategy_instance: String,
+    pub installed_manifest_digest: Digest,
+    pub expected_state_schema: String,
+    pub persisted: PersistedStrategyState,
+    pub core_accepted_decision_cursor: CoreAcceptedDecisionCursor,
+    /// Explicit operator/architecture approval for rebuilding a missing or non-equivalent
+    /// private state. `None` means only a fully proven EQUIVALENT_RESTORE is acceptable.
+    pub approved_reinitialization: Option<String>,
+}
+
+/// The private-state restore decision with its separate warmup/cursor dispositions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategyStateDecision {
+    pub mode: StrategyStateMode,
+    pub reason: String,
+    pub manifest_identity: ManifestIdentity,
+    pub warmup: WarmupDisposition,
+    pub cursor: CursorDisposition,
+    /// `Some` only for EQUIVALENT_RESTORE: the verified document to hand to the worker.
+    pub restored_state: Option<StrategyPrivateState>,
+    /// Approval reference actually used (APPROVED_REINITIALIZATION only).
+    pub approval_ref: Option<String>,
+    /// What the caller must send/show for an approved reinitialization.
+    pub required_approval_ref: Option<String>,
+}
+
+impl StrategyStateDecision {
+    pub fn is_equivalent(&self) -> bool {
+        self.mode == StrategyStateMode::EquivalentRestore
+    }
+
+    pub fn is_approved_reinitialization(&self) -> bool {
+        self.mode == StrategyStateMode::ApprovedReinitialization
+    }
+
+    pub fn is_unrecoverable(&self) -> bool {
+        self.mode == StrategyStateMode::Unrecoverable
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("mode", Json::str(self.mode.as_str()))
+            .set("reason", Json::str(self.reason.clone()))
+            .set(
+                "manifest_identity",
+                match self.manifest_identity {
+                    ManifestIdentity::Proven => Json::str("PROVEN"),
+                    ManifestIdentity::Unproven => Json::str("UNPROVEN"),
+                    ManifestIdentity::Mismatch { persisted, installed } => Json::object()
+                        .set("status", Json::str("MISMATCH"))
+                        .set("persisted", Json::str(persisted.hex()))
+                        .set("installed", Json::str(installed.hex())),
+                },
+            )
+            .set("warmup", Json::str(self.warmup.as_str()))
+            .set(
+                "warmup_samples",
+                Json::int(self.warmup.samples() as i64),
+            )
+            .set("cursor", Json::str(self.cursor.as_str()))
+            .set(
+                "cursor_values",
+                match self.cursor {
+                    CursorDisposition::Corresponded { cursor } => Json::object()
+                        .set("persisted", Json::int(cursor as i64))
+                        .set("core", Json::int(cursor as i64)),
+                    CursorDisposition::ResetForApprovedReinitialization { persisted, core } => {
+                        Json::object()
+                            .set(
+                                "persisted",
+                                match persisted {
+                                    Some(value) => Json::int(value as i64),
+                                    None => Json::Null,
+                                },
+                            )
+                            .set("core", Json::int(core as i64))
+                    }
+                    CursorDisposition::Mismatch { persisted, core } => Json::object()
+                        .set("persisted", Json::int(persisted as i64))
+                        .set("core", Json::int(core as i64)),
+                    CursorDisposition::Missing => Json::Null,
+                },
+            )
+            .set(
+                "approval_ref",
+                match &self.approval_ref {
+                    Some(value) => Json::str(value.clone()),
+                    None => Json::Null,
+                },
+            )
+            .set(
+                "state_digest",
+                match &self.restored_state {
+                    Some(state) => Json::str(state.state_digest.hex()),
+                    None => Json::Null,
+                },
+            )
+    }
+}
+
+fn approved_reinitialization(
+    input: &StrategyStateInput,
+    reason: &str,
+    manifest_identity: ManifestIdentity,
+    previous_samples: u64,
+    persisted_cursor: Option<u64>,
+) -> StrategyStateDecision {
+    let approval_ref = input
+        .approved_reinitialization
+        .clone()
+        .expect("approved_reinitialization requires an approval reference");
+    StrategyStateDecision {
+        mode: StrategyStateMode::ApprovedReinitialization,
+        reason: format!("{reason}_APPROVED_REINITIALIZATION"),
+        manifest_identity,
+        warmup: WarmupDisposition::ResetForApprovedReinitialization {
+            previous_samples,
+        },
+        cursor: CursorDisposition::ResetForApprovedReinitialization {
+            persisted: persisted_cursor,
+            core: input.core_accepted_decision_cursor.value(),
+        },
+        restored_state: None,
+        approval_ref: Some(approval_ref),
+        required_approval_ref: None,
+    }
+}
+
+fn unrecoverable(
+    reason: &str,
+    manifest_identity: ManifestIdentity,
+    previous_samples: u64,
+    cursor: CursorDisposition,
+) -> StrategyStateDecision {
+    StrategyStateDecision {
+        mode: StrategyStateMode::Unrecoverable,
+        reason: reason.to_string(),
+        manifest_identity,
+        warmup: WarmupDisposition::Blocked { previous_samples },
+        cursor,
+        restored_state: None,
+        approval_ref: None,
+        required_approval_ref: Some("strategy-private-state-reinitialization".into()),
+    }
+}
+
+/// Classify a persisted strategy private state into exactly one of the three restore modes.
+///
+/// There is deliberately no "default to a fresh state" branch: a missing, unreadable,
+/// manifest-mismatched or cursor-mismatched state is UNRECOVERABLE unless the caller supplies
+/// an explicit reinitialization approval, in which case the warmup reset and the cursor reset
+/// are recorded as such (the cursor becomes the Core accepted cursor, never a silent 0).
+pub fn classify_strategy_state(input: &StrategyStateInput) -> StrategyStateDecision {
+    let core_cursor = input.core_accepted_decision_cursor;
+    let approved = input.approved_reinitialization.is_some();
+    let persisted = match &input.persisted {
+        PersistedStrategyState::Present(state) => state,
+        PersistedStrategyState::Missing => {
+            return if approved {
+                approved_reinitialization(
+                    input,
+                    "MISSING_STRATEGY_PRIVATE_STATE",
+                    ManifestIdentity::Unproven,
+                    0,
+                    None,
+                )
+            } else {
+                unrecoverable(
+                    "MISSING_STRATEGY_PRIVATE_STATE",
+                    ManifestIdentity::Unproven,
+                    0,
+                    CursorDisposition::Missing,
+                )
+            };
+        }
+        PersistedStrategyState::Unreadable { reason: _ } => {
+            return if approved {
+                approved_reinitialization(
+                    input,
+                    "STRATEGY_PRIVATE_STATE_UNREADABLE",
+                    ManifestIdentity::Unproven,
+                    0,
+                    None,
+                )
+            } else {
+                unrecoverable(
+                    "STRATEGY_PRIVATE_STATE_UNREADABLE",
+                    ManifestIdentity::Unproven,
+                    0,
+                    CursorDisposition::Missing,
+                )
+            };
+        }
+    };
+    // Identity first: a state from another strategy/manifest/schema cannot be interpreted.
+    if persisted.strategy_instance != input.strategy_instance {
+        return if approved {
+            approved_reinitialization(
+                input,
+                "STRATEGY_INSTANCE_MISMATCH",
+                ManifestIdentity::Unproven,
+                persisted.warmup_samples,
+                Some(persisted.accepted_cursor),
+            )
+        } else {
+            unrecoverable(
+                "STRATEGY_INSTANCE_MISMATCH",
+                ManifestIdentity::Unproven,
+                persisted.warmup_samples,
+                CursorDisposition::Mismatch {
+                    persisted: persisted.accepted_cursor,
+                    core: core_cursor.value(),
+                },
+            )
+        };
+    }
+    let manifest_identity = match persisted.manifest_digest {
+        Some(persisted_digest) if persisted_digest == input.installed_manifest_digest => {
+            ManifestIdentity::Proven
+        }
+        Some(persisted_digest) => {
+            let manifest_identity = ManifestIdentity::Mismatch {
+                persisted: persisted_digest,
+                installed: input.installed_manifest_digest,
+            };
+            return if approved {
+                approved_reinitialization(
+                    input,
+                    "STRATEGY_MANIFEST_MISMATCH",
+                    manifest_identity,
+                    persisted.warmup_samples,
+                    Some(persisted.accepted_cursor),
+                )
+            } else {
+                unrecoverable(
+                    "STRATEGY_MANIFEST_MISMATCH",
+                    manifest_identity,
+                    persisted.warmup_samples,
+                    CursorDisposition::Mismatch {
+                        persisted: persisted.accepted_cursor,
+                        core: core_cursor.value(),
+                    },
+                )
+            };
+        }
+        None => ManifestIdentity::Unproven,
+    };
+    if manifest_identity == ManifestIdentity::Unproven {
+        return if approved {
+            approved_reinitialization(
+                input,
+                "STRATEGY_MANIFEST_IDENTITY_UNPROVEN",
+                manifest_identity,
+                persisted.warmup_samples,
+                Some(persisted.accepted_cursor),
+            )
+        } else {
+            unrecoverable(
+                "STRATEGY_MANIFEST_IDENTITY_UNPROVEN",
+                manifest_identity,
+                persisted.warmup_samples,
+                CursorDisposition::Mismatch {
+                    persisted: persisted.accepted_cursor,
+                    core: core_cursor.value(),
+                },
+            )
+        };
+    }
+    if persisted.state_schema != input.expected_state_schema {
+        return if approved {
+            approved_reinitialization(
+                input,
+                "STRATEGY_STATE_SCHEMA_MISMATCH",
+                manifest_identity,
+                persisted.warmup_samples,
+                Some(persisted.accepted_cursor),
+            )
+        } else {
+            unrecoverable(
+                "STRATEGY_STATE_SCHEMA_MISMATCH",
+                manifest_identity,
+                persisted.warmup_samples,
+                CursorDisposition::Mismatch {
+                    persisted: persisted.accepted_cursor,
+                    core: core_cursor.value(),
+                },
+            )
+        };
+    }
+    // CoreAcceptedDecisionCursor correspondence: strict equality, no re-processing and no
+    // skipped decisions. A non-equivalent cursor needs an explicit approved reinitialization.
+    if persisted.accepted_cursor != core_cursor.value() {
+        let cursor = CursorDisposition::Mismatch {
+            persisted: persisted.accepted_cursor,
+            core: core_cursor.value(),
+        };
+        return if approved {
+            approved_reinitialization(
+                input,
+                "CORE_ACCEPTED_DECISION_CURSOR_MISMATCH",
+                manifest_identity,
+                persisted.warmup_samples,
+                Some(persisted.accepted_cursor),
+            )
+        } else {
+            unrecoverable(
+                "CORE_ACCEPTED_DECISION_CURSOR_MISMATCH",
+                manifest_identity,
+                persisted.warmup_samples,
+                cursor,
+            )
+        };
+    }
+    StrategyStateDecision {
+        mode: StrategyStateMode::EquivalentRestore,
+        reason: "PRIVATE_STATE_EQUIVALENT_AT_CORE_ACCEPTED_DECISION_CURSOR".into(),
+        manifest_identity,
+        warmup: WarmupDisposition::Preserved {
+            samples: persisted.warmup_samples,
+        },
+        cursor: CursorDisposition::Corresponded {
+            cursor: persisted.accepted_cursor,
+        },
+        restored_state: Some(persisted.clone()),
+        approval_ref: None,
+        required_approval_ref: None,
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// Separate recovery proofs
+// -----------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofStatus {
+    Verified,
+    Blocked,
+}
+
+impl ProofStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProofStatus::Verified => "VERIFIED",
+            ProofStatus::Blocked => "BLOCKED",
+        }
+    }
+}
+
+/// One independent proof. Recovery never claims one proof from another: the economic state,
+/// the sending authority, the strategy private state and the market-source continuity are
+/// checked by different owners and reported separately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryProof {
+    pub proof: &'static str,
+    pub status: ProofStatus,
+    pub reason: String,
+}
+
+impl RecoveryProof {
+    fn verified(proof: &'static str, reason: impl Into<String>) -> RecoveryProof {
+        RecoveryProof {
+            proof,
+            status: ProofStatus::Verified,
+            reason: reason.into(),
+        }
+    }
+
+    fn blocked(proof: &'static str, reason: impl Into<String>) -> RecoveryProof {
+        RecoveryProof {
+            proof,
+            status: ProofStatus::Blocked,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Caller-observed sending-authority state. The economic restore must not infer it.
+#[derive(Debug, Clone, Default)]
+pub struct SendingAuthorityEvidence {
+    pub previous_generation_revoked: bool,
+    pub durable_stop_checked: bool,
+    pub control_intact: bool,
+    pub unresolved_unknown_orders: usize,
+}
+
+/// Caller-observed market-source continuity. Separate from the economic recovery.
+#[derive(Debug, Clone, Default)]
+pub struct MarketSourceEvidence {
+    pub reader_session_proved: bool,
+    pub source_generation_continuous: bool,
+    pub gap: bool,
+}
+
+/// The four independent proofs a restarted service reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryProofs {
+    pub economic_state: RecoveryProof,
+    pub sending_authority: RecoveryProof,
+    pub strategy_state: RecoveryProof,
+    pub market_source_continuity: RecoveryProof,
+    /// True when the fully proven strategy state is byte-equivalent (not a reinit).
+    pub strategy_equivalent: bool,
+}
+
+impl RecoveryProofs {
+    /// Economic responsibility can be reconstructed and new risk accounting is safe.
+    pub fn economic_ready(&self) -> bool {
+        self.economic_state.status == ProofStatus::Verified
+    }
+
+    /// Strategy decisions may be produced again (equivalent or explicitly approved reinit).
+    pub fn strategy_ready(&self) -> bool {
+        self.strategy_state.status == ProofStatus::Verified
+    }
+
+    /// New sending authority may be installed only when all of economic state, sending
+    /// authority and strategy state are independently verified.
+    pub fn trading_allowed(&self) -> bool {
+        self.economic_ready() && self.strategy_ready()
+            && self.sending_authority.status == ProofStatus::Verified
+    }
+
+    /// Automatic ordinary-restart activation additionally requires proven market-source
+    /// continuity: the strategy must be able to consume a trusted new market frontier.
+    pub fn auto_activation_allowed(&self) -> bool {
+        self.trading_allowed() && self.market_source_continuity.status == ProofStatus::Verified
+    }
+
+    pub fn blockers(&self) -> Vec<String> {
+        let mut blockers = Vec::new();
+        for proof in [
+            &self.economic_state,
+            &self.sending_authority,
+            &self.strategy_state,
+            &self.market_source_continuity,
+        ] {
+            if proof.status == ProofStatus::Blocked {
+                blockers.push(format!("{}:{}", proof.proof, proof.reason));
+            }
+        }
+        blockers
+    }
+
+    pub fn to_json(&self) -> Json {
+        let proof_json = |proof: &RecoveryProof| {
+            Json::object()
+                .set("status", Json::str(proof.status.as_str()))
+                .set("reason", Json::str(proof.reason.clone()))
+        };
+        Json::object()
+            .set("economic_state", proof_json(&self.economic_state))
+            .set("sending_authority", proof_json(&self.sending_authority))
+            .set("strategy_state", proof_json(&self.strategy_state))
+            .set(
+                "market_source_continuity",
+                proof_json(&self.market_source_continuity),
+            )
+            .set("strategy_equivalent", Json::Bool(self.strategy_equivalent))
+            .set("economic_ready", Json::Bool(self.economic_ready()))
+            .set("strategy_ready", Json::Bool(self.strategy_ready()))
+            .set("trading_allowed", Json::Bool(self.trading_allowed()))
+            .set(
+                "auto_activation_allowed",
+                Json::Bool(self.auto_activation_allowed()),
+            )
+            .set(
+                "blockers",
+                Json::array(
+                    self.blockers()
+                        .into_iter()
+                        .map(Json::str)
+                        .collect(),
+                ),
+            )
+    }
+}
+
+/// Assemble the four independent proofs from the economic restore outcome, the classified
+/// strategy private state and the caller-observed sending-authority/market evidence.
+pub fn assemble_recovery_proofs(
+    economic: &RecoveryOutcome,
+    strategy: &StrategyStateDecision,
+    sending: &SendingAuthorityEvidence,
+    market: &MarketSourceEvidence,
+) -> RecoveryProofs {
+    let economic_state = if economic.restore_complete {
+        RecoveryProof::verified("economic_state", economic.reason.clone())
+    } else {
+        RecoveryProof::blocked("economic_state", economic.reason.clone())
+    };
+    let strategy_state = match strategy.mode {
+        StrategyStateMode::EquivalentRestore => {
+            RecoveryProof::verified("strategy_state", strategy.reason.clone())
+        }
+        StrategyStateMode::ApprovedReinitialization => RecoveryProof::verified(
+            "strategy_state",
+            format!(
+                "{} approval={}",
+                strategy.reason,
+                strategy.approval_ref.clone().unwrap_or_default()
+            ),
+        ),
+        StrategyStateMode::Unrecoverable => {
+            RecoveryProof::blocked("strategy_state", strategy.reason.clone())
+        }
+    };
+    let sending_authority = if sending.previous_generation_revoked
+        && sending.durable_stop_checked
+        && sending.control_intact
+        && sending.unresolved_unknown_orders == 0
+    {
+        RecoveryProof::verified(
+            "sending_authority",
+            "old sending generation revoked, durable STOP checked, control intact, no unresolved UNKNOWN orders",
+        )
+    } else {
+        RecoveryProof::blocked(
+            "sending_authority",
+            format!(
+                "previous_generation_revoked={} durable_stop_checked={} control_intact={} unresolved_unknown_orders={}",
+                sending.previous_generation_revoked,
+                sending.durable_stop_checked,
+                sending.control_intact,
+                sending.unresolved_unknown_orders
+            ),
+        )
+    };
+    let market_source_continuity = if market.reader_session_proved
+        && market.source_generation_continuous
+        && !market.gap
+    {
+        RecoveryProof::verified(
+            "market_source_continuity",
+            "trusted reader session and continuous source generation",
+        )
+    } else {
+        RecoveryProof::blocked(
+            "market_source_continuity",
+            format!(
+                "reader_session_proved={} source_generation_continuous={} gap={}",
+                market.reader_session_proved, market.source_generation_continuous, market.gap
+            ),
+        )
+    };
+    RecoveryProofs {
+        economic_state,
+        sending_authority,
+        strategy_state,
+        market_source_continuity,
+        strategy_equivalent: strategy.mode == StrategyStateMode::EquivalentRestore,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use myrmeon_core::event::{
+        Action, ApprovedOrderRef, DecisionProposal, DomainEventType, VenueReport, VenueReportKind,
+    };
+    use myrmeon_core::fixed::Bps;
+    use myrmeon_core::ids::{
+        AccountId, AssetId, ChannelId, DecisionKey, DecisionSlot, InstrumentId, LogicalOrderId,
+        LogicalRunId, Mode, Product, RiskDomainId, ScopeId, StrategyId, TriggerKey, VenueId,
+    };
+    use myrmeon_core::risk::{CapitalAuthorization, RiskLimits};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const DOMAIN: &str = "recovery-risk-test";
+
+    fn test_timeline() -> TimelineId {
+        TimelineId::new("tl-recovery-test").unwrap()
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "myrmeon-recovery-{}-{}-{}",
+                std::process::id(),
+                name,
+                nanos
+            ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn issue_event(
+        sequence: u64,
+        epoch: u64,
+        event_type: DomainEventType,
+        payload: Json,
+        order_ref: Option<LogicalOrderId>,
+    ) -> DomainEvent {
+        DomainEvent::issue(
+            RiskDomainId::new(DOMAIN).unwrap(),
+            epoch,
+            sequence,
+            event_type,
+            payload,
+            order_ref,
+            None,
+            None,
+            None,
+            LogicalRunId::new("run-recovery-test").unwrap(),
+            1,
+            sequence,
+            Vec::new(),
+            LogicalTime::new(test_timeline(), sequence as i64 * 1_000),
+            MonoTime::new("boot-test", sequence as i64 * 1_000),
+            "recovery-test",
+        )
+    }
+
+    fn order_installed(sequence: u64, epoch: u64, client: &str, order_byte: u8) -> DomainEvent {
+        issue_event(
+            sequence,
+            epoch,
+            DomainEventType::OrderInstalled,
+            Json::object().set("client_order_id", Json::str(client)),
+            Some(LogicalOrderId(Digest::from_bytes([order_byte; 32]))),
+        )
+    }
+
+    fn fill_applied(
+        sequence: u64,
+        epoch: u64,
+        client: &str,
+        native_trade_id: &str,
+        order_byte: u8,
+    ) -> DomainEvent {
+        issue_event(
+            sequence,
+            epoch,
+            DomainEventType::FillApplied,
+            Json::object()
+                .set("client_order_id", Json::str(client))
+                .set("native_trade_id", Json::str(native_trade_id)),
+            Some(LogicalOrderId(Digest::from_bytes([order_byte; 32]))),
+        )
+    }
+
+    fn captured_prefix() -> Vec<DurableEpoch> {
+        let events = vec![
+            issue_event(
+                1,
+                1,
+                DomainEventType::DecisionAccepted,
+                Json::object().set("decision_key", Json::str("dk-1")),
+                None,
+            ),
+            order_installed(2, 1, "ns-1", 1),
+            fill_applied(3, 1, "ns-1", "simt1", 1),
+            issue_event(
+                4,
+                1,
+                DomainEventType::OrderTerminal,
+                Json::object().set("state", Json::str("FILLED")),
+                Some(LogicalOrderId(Digest::from_bytes([1; 32]))),
+            ),
+        ];
+        let durable_digest = events.last().unwrap().event_id;
+        vec![DurableEpoch {
+            epoch: 1,
+            durable_prefix: events.len() as u64,
+            durable_digest,
+            events,
+        }]
+    }
+
+    fn open_order_prefix(epoch: u64) -> DurableEpoch {
+        let events = vec![order_installed(1, epoch, "ns-open", 7)];
+        let durable_digest = events.last().unwrap().event_id;
+        DurableEpoch {
+            epoch,
+            durable_prefix: 1,
+            durable_digest,
+            events,
+        }
+    }
+
+    /// R02 captured durable stream: epoch 1 durably ends at absolute sequence 3, epoch 2
+    /// continues at 4 and ends at absolute sequence 6.
+    fn two_epoch_prefix() -> Vec<DurableEpoch> {
+        let epoch_one = vec![
+            issue_event(
+                1,
+                1,
+                DomainEventType::DecisionAccepted,
+                Json::object().set("decision_key", Json::str("dk-epoch-1")),
+                None,
+            ),
+            order_installed(2, 1, "ns-1", 1),
+            fill_applied(3, 1, "ns-1", "simt1", 1),
+        ];
+        let epoch_two = vec![
+            issue_event(
+                4,
+                2,
+                DomainEventType::OrderTerminal,
+                Json::object().set("state", Json::str("FILLED")),
+                Some(LogicalOrderId(Digest::from_bytes([1; 32]))),
+            ),
+            order_installed(5, 2, "ns-2", 2),
+            fill_applied(6, 2, "ns-2", "simt2", 2),
+        ];
+        let first_digest = epoch_one.last().unwrap().event_id;
+        let second_digest = epoch_two.last().unwrap().event_id;
+        vec![
+            DurableEpoch {
+                epoch: 1,
+                durable_prefix: 3,
+                durable_digest: first_digest,
+                events: epoch_one,
+            },
+            DurableEpoch {
+                epoch: 2,
+                durable_prefix: 6,
+                durable_digest: second_digest,
+                events: epoch_two,
+            },
+        ]
+    }
+
+    /// A third runtime generation continuing the same absolute stream at 7..8.
+    fn three_epoch_prefix() -> Vec<DurableEpoch> {
+        let mut epochs = two_epoch_prefix();
+        let epoch_three = vec![
+            issue_event(
+                7,
+                3,
+                DomainEventType::StopEffective,
+                Json::object().set("reason", Json::str("operator")),
+                None,
+            ),
+            issue_event(
+                8,
+                3,
+                DomainEventType::DecisionRejected,
+                Json::object().set("code", Json::str("STOP_EFFECTIVE")),
+                None,
+            ),
+        ];
+        let digest = epoch_three.last().unwrap().event_id;
+        epochs.push(DurableEpoch {
+            epoch: 3,
+            durable_prefix: 8,
+            durable_digest: digest,
+            events: epoch_three,
+        });
+        epochs
+    }
+
+    /// Mock kernel with the same *contract* as the Economic Core adapter: idempotent
+    /// replay keyed by sequence+event_id, deterministic semantic state and observed-fill
+    /// installation without fabricated orders.
+    #[derive(Default)]
+    struct MockKernel {
+        applied: BTreeMap<u64, Digest>,
+        all_orders: BTreeMap<String, LogicalOrderId>,
+        open_orders: BTreeSet<String>,
+        fills: BTreeSet<String>,
+        stopped: bool,
+        replay_calls: usize,
+    }
+
+    impl MockKernel {
+        fn digest(&self) -> Digest {
+            Digest::of_json(&self.semantic_state_json())
+        }
+    }
+
+    impl RecoveryKernel for MockKernel {
+        fn replay_event(&mut self, event: &DomainEvent) -> Result<()> {
+            self.replay_calls += 1;
+            if let Some(existing) = self.applied.get(&event.sequence) {
+                if existing == &event.event_id {
+                    return Ok(());
+                }
+                return Err(EconError::DuplicateConflict {
+                    key: format!("sequence {}", event.sequence),
+                });
+            }
+            match event.event_type {
+                DomainEventType::OrderInstalled => {
+                    let client = event.payload.str_field("client_order_id")?.to_string();
+                    let order_id = event.order_ref.ok_or_else(|| {
+                        EconError::InvalidInput("installed order without order_ref".into())
+                    })?;
+                    self.all_orders.insert(client.clone(), order_id);
+                    self.open_orders.insert(client);
+                }
+                DomainEventType::FillApplied => {
+                    let client = event.payload.str_field("client_order_id")?.to_string();
+                    let native_trade_id =
+                        event.payload.str_field("native_trade_id")?.to_string();
+                    self.fills.insert(native_trade_id);
+                    self.open_orders.remove(&client);
+                }
+                DomainEventType::OrderTerminal => {
+                    if let Some(order_id) = event.order_ref {
+                        let client = self
+                            .all_orders
+                            .iter()
+                            .find(|(_, order)| **order == order_id)
+                            .map(|(client, _)| client.clone());
+                        if let Some(client) = client {
+                            self.open_orders.remove(&client);
+                        }
+                    }
+                }
+                DomainEventType::StopEffective => self.stopped = true,
+                _ => {}
+            }
+            self.applied.insert(event.sequence, event.event_id);
+            Ok(())
+        }
+
+        fn semantic_state_json(&self) -> Json {
+            Json::object()
+                .set("applied", Json::int(self.applied.len() as i64))
+                .set(
+                    "last_sequence",
+                    Json::int(self.applied.keys().last().copied().unwrap_or(0) as i64),
+                )
+                .set(
+                    "fills",
+                    Json::array(
+                        self.fills
+                            .iter()
+                            .map(|fill| Json::str(fill.clone()))
+                            .collect(),
+                    ),
+                )
+                .set(
+                    "open_orders",
+                    Json::array(
+                        self.open_orders
+                            .iter()
+                            .map(|client| Json::str(client.clone()))
+                            .collect(),
+                    ),
+                )
+                .set("stopped", Json::Bool(self.stopped))
+        }
+
+        fn open_client_order_ids(&self) -> Vec<String> {
+            self.open_orders.iter().cloned().collect()
+        }
+
+        fn last_event_id(&self) -> Option<Digest> {
+            self.applied.values().last().copied()
+        }
+
+        fn current_sequence(&self) -> u64 {
+            self.applied.keys().last().copied().unwrap_or(0)
+        }
+
+        fn reconcile_observed(
+            &mut self,
+            observed: &ObservedVenueState,
+            _logical: &LogicalTime,
+            _mono: &MonoTime,
+        ) -> Result<ReconcileReport> {
+            let mut report = ReconcileReport {
+                can_send: false,
+                installed_fills: Vec::new(),
+                unresolved_fills: Vec::new(),
+                unknown_open_orders: Vec::new(),
+                unattributable_trades: Vec::new(),
+            };
+            for trade in &observed.trades {
+                if self.fills.contains(&trade.native_trade_id) {
+                    continue;
+                }
+                if self.all_orders.contains_key(&trade.client_order_id) {
+                    self.fills.insert(trade.native_trade_id.clone());
+                    self.open_orders.remove(&trade.client_order_id);
+                    report.installed_fills.push(trade.native_trade_id.clone());
+                } else {
+                    report
+                        .unattributable_trades
+                        .push(trade.native_trade_id.clone());
+                }
+            }
+            for client in &observed.open_client_order_ids {
+                if !self.open_orders.contains(client) {
+                    report.unknown_open_orders.push(client.clone());
+                }
+            }
+            report.can_send = !self.stopped
+                && report.unresolved_fills.is_empty()
+                && report.unknown_open_orders.is_empty()
+                && report.unattributable_trades.is_empty();
+            Ok(report)
+        }
+    }
+
+    fn write_tape(path: &Path, trades: &[(&str, &str)]) {
+        let mut log = DurableLog::open(path).expect("venue tape");
+        for (client_order_id, native_trade_id) in trades {
+            let payload = Json::object()
+                .set("client_order_id", Json::str(*client_order_id))
+                .set("venue_order_id", Json::str("simo-recovery"))
+                .set("native_trade_id", Json::str(*native_trade_id))
+                .set("side", Json::str("BUY"))
+                .set("qty", Json::str("1"))
+                .set("price", Json::str("100"))
+                .set("fee", Json::str("0.01"))
+                .set("at_ns", Json::int(1));
+            log.append(&payload, true).expect("tape append");
+        }
+    }
+
+    fn reconciliation_config(pg_port: u16, tape: Option<PathBuf>, boot_file: PathBuf) -> RecoveryConfig {
+        RecoveryConfig {
+            pg: PgConfig {
+                host: "127.0.0.1".into(),
+                port: pg_port,
+                user: "myrmeon_c".into(),
+                password: "myrmeon_c_test_pw".into(),
+                database: "myrmeon_c_test".into(),
+                application_name: "myrmeon-c-recovery-test".into(),
+                connect_timeout_ms: 500,
+            },
+            stream_id: format!("domain:{DOMAIN}"),
+            replay_through_epoch: None,
+            venue_tape: tape,
+            timeline: "tl-recovery-test".into(),
+            boot_file,
+            max_events: 10_000,
+        }
+    }
+
+    // ---- real Economic Core fixture (same opening state as the live kernel) -----
+
+    struct CoreFixture {
+        core: EconomicCore,
+        strategy: StrategyId,
+        timeline: TimelineId,
+        logical: LogicalTime,
+        mono: MonoTime,
+    }
+
+    fn core_fixture() -> CoreFixture {
+        let timeline = TimelineId::new("tl-core-recovery").unwrap();
+        let descriptor = myrmeon_core::core::descriptor_for(
+            "dom-sim",
+            "risk-sim",
+            Mode::Paper,
+            "sim",
+            "acct-sim",
+            "BTCUSDT",
+            Product::Spot,
+            &["BTC", "USDT"],
+        )
+        .unwrap();
+        let config = myrmeon_core::core::EconomicCoreConfig {
+            descriptor,
+            base: AssetId::new("BTC").unwrap(),
+            quote: AssetId::new("USDT").unwrap(),
+            fee_bps: Bps(10),
+            limits: RiskLimits {
+                max_order_notional: Cash::parse("10000").unwrap(),
+                min_order_notional: Cash::parse("1").unwrap(),
+                max_in_flight_notional: Cash::parse("20000").unwrap(),
+                max_open_orders: 8,
+                max_position_notional: Cash::ZERO,
+                price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+            },
+            capital: CapitalAuthorization::fixed(Cash::parse("10000").unwrap()),
+            client_namespace: "acct.run".into(),
+            logical_run: LogicalRunId::new("run-1").unwrap(),
+            next_client_ordinal: 1,
+            order_deadline_ns: 5_000_000_000,
+            risk_contract_version: "risk/1".into(),
+        };
+        let mut core = EconomicCore::new(config, timeline.clone()).unwrap();
+        core.install_balance(&AssetId::new("USDT").unwrap(), Cash::parse("10000").unwrap())
+            .unwrap();
+        core.install_balance(&AssetId::new("BTC").unwrap(), Cash::parse("5").unwrap())
+            .unwrap();
+        let strategy = StrategyId::new("s1").unwrap();
+        core.allocate(
+            &strategy,
+            &AssetId::new("USDT").unwrap(),
+            Cash::parse("6000").unwrap(),
+        )
+        .unwrap();
+        core.allocate_inventory(
+            &strategy,
+            &AssetId::new("BTC").unwrap(),
+            Cash::parse("1").unwrap(),
+            Cash::parse("100").unwrap(),
+        )
+        .unwrap();
+        CoreFixture {
+            core,
+            strategy,
+            timeline,
+            logical: LogicalTime::new(TimelineId::new("tl-core-recovery").unwrap(), 1000),
+            mono: MonoTime::new("boot-test", 1000),
+        }
+    }
+
+    fn core_proposal(
+        fixture: &CoreFixture,
+        slot: u32,
+        side: Side,
+        price: &str,
+        qty: &str,
+    ) -> myrmeon_core::event::DecisionProposal {
+        let trigger = TriggerKey {
+            mode: Mode::Paper,
+            logical_run: LogicalRunId::new("run-1").unwrap(),
+            scope: ScopeId::new("sim-BTCUSDT").unwrap(),
+            schedule_digest: Digest::of(b"schedule"),
+            channel: myrmeon_core::ids::ChannelId::new("trade").unwrap(),
+            canonical_occurrence_key: format!("trade:{slot}"),
+        };
+        let decision_key = DecisionKey {
+            strategy_id: fixture.strategy.clone(),
+            strategy_version: "1".into(),
+            trigger_digest: trigger.digest(),
+            predecessor_revision: 0,
+            decision_slot: DecisionSlot(slot),
+        };
+        let cut = myrmeon_core::core::cut_ref("sim-BTCUSDT", slot as u64 + 1, &fixture.timeline)
+            .unwrap();
+        myrmeon_core::core::proposal_for(
+            decision_key,
+            trigger,
+            cut,
+            fixture.strategy.clone(),
+            LogicalRunId::new("run-1").unwrap(),
+            1,
+            0,
+            vec![Action::PlaceIoc {
+                venue: VenueId::new("sim").unwrap(),
+                instrument: InstrumentId::new("BTCUSDT").unwrap(),
+                product: Product::Spot,
+                side,
+                price: Price::parse(price).unwrap(),
+                qty: Qty::parse(qty).unwrap(),
+            }],
+        )
+    }
+
+    fn core_fill_report(
+        fixture: &CoreFixture,
+        order_ref: &myrmeon_core::event::ApprovedOrderRef,
+        native_trade_id: &str,
+        kind: myrmeon_core::event::VenueReportKind,
+        qty: &str,
+        price: &str,
+        fee: &str,
+    ) -> myrmeon_core::event::VenueReport {
+        myrmeon_core::event::VenueReport {
+            gross_quote: None,
+            venue: VenueId::new("sim").unwrap(),
+            account: AccountId::new("acct-sim").unwrap(),
+            instrument: InstrumentId::new("BTCUSDT").unwrap(),
+            venue_order_id: format!("v-{native_trade_id}"),
+            client_order_id: order_ref.client_order_id.as_str().to_string(),
+            native_trade_id: Some(native_trade_id.to_string()),
+            kind,
+            qty: Qty::parse(qty).unwrap(),
+            price: Price::parse(price).unwrap(),
+            fee: Cash::parse(fee).unwrap(),
+            fee_asset: AssetId::new("USDT").unwrap(),
+            time: fixture.logical.clone(),
+            provenance: "sim".into(),
+        }
+    }
+
+    /// Build a live core session that produces a durable event set: order A is fully
+    /// filled and journaled; order B is installed but its fill was never made durable
+    /// before the simulated crash. Returns `(live digest, live state, captured events,
+    /// A client id, B client id)`.
+    fn live_core_session() -> (Digest, Json, Vec<DomainEvent>, String, String) {
+        let mut live = core_fixture();
+        // A: decision + install + fill + terminal.
+        let proposal_a = core_proposal(&live, 0, Side::Buy, "100", "2");
+        let receipt_a = live
+            .core
+            .admit(
+                &proposal_a,
+                &live.logical,
+                &live.mono,
+                Some(Price::parse("100").unwrap()),
+            )
+            .unwrap();
+        let order_a = receipt_a.order_refs[0].clone();
+        let client_a = order_a.client_order_id.as_str().to_string();
+        let fill_a = core_fill_report(
+            &live,
+            &order_a,
+            "simt-a",
+            VenueReportKind::Filled,
+            "2",
+            "100",
+            "0.2",
+        );
+        live.core
+            .apply_report(&fill_a, &live.logical, &live.mono)
+            .unwrap();
+        // B: decision + install, no durable fill before the crash.
+        let proposal_b = core_proposal(&live, 1, Side::Buy, "100", "1");
+        let receipt_b = live
+            .core
+            .admit(
+                &proposal_b,
+                &live.logical,
+                &live.mono,
+                Some(Price::parse("100").unwrap()),
+            )
+            .unwrap();
+        let client_b = receipt_b.order_refs[0].client_order_id.as_str().to_string();
+        let events = live.core.drain_events();
+        let live_digest = live.core.semantic_digest();
+        (live_digest, live.core.to_state_json(), events, client_a, client_b)
+    }
+
+    /// R02 live session spanning two runtime epochs of ONE logical economic stream:
+    /// - epoch 1 durably ends at absolute sequence 4 (A decision+install+fill+terminal),
+    /// - the service is restarted (recovery replays epoch 1 into a fresh core) and the
+    ///   runtime generation 2 continues at absolute sequence 5 (B decision+install).
+    ///
+    /// Returns `(live digest, live state, events 1..=6, epoch-one event count, A client
+    /// id, B client id)`. B is still open, so the venue tape can observe a fill the
+    /// journal never made durable.
+    fn live_core_two_epoch_session() -> (Digest, Json, Vec<DomainEvent>, usize, String, String) {
+        let mut live = core_fixture();
+        let proposal_a = core_proposal(&live, 0, Side::Buy, "100", "2");
+        let receipt_a = live
+            .core
+            .admit(
+                &proposal_a,
+                &live.logical,
+                &live.mono,
+                Some(Price::parse("100").unwrap()),
+            )
+            .unwrap();
+        let order_a = receipt_a.order_refs[0].clone();
+        let client_a = order_a.client_order_id.as_str().to_string();
+        let fill_a = core_fill_report(
+            &live,
+            &order_a,
+            "simt-a",
+            VenueReportKind::Filled,
+            "2",
+            "100",
+            "0.2",
+        );
+        live.core
+            .apply_report(&fill_a, &live.logical, &live.mono)
+            .unwrap();
+        let epoch_one_events = live.core.drain_events();
+        assert_eq!(epoch_one_events.len(), 4, "epoch 1 durable prefix is 4");
+        // Simulated restart: fresh opening state + recovery replay of epoch 1.
+        let mut restarted = core_fixture();
+        let epoch_one_digest = epoch_one_events.last().unwrap().event_id;
+        let recover = vec![DurableEpoch {
+            epoch: 1,
+            durable_prefix: 4,
+            durable_digest: epoch_one_digest,
+            events: epoch_one_events.clone(),
+        }];
+        let replay = replay_durable_epochs(&recover, &mut restarted.core).unwrap();
+        assert_eq!(replay.last_sequence, 4);
+        // Runtime generation 2 continues the same absolute stream at sequence 5.
+        restarted.core.set_stream_epoch(2);
+        let proposal_b = core_proposal(&restarted, 1, Side::Buy, "100", "1");
+        let receipt_b = restarted
+            .core
+            .admit(
+                &proposal_b,
+                &restarted.logical,
+                &restarted.mono,
+                Some(Price::parse("100").unwrap()),
+            )
+            .unwrap();
+        let client_b = receipt_b.order_refs[0].client_order_id.as_str().to_string();
+        let epoch_two_events = restarted.core.drain_events();
+        assert_eq!(epoch_two_events.len(), 2, "epoch 2 continues at 5..=6");
+        for event in &epoch_two_events {
+            assert_eq!(event.stream_epoch, 2);
+        }
+        assert_eq!(epoch_two_events[0].sequence, 5);
+        assert_eq!(epoch_two_events[1].sequence, 6);
+        let mut events = epoch_one_events;
+        events.extend(epoch_two_events);
+        let live_digest = restarted.core.semantic_digest();
+        (
+            live_digest,
+            restarted.core.to_state_json(),
+            events,
+            4,
+            client_a,
+            client_b,
+        )
+    }
+
+    fn two_epoch_captured(events: Vec<DomainEvent>, epoch_one_len: usize) -> Vec<DurableEpoch> {
+        let (epoch_one, epoch_two) = events.split_at(epoch_one_len);
+        let epoch_one = epoch_one.to_vec();
+        let epoch_two = epoch_two.to_vec();
+        let one_digest = epoch_one.last().unwrap().event_id;
+        let one_prefix = epoch_one.last().unwrap().sequence;
+        let two_digest = epoch_two.last().unwrap().event_id;
+        let two_prefix = epoch_two.last().unwrap().sequence;
+        vec![
+            DurableEpoch {
+                epoch: 1,
+                durable_prefix: one_prefix,
+                durable_digest: one_digest,
+                events: epoch_one,
+            },
+            DurableEpoch {
+                epoch: 2,
+                durable_prefix: two_prefix,
+                durable_digest: two_digest,
+                events: epoch_two,
+            },
+        ]
+    }
+
+    fn tape_payload(
+        client_order_id: &str,
+        native_trade_id: &str,
+        qty: &str,
+        price: &str,
+        fee: &str,
+    ) -> Json {
+        Json::object()
+            .set("client_order_id", Json::str(client_order_id))
+            .set("venue_order_id", Json::str(format!("v-{native_trade_id}")))
+            .set("native_trade_id", Json::str(native_trade_id))
+            .set("side", Json::str("BUY"))
+            .set("qty", Json::str(qty))
+            .set("price", Json::str(price))
+            .set("fee", Json::str(fee))
+            .set("at_ns", Json::int(1))
+    }
+
+    // ---- tests ----------------------------------------------------------------
+
+    #[test]
+    fn replay_of_captured_event_set_reproduces_pre_crash_semantic_digest() {
+        let epochs = captured_prefix();
+        // "Live" run: the same captured events were applied before the crash.
+        let mut live = MockKernel::default();
+        for epoch in &epochs {
+            for event in &epoch.events {
+                live.replay_event(event).unwrap();
+            }
+        }
+        let pre_crash_digest = live.digest();
+        // Recovery: verify + replay the captured durable prefix from scratch.
+        let mut recovered = MockKernel::default();
+        let outcome = replay_durable_epochs(&epochs, &mut recovered).unwrap();
+        assert_eq!(outcome.events, 4);
+        assert_eq!(outcome.skipped_events, 0);
+        assert_eq!(outcome.last_sequence, 4);
+        assert_eq!(outcome.replayed_epochs, vec![1]);
+        assert_eq!(outcome.last_event_id, epochs[0].durable_digest);
+        assert_eq!(outcome.semantic_digest, pre_crash_digest);
+        assert_eq!(recovered.digest(), pre_crash_digest);
+        assert_eq!(recovered.fills.len(), 1);
+        assert!(recovered.open_orders.is_empty());
+    }
+
+    #[test]
+    fn duplicate_events_are_idempotent() {
+        let epochs = captured_prefix();
+        let mut kernel = MockKernel::default();
+        let first = replay_durable_epochs(&epochs, &mut kernel).unwrap();
+        let state_after_first = kernel.digest();
+        let calls_after_first = kernel.replay_calls;
+        let second = replay_durable_epochs(&epochs, &mut kernel).unwrap();
+        assert_eq!(second.semantic_digest, first.semantic_digest);
+        assert_eq!(kernel.digest(), state_after_first);
+        assert_eq!(kernel.applied.len(), 4);
+        // The kernel is already on the durable prefix, so the identical prefix is skipped
+        // rather than re-offered: duplicates never double-apply.
+        assert_eq!(second.events, 0);
+        assert_eq!(second.skipped_events, 4);
+        assert_eq!(second.last_sequence, 4);
+        assert_eq!(kernel.replay_calls, calls_after_first);
+    }
+
+    #[test]
+    fn non_contiguous_durable_prefix_fails_closed() {
+        let mut kernel = MockKernel::default();
+        // Absolute sequence 1 is missing: a gap must never be treated as a valid prefix.
+        let events = vec![order_installed(2, 1, "ns-1", 1)];
+        let durable_digest = events.last().unwrap().event_id;
+        let epochs = vec![DurableEpoch {
+            epoch: 1,
+            durable_prefix: 2,
+            durable_digest,
+            events,
+        }];
+        let error = replay_durable_epochs(&epochs, &mut kernel).unwrap_err();
+        assert!(error.to_string().contains("contiguous"), "{error}");
+    }
+
+    #[test]
+    fn epoch_that_restarts_sequence_fails_closed() {
+        let mut kernel = MockKernel::default();
+        let epoch_one = open_order_prefix(1);
+        // A legacy un-restored restart reset the absolute sequence to 1; that is a conflict,
+        // not a new stream.
+        let restarted = order_installed(1, 2, "ns-open-2", 8);
+        let restarted_digest = restarted.event_id;
+        let epoch_two = DurableEpoch {
+            epoch: 2,
+            durable_prefix: 1,
+            durable_digest: restarted_digest,
+            events: vec![restarted],
+        };
+        let error = replay_durable_epochs(&[epoch_one, epoch_two], &mut kernel).unwrap_err();
+        assert!(error.to_string().contains("contiguous"), "{error}");
+    }
+
+    #[test]
+    fn absolute_epoch_sequences_replay_across_epochs() {
+        // R02: epoch 1 durably ends at 3, epoch 2 continues 4..6 as ONE absolute stream.
+        let epochs = two_epoch_prefix();
+        let mut live = MockKernel::default();
+        for epoch in &epochs {
+            for event in &epoch.events {
+                live.replay_event(event).unwrap();
+            }
+        }
+        let live_digest = live.digest();
+        let mut kernel = MockKernel::default();
+        let outcome = replay_durable_epochs(&epochs, &mut kernel).unwrap();
+        assert_eq!(outcome.replayed_epochs, vec![1, 2]);
+        assert_eq!(outcome.events, 6);
+        assert_eq!(outcome.skipped_events, 0);
+        assert_eq!(outcome.last_sequence, 6);
+        assert_eq!(outcome.last_event_id, epochs[1].durable_digest);
+        assert_eq!(outcome.semantic_digest, live_digest);
+        assert_eq!(kernel.digest(), live_digest);
+    }
+
+    #[test]
+    fn third_epoch_continues_absolute_sequence() {
+        let epochs = three_epoch_prefix();
+        let mut kernel = MockKernel::default();
+        let outcome = replay_durable_epochs(&epochs, &mut kernel).unwrap();
+        assert_eq!(outcome.replayed_epochs, vec![1, 2, 3]);
+        assert_eq!(outcome.events, 8);
+        assert_eq!(outcome.last_sequence, 8);
+        assert_eq!(outcome.last_event_id, epochs[2].durable_digest);
+        assert!(kernel.stopped, "replayed STOP_EFFECTIVE applied");
+    }
+
+    #[test]
+    fn replay_skips_events_already_applied() {
+        // A snapshot/partial restore may already be at absolute sequence 3: only 4..6 are
+        // replayed, and the result equals a kernel that replayed the whole 1..6 prefix.
+        let epochs = two_epoch_prefix();
+        let mut kernel = MockKernel::default();
+        for event in &epochs[0].events {
+            kernel.replay_event(event).unwrap();
+        }
+        let calls_before = kernel.replay_calls;
+        let outcome = replay_durable_epochs(&epochs, &mut kernel).unwrap();
+        assert_eq!(outcome.events, 3);
+        assert_eq!(outcome.skipped_events, 3);
+        assert_eq!(outcome.last_sequence, 6);
+        assert_eq!(kernel.replay_calls, calls_before + 3);
+        let mut live = MockKernel::default();
+        for epoch in &epochs {
+            for event in &epoch.events {
+                live.replay_event(event).unwrap();
+            }
+        }
+        assert_eq!(outcome.semantic_digest, live.digest());
+    }
+
+    #[test]
+    fn kernel_ahead_of_durable_prefix_fails_closed() {
+        let epochs = two_epoch_prefix();
+        let mut kernel = MockKernel::default();
+        for epoch in &epochs {
+            for event in &epoch.events {
+                kernel.replay_event(event).unwrap();
+            }
+        }
+        let extra = issue_event(
+            7,
+            3,
+            DomainEventType::StopEffective,
+            Json::object().set("reason", Json::str("local")),
+            None,
+        );
+        kernel.replay_event(&extra).unwrap();
+        let error = replay_durable_epochs(&epochs, &mut kernel).unwrap_err();
+        assert!(
+            error.to_string().contains("ahead") || error.to_string().contains("boundary"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pg_unavailable_keeps_durable_prefix_unchanged() {
+        let mut kernel = MockKernel::default();
+        let before = kernel.digest();
+        let dir = temp_dir("pg-unavailable");
+        // Port 1 has no PostgreSQL listener: the connect must fail before any event is
+        // offered to the kernel and without writing anything.
+        let config = reconciliation_config(1, None, dir.join("boot"));
+        let error = restore(&config, &mut kernel).unwrap_err();
+        assert!(error.to_string().contains("pg connect"), "{error}");
+        assert_eq!(kernel.replay_calls, 0);
+        assert_eq!(kernel.digest(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fresh_start_needs_no_restore() {
+        let mut kernel = MockKernel::default();
+        let dir = temp_dir("fresh");
+        let config = reconciliation_config(1, None, dir.join("boot"));
+        let outcome = restore_economic_state(&config, &mut kernel, 1).unwrap();
+        assert!(outcome.restore_complete);
+        assert_eq!(outcome.reason, "FRESH_START_NO_RESTORE_REQUIRED");
+        assert_eq!(kernel.replay_calls, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn venue_tape_installs_missing_native_fill_and_completes() {
+        let dir = temp_dir("tape-install");
+        let tape = dir.join("venue-tape.jsonl");
+        write_tape(&tape, &[("ns-open", "simt-recovery-1")]);
+        let mut kernel = MockKernel::default();
+        replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
+        assert_eq!(kernel.open_client_order_ids(), vec!["ns-open".to_string()]);
+        let outcome =
+            reconcile_venue_tape(&mut kernel, &tape, &test_timeline(), "boot-test", 1_000, 0)
+                .unwrap();
+        assert!(outcome.attempted);
+        assert_eq!(outcome.tape_records, 1);
+        assert_eq!(outcome.installed_fills, vec!["simt-recovery-1".to_string()]);
+        assert!(outcome.unresolved_fills.is_empty());
+        assert!(outcome.unknown_open_orders.is_empty());
+        assert!(outcome.unattributable_trades.is_empty());
+        assert!(outcome.complete);
+        assert!(kernel.open_client_order_ids().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unattributable_trade_blocks_restore_gate() {
+        let dir = temp_dir("tape-unattributable");
+        let tape = dir.join("venue-tape.jsonl");
+        // No replayed order knows this client id: the trade is a real external fact that
+        // cannot be attributed, so completion must stay false.
+        write_tape(&tape, &[("ghost-client-1", "simt-ghost")]);
+        let mut kernel = MockKernel::default();
+        replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
+        let outcome =
+            reconcile_venue_tape(&mut kernel, &tape, &test_timeline(), "boot-test", 1_000, 0)
+                .unwrap();
+        assert_eq!(
+            outcome.unattributable_trades,
+            vec!["simt-ghost".to_string()]
+        );
+        assert!(!outcome.complete);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_order_without_venue_fact_blocks_restore_gate() {
+        let dir = temp_dir("tape-open-unknown");
+        let tape = dir.join("venue-tape.jsonl");
+        write_tape(&tape, &[]);
+        let mut kernel = MockKernel::default();
+        replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
+        let outcome =
+            reconcile_venue_tape(&mut kernel, &tape, &test_timeline(), "boot-test", 1_000, 0)
+                .unwrap();
+        assert_eq!(
+            outcome.unknown_open_orders,
+            vec!["ns-open".to_string()]
+        );
+        assert!(!outcome.complete);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_venue_tape_is_not_an_empty_observation() {
+        let dir = temp_dir("tape-missing");
+        let error = read_venue_tape(&dir.join("does-not-exist.jsonl")).unwrap_err();
+        assert!(error.to_string().contains("venue trade tape"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tape_digest_chain_is_verified() {
+        let dir = temp_dir("tape-tamper");
+        let tape = dir.join("venue-tape.jsonl");
+        write_tape(&tape, &[("ns-open", "simt-1")]);
+        let text = std::fs::read_to_string(&tape).unwrap();
+        std::fs::write(&tape, text.replace("\"BUY\"", "\"SELL\"")).unwrap();
+        assert!(read_venue_tape(&tape).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- real Economic Core replay tests ---------------------------------------
+
+    fn captured_core_epochs(events: Vec<DomainEvent>) -> Vec<DurableEpoch> {
+        let durable_digest = events.last().unwrap().event_id;
+        vec![DurableEpoch {
+            epoch: 1,
+            durable_prefix: events.len() as u64,
+            durable_digest,
+            events,
+        }]
+    }
+
+    #[test]
+    fn economic_core_replay_reproduces_live_semantic_digest() {
+        let (pre_crash_digest, pre_crash_state, events, _, _) = live_core_session();
+        let captured_len = events.len();
+        // The Trading Service installs its static opening state (balances/allocations/
+        // inventory) before recovery; replay then applies the durable prefix on top.
+        let mut recovered = core_fixture();
+        let epochs = captured_core_epochs(events);
+        let outcome = replay_durable_epochs(&epochs, &mut recovered.core).unwrap();
+        assert_eq!(outcome.events, captured_len);
+        assert_eq!(outcome.last_sequence, captured_len as u64);
+        assert_eq!(outcome.semantic_digest, pre_crash_digest);
+        assert_eq!(recovered.core.semantic_digest(), pre_crash_digest);
+        // The full canonical core state is identical, not only its semantic digest.
+        assert_eq!(recovered.core.to_state_json(), pre_crash_state);
+        // Duplicate replay of the identical captured set is idempotent in the real kernel.
+        let again = replay_durable_epochs(&epochs, &mut recovered.core).unwrap();
+        assert_eq!(again.semantic_digest, pre_crash_digest);
+        assert_eq!(recovered.core.semantic_digest(), pre_crash_digest);
+        assert_eq!(
+            recovered.core.last_event_id(),
+            Some(epochs[0].durable_digest)
+        );
+    }
+
+    #[test]
+    fn economic_core_two_epoch_replay_reproduces_live_semantic_digest() {
+        // R02: one absolute economic stream across two runtime generations; epoch 1 is
+        // durable through sequence 4 and epoch 2 continues at 5..=6.
+        let (live_digest, live_state, events, epoch_one_len, _, _) =
+            live_core_two_epoch_session();
+        assert_eq!(events.len(), 6);
+        let epochs = two_epoch_captured(events, epoch_one_len);
+        assert_eq!(epochs[0].durable_prefix, 4);
+        assert_eq!(epochs[1].durable_prefix, 6);
+        let mut recovered = core_fixture();
+        let outcome = replay_durable_epochs(&epochs, &mut recovered.core).unwrap();
+        assert_eq!(outcome.replayed_epochs, vec![1, 2]);
+        assert_eq!(outcome.events, 6);
+        assert_eq!(outcome.skipped_events, 0);
+        assert_eq!(outcome.last_sequence, 6);
+        assert_eq!(outcome.last_event_id, epochs[1].durable_digest);
+        assert_eq!(outcome.semantic_digest, live_digest);
+        assert_eq!(recovered.core.semantic_digest(), live_digest);
+        assert_eq!(recovered.core.to_state_json(), live_state);
+        // A partial restore that already replayed epoch 1 skips it and replays only 5..=6
+        // to the same final state.
+        let mut partial = core_fixture();
+        let first = replay_durable_epochs(&epochs[..1], &mut partial.core).unwrap();
+        assert_eq!(first.last_sequence, 4);
+        let resumed = replay_durable_epochs(&epochs, &mut partial.core).unwrap();
+        assert_eq!(resumed.skipped_events, 4);
+        assert_eq!(resumed.events, 2);
+        assert_eq!(resumed.semantic_digest, live_digest);
+    }
+
+    #[test]
+    fn economic_core_venue_tape_installs_missing_fill_and_keeps_gate_closed_on_unknowns() {
+        let (live_digest, _, events, _, client_b) = live_core_session();
+        let epochs = captured_core_epochs(events);
+        let timeline = TimelineId::new("tl-core-recovery").unwrap();
+        // 1. Pure replay reproduces the pre-crash state: order B still open.
+        let mut recovered = core_fixture();
+        let replay = replay_durable_epochs(&epochs, &mut recovered.core).unwrap();
+        assert_eq!(replay.semantic_digest, live_digest);
+        assert!(!recovered.core.open_client_order_ids().is_empty());
+        // 2. The independent tape observes order B's fill, which was never journaled.
+        let dir = temp_dir("core-tape-install");
+        let tape = dir.join("venue-tape.jsonl");
+        {
+            let mut log = DurableLog::open(&tape).unwrap();
+            log.append(&tape_payload(&client_b, "simt-b", "1", "100", "0.1"), true)
+                .unwrap();
+        }
+        let outcome = reconcile_venue_tape(
+            &mut recovered.core,
+            &tape,
+            &timeline,
+            "boot-test",
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(outcome.installed_fills, vec!["simt-b".to_string()]);
+        assert!(outcome.unknown_open_orders.is_empty(), "{outcome:?}");
+        assert!(outcome.unresolved_fills.is_empty(), "{outcome:?}");
+        assert!(outcome.complete);
+        assert!(recovered.core.open_client_order_ids().is_empty());
+        assert_ne!(recovered.core.semantic_digest(), live_digest);
+        // 3. A second observation that would overfill the same order stays unresolved and
+        //    keeps the restore gate closed.
+        let dir2 = temp_dir("core-tape-overfill");
+        let tape2 = dir2.join("venue-tape.jsonl");
+        {
+            let mut log = DurableLog::open(&tape2).unwrap();
+            log.append(&tape_payload(&client_b, "simt-b", "1", "100", "0.1"), true)
+                .unwrap();
+            log.append(
+                &tape_payload(&client_b, "simt-overflow", "1", "100", "0.1"),
+                true,
+            )
+            .unwrap();
+        }
+        let mut recovered2 = core_fixture();
+        replay_durable_epochs(&epochs, &mut recovered2.core).unwrap();
+        let outcome2 = reconcile_venue_tape(
+            &mut recovered2.core,
+            &tape2,
+            &timeline,
+            "boot-test",
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(outcome2.installed_fills, vec!["simt-b".to_string()]);
+        assert_eq!(
+            outcome2.unresolved_fills,
+            vec!["simt-overflow".to_string()]
+        );
+        assert!(!outcome2.complete, "overfill must keep the gate closed");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    // ---- live PostgreSQL test (enabled by MYRMEON_TEST_PG_PORT) --------------------
+
+    fn live_pg_config() -> Option<PgConfig> {
+        let port = std::env::var("MYRMEON_TEST_PG_PORT").ok()?.parse::<u16>().ok()?;
+        Some(PgConfig {
+            host: std::env::var("MYRMEON_TEST_PG_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            port,
+            user: std::env::var("MYRMEON_TEST_PG_USER").unwrap_or_else(|_| "myrmeon_c".into()),
+            password: std::env::var("MYRMEON_TEST_PG_PASSWORD")
+                .unwrap_or_else(|_| "myrmeon_c_test_pw".into()),
+            database: std::env::var("MYRMEON_TEST_PG_DATABASE")
+                .unwrap_or_else(|_| "myrmeon_c_test".into()),
+            application_name: "myrmeon-c-recovery-live-test".into(),
+            connect_timeout_ms: 5_000,
+        })
+    }
+
+    #[test]
+    fn round9_final_economic_checkpoint_file_scope_seal_and_readback() {
+        let dir = temp_dir("economic-checkpoint");
+        let path = dir.join("checkpoint.json");
+        let opening = Digest::of(b"opening");
+        let anchor = RecoveryAnchor { epoch: 1, sequence: 123, event_id: Digest::of(b"anchor") };
+        let image = Json::object().set("test", Json::str("sealed image payload"));
+        assert!(read_economic_checkpoint(&path, "domain:test", opening).unwrap().is_none());
+        save_economic_checkpoint(&path, "domain:test", opening, EconomicCheckpoint {
+            anchor, prior_horizon: 99, witnessed_account: true, image: image.clone(),
+        }).unwrap();
+        let restored = read_economic_checkpoint(&path, "domain:test", opening).unwrap().unwrap();
+        assert_eq!(restored.anchor, anchor);
+        assert_eq!(restored.prior_horizon, 99);
+        assert!(restored.witnessed_account);
+        assert_eq!(restored.image, image);
+        assert!(read_economic_checkpoint(&path, "domain:other", opening).is_err());
+        assert!(read_economic_checkpoint(&path, "domain:test", Digest::ZERO).is_err());
+        let changed = Json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap()
+            .set("prior_horizon", Json::int(100));
+        std::fs::write(&path, changed.canonical_bytes()).unwrap();
+        assert!(read_economic_checkpoint(&path, "domain:test", opening).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Read across the real PG page boundary, then verify a hole in page two fails closed.
+    /// These are well-formed event envelopes for the loader, not a synthetic economic ledger.
+    #[test]
+    #[ignore = "requires an explicitly configured disposable PostgreSQL database"]
+    fn consolidated_pg_recovery_pages_validate_boundary() {
+        let config = live_pg_config().expect("configure the isolated MYRMEON_TEST_PG database");
+        let mut pg = PgConnection::connect(&config).expect("live PG connect");
+        crate::journal::ensure_schema(&mut pg).expect("journal schema");
+        let stream = format!("round8-page-test-{}-{}", std::process::id(), crate::jsonutil::now_ns());
+        let quoted = pg::quote_literal(&stream);
+        let events: Vec<_> = (1..=1025).map(|sequence| issue_event(sequence, 1,
+            DomainEventType::DecisionAccepted, Json::object(), None)).collect();
+        for page in events.chunks(64) {
+            let values: Vec<_> = page.iter().map(|event| format!(
+                "({}, {}, {}, {}, {}, {}::jsonb, {}, {}, {})",
+                quoted, event.stream_epoch, event.sequence,
+                pg::quote_literal(&event.event_id.hex()), pg::quote_literal(event.event_type.as_str()),
+                pg::quote_literal(&event.to_json().canonical_string()),
+                pg::quote_literal(event.logical_run.as_str()), event.auth_generation, event.financial_revision
+            )).collect();
+            pg.simple_query(&format!("INSERT INTO myrmeon_journal.journal_events (stream_id, epoch, sequence, event_id, event_type, payload, logical_run, auth_generation, financial_revision) VALUES {};", values.join(","))).expect("insert isolated events");
+        }
+        pg.simple_query(&format!("INSERT INTO myrmeon_journal.journal_streams (stream_id, epoch, durable_prefix, durable_digest) VALUES ({}, 1, 1025, {});", quoted, pg::quote_literal(&events.last().unwrap().event_id.hex()))).expect("insert watermark");
+        let loaded = load_durable_epochs(&mut pg, &stream, None, 2000).expect("paged load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].events.len(), 1025);
+        assert!(loaded[0].events.iter().zip(&events).all(|(a,b)| a.event_id == b.event_id));
+        let anchor = RecoveryAnchor { epoch: 1, sequence: 1024, event_id: events[1023].event_id };
+        let tail = load_durable_epochs_after(&mut pg, &stream, None, 1, Some(anchor)).expect("one-event anchored tail");
+        assert_eq!(tail[0].events, vec![events[1024].clone()]);
+        let wrong = RecoveryAnchor { event_id: Digest::of(b"wrong anchor"), ..anchor };
+        assert!(load_durable_epochs_after(&mut pg, &stream, None, 1, Some(wrong)).is_err());
+        let head = RecoveryAnchor { sequence: 1025, event_id: events[1024].event_id, ..anchor };
+        assert!(load_durable_epochs_after(&mut pg, &stream, None, 1, Some(head)).unwrap()[0].events.is_empty());
+        pg.simple_query(&format!("DELETE FROM myrmeon_journal.journal_events WHERE stream_id = {} AND sequence = 1025;", quoted)).expect("remove last row");
+        assert!(load_durable_epochs_after(&mut pg, &stream, None, 1, Some(anchor)).is_err());
+        let error = load_durable_epochs(&mut pg, &stream, None, 2000).expect_err("second-page gap must fail closed");
+        assert!(error.to_string().contains("durable prefix gap"));
+        pg.simple_query(&format!("DELETE FROM myrmeon_journal.journal_events WHERE stream_id = {}; DELETE FROM myrmeon_journal.journal_streams WHERE stream_id = {};", quoted, quoted)).expect("clean isolated test rows");
+        eprintln!("LIVE_PG consolidated_pg_recovery_pages_validate_boundary: 1025 rows verified; missing page-two row rejected");
+    }
+
+    /// End-to-end durable replay against a real PostgreSQL (R02): writes a real Economic
+    /// Core event set spanning TWO runtime epochs as journal-shaped ABSOLUTE per-epoch
+    /// watermarks (epoch 1 prefix 4, epoch 2 prefix 6), reads them back through the
+    /// recovery read path, replays 1..=6 into a freshly constructed core, reconciles a real
+    /// venue tape that carries a fill the journal never made durable, and checks the
+    /// restore gate plus the absolute-prefix gap/regression fail-closed paths.
+    /// Requires `MYRMEON_TEST_PG_PORT` and a dedicated disposable database.
+    #[test]
+    fn live_pg_durable_replay_and_reconciliation() {
+        let Some(pg_config) = live_pg_config() else {
+            eprintln!("SKIP live_pg_durable_replay_and_reconciliation: MYRMEON_TEST_PG_PORT not set");
+            return;
+        };
+        let mut pg = PgConnection::connect(&pg_config).expect("live pg connect");
+        eprintln!("LIVE_PG recovery::live_pg_durable_replay_and_reconciliation starting");
+        crate::journal::ensure_schema(&mut pg).expect("journal schema");
+        // The core fixture risk domain is "risk-sim"; the Journal stream identity must
+        // match the events' domain (recovery verifies the domain/stream binding).
+        let stream_id = "domain:risk-sim".to_string();
+        // Leftovers from an earlier failed run of this disposable test.
+        pg.simple_query(&format!(
+            "DELETE FROM myrmeon_journal.journal_events WHERE stream_id = {}; DELETE FROM myrmeon_journal.journal_streams WHERE stream_id = {};",
+            pg::quote_literal(&stream_id),
+            pg::quote_literal(&stream_id)
+        ))
+        .expect("pre-clean live recovery rows");
+        let (live_digest, live_state, events, epoch_one_len, client_a, client_b) =
+            live_core_two_epoch_session();
+        assert_eq!(events.len(), 6, "R02 stream: epoch1 1..=4, epoch2 5..=6");
+        let epoch_one_events = &events[..epoch_one_len];
+        let epoch_two_events = &events[epoch_one_len..];
+        let epoch_one_digest = epoch_one_events.last().unwrap().event_id;
+        let epoch_one_prefix = epoch_one_events.last().unwrap().sequence;
+        let epoch_two_digest = epoch_two_events.last().unwrap().event_id;
+        let epoch_two_prefix = epoch_two_events.last().unwrap().sequence;
+        assert_eq!((epoch_one_prefix, epoch_two_prefix), (4, 6));
+        for event in &events {
+            let payload = event.to_json().canonical_string();
+            pg.simple_query(&format!(
+                "INSERT INTO myrmeon_journal.journal_events (stream_id, epoch, sequence, event_id, event_type, payload, logical_run, auth_generation, financial_revision) \
+                 VALUES ({}, {}, {}, {}, {}, {}::jsonb, {}, {}, {}) ON CONFLICT DO NOTHING;",
+                pg::quote_literal(&stream_id),
+                event.stream_epoch,
+                event.sequence,
+                pg::quote_literal(&event.event_id.hex()),
+                pg::quote_literal(event.event_type.as_str()),
+                pg::quote_literal(&payload),
+                pg::quote_literal(event.logical_run.as_str()),
+                event.auth_generation,
+                event.financial_revision
+            ))
+            .expect("insert journalled event");
+        }
+        // R02: per-(stream, epoch) watermark rows hold the ABSOLUTE durable prefix, so the
+        // second runtime generation records 6, not a per-epoch 2.
+        pg.simple_query(&format!(
+            "INSERT INTO myrmeon_journal.journal_streams (stream_id, epoch, durable_prefix, durable_digest) \
+             VALUES ({}, 1, {}, {}), ({}, 2, {}, {}) \
+             ON CONFLICT (stream_id, epoch) DO UPDATE SET durable_prefix = EXCLUDED.durable_prefix, durable_digest = EXCLUDED.durable_digest;",
+            pg::quote_literal(&stream_id),
+            epoch_one_prefix,
+            pg::quote_literal(&epoch_one_digest.hex()),
+            pg::quote_literal(&stream_id),
+            epoch_two_prefix,
+            pg::quote_literal(&epoch_two_digest.hex())
+        ))
+        .expect("insert absolute epoch watermarks");
+        let watermarks = pg
+            .simple_query(&format!(
+                "SELECT epoch, durable_prefix FROM myrmeon_journal.journal_streams WHERE stream_id = {} ORDER BY epoch;",
+                pg::quote_literal(&stream_id)
+            ))
+            .expect("read back watermarks");
+        assert_eq!(watermarks.len(), 2);
+        assert_eq!(watermarks[0][1].as_deref(), Some("4"));
+        assert_eq!(watermarks[1][1].as_deref(), Some("6"));
+        let max_prefix = pg
+            .simple_query(&format!(
+                "SELECT COALESCE(MAX(durable_prefix), 0) FROM myrmeon_journal.journal_streams WHERE stream_id = {};",
+                pg::quote_literal(&stream_id)
+            ))
+            .expect("max absolute prefix");
+        assert_eq!(max_prefix[0][0].as_deref(), Some("6"));
+
+        let dir = temp_dir("live-pg");
+        let tape = dir.join("venue-tape.jsonl");
+        {
+            // The durable prefix already knows A's fill; the tape repeats it (must be
+            // skipped) and adds B's real fill, which was lost with the crash.
+            let mut log = DurableLog::open(&tape).unwrap();
+            log.append(&tape_payload(&client_a, "simt-a", "2", "100", "0.2"), true)
+                .unwrap();
+            log.append(&tape_payload(&client_b, "simt-b", "1", "100", "0.1"), true)
+                .unwrap();
+        }
+        let config = RecoveryConfig {
+            pg: pg_config,
+            stream_id: stream_id.clone(),
+            replay_through_epoch: Some(2),
+            venue_tape: Some(tape),
+            timeline: "tl-core-recovery".into(),
+            boot_file: dir.join("boot"),
+            max_events: 10_000,
+        };
+        let mut recovered = core_fixture();
+        let outcome = restore(&config, &mut recovered.core).expect("live restore");
+        assert_eq!(outcome.replay.events, 6);
+        assert_eq!(outcome.replay.skipped_events, 0);
+        assert_eq!(outcome.durable_prefix, 6);
+        assert_eq!(outcome.durable_digest, epoch_two_digest);
+        assert_eq!(outcome.replay.replayed_epochs, vec![1, 2]);
+        // Deterministic absolute replay reproduces the two-epoch live state exactly (before
+        // the venue tape is consulted).
+        assert_eq!(outcome.replay.semantic_digest, live_digest);
+        assert!(outcome.reconciliation.attempted);
+        assert!(outcome.reconciliation.complete, "{:?}", outcome.reconciliation);
+        assert!(outcome.restore_complete, "{}", outcome.reason);
+        assert_eq!(
+            outcome.reconciliation.installed_fills,
+            vec!["simt-b".to_string()]
+        );
+        // Both orders are now terminal: A from the durable fill, B from the tape.
+        assert!(recovered.core.open_client_order_ids().is_empty());
+        assert_ne!(outcome.replay.semantic_digest, recovered.core.semantic_digest());
+        // Re-running against the same durable prefix produces the same outcome.
+        let mut again = core_fixture();
+        let second = restore(&config, &mut again.core).expect("live restore again");
+        assert_eq!(
+            second.replay.semantic_digest,
+            outcome.replay.semantic_digest
+        );
+        assert_eq!(
+            second.reconciliation.installed_fills,
+            outcome.reconciliation.installed_fills
+        );
+        assert!(second.restore_complete);
+
+        // R02 fail-closed loader checks (read-only; bogus rows are removed immediately).
+        // 1) An epoch claiming absolute prefix 8 without durable sequences 7..=8 is a gap.
+        pg.simple_query(&format!(
+            "INSERT INTO myrmeon_journal.journal_streams (stream_id, epoch, durable_prefix, durable_digest) VALUES ({}, 99, 8, {}) ON CONFLICT (stream_id, epoch) DO NOTHING;",
+            pg::quote_literal(&stream_id),
+            pg::quote_literal(&"11".repeat(32))
+        ))
+        .expect("insert gap epoch");
+        let gap_error = load_durable_epochs(&mut pg, &stream_id, None, 10_000)
+            .expect_err("absolute prefix gap must fail closed");
+        assert!(gap_error.to_string().contains("gap"), "{gap_error}");
+        pg.simple_query(&format!(
+            "DELETE FROM myrmeon_journal.journal_streams WHERE stream_id = {} AND epoch = 99;",
+            pg::quote_literal(&stream_id)
+        ))
+        .expect("remove gap epoch");
+        // 2) A later epoch claiming a smaller absolute prefix is a regression.
+        pg.simple_query(&format!(
+            "INSERT INTO myrmeon_journal.journal_streams (stream_id, epoch, durable_prefix, durable_digest) VALUES ({}, 98, 5, {}) ON CONFLICT (stream_id, epoch) DO NOTHING;",
+            pg::quote_literal(&stream_id),
+            pg::quote_literal(&"22".repeat(32))
+        ))
+        .expect("insert regressed epoch");
+        let regression_error = load_durable_epochs(&mut pg, &stream_id, None, 10_000)
+            .expect_err("absolute prefix regression must fail closed");
+        assert!(
+            regression_error.to_string().contains("regress"),
+            "{regression_error}"
+        );
+        pg.simple_query(&format!(
+            "DELETE FROM myrmeon_journal.journal_streams WHERE stream_id = {} AND epoch = 98;",
+            pg::quote_literal(&stream_id)
+        ))
+        .expect("remove regressed epoch");
+        // 3) `replay_through_epoch` still scopes recovery to prior runtime generations.
+        let scoped = load_durable_epochs(&mut pg, &stream_id, Some(1), 10_000)
+            .expect("scoped durable epochs");
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].epoch, 1);
+        assert_eq!(scoped[0].durable_prefix, 4);
+
+        // Cleanup this disposable test stream.
+        pg.simple_query(&format!(
+            "DELETE FROM myrmeon_journal.journal_events WHERE stream_id = {}; DELETE FROM myrmeon_journal.journal_streams WHERE stream_id = {};",
+            pg::quote_literal(&stream_id),
+            pg::quote_literal(&stream_id)
+        ))
+        .expect("cleanup live recovery rows");
+        std::fs::remove_dir_all(&dir).ok();
+        // The live test proves the durable state equals the pre-crash state and that the
+        // full snapshot round-trip is exact for the recovered core.
+        assert_eq!(
+            EconomicCore::from_state_json(&live_state)
+                .expect("snapshot round trip")
+                .semantic_digest(),
+            live_digest
+        );
+    }
+    /// R9 T06 / 06b additive restore gate: valid coverage is bound to the verified durable
+    /// journal head; missing/corrupt/stale/version-mismatched index coverage fails closed
+    /// with stable reason codes (never a false "not executed").
+    #[test]
+    #[ignore = "requires an explicitly configured disposable PostgreSQL database"]
+    fn round9_final_identity_restore_gate_fails_closed_without_valid_coverage() {
+        let config = live_pg_config().expect("configure the isolated MYRMEON_TEST_PG database");
+        let mut pg = PgConnection::connect(&config).expect("live PG connect");
+        crate::journal::ensure_schema(&mut pg).expect("journal schema");
+        let _ = pg.simple_query(crate::journal::IDENTITY_INDEX_DOWN_SQL);
+        crate::journal::ensure_identity_schema(&mut pg).expect("identity schema");
+        let identity = crate::journal::IdentityIndexConfig {
+            enabled: true,
+            required_version: crate::journal::IDENTITY_INDEX_VERSION,
+        };
+        let stream = format!(
+            "round9-identity-recovery-{}-{}",
+            std::process::id(),
+            crate::jsonutil::now_ns()
+        );
+        let events: Vec<DomainEvent> = (1..=2)
+            .map(|sequence| {
+                issue_event(
+                    sequence,
+                    1,
+                    DomainEventType::DecisionAccepted,
+                    Json::object()
+                        .set("decision_key", Json::str(format!("{:064x}", sequence)))
+                        .set(
+                            "payload_digest",
+                            Json::str(Digest::of(format!("recovery-{sequence}").as_bytes()).hex()),
+                        ),
+                    None,
+                )
+            })
+            .collect();
+        let values: Vec<String> = events
+            .iter()
+            .map(|event| {
+                format!(
+                    "({}, {}, {}, {}, {}, {}::jsonb, {}, {}, {})",
+                    pg::quote_literal(&stream),
+                    event.stream_epoch,
+                    event.sequence,
+                    pg::quote_literal(&event.event_id.hex()),
+                    pg::quote_literal(event.event_type.as_str()),
+                    pg::quote_literal(&event.to_json().canonical_string()),
+                    pg::quote_literal(event.logical_run.as_str()),
+                    event.auth_generation,
+                    event.financial_revision
+                )
+            })
+            .collect();
+        pg.simple_query(&format!(
+            "INSERT INTO myrmeon_journal.journal_events (stream_id, epoch, sequence, event_id, event_type, payload, logical_run, auth_generation, financial_revision) VALUES {};",
+            values.join(",")
+        ))
+        .expect("journal rows");
+        pg.simple_query(&format!(
+            "INSERT INTO myrmeon_journal.journal_streams (stream_id, epoch, durable_prefix, durable_digest) VALUES ({}, 1, 2, {});",
+            pg::quote_literal(&stream),
+            pg::quote_literal(&events[1].event_id.hex())
+        ))
+        .expect("journal watermark");
+        let state = crate::journal::rebuild_identity_index(&mut pg, &identity, &stream)
+            .expect("identity backfill");
+        assert_eq!(state.coverage_sequence, 2);
+        let recovery = RecoveryConfig {
+            pg: config.clone(),
+            stream_id: stream.clone(),
+            replay_through_epoch: None,
+            venue_tape: None,
+            timeline: "tl-identity-recovery-test".into(),
+            boot_file: std::env::temp_dir().join("round9-identity-recovery.boot"),
+            max_events: 100,
+        };
+        let proof = verify_identity_index_for_restore(
+            &recovery,
+            crate::journal::IDENTITY_INDEX_VERSION,
+        )
+        .expect("valid coverage proof");
+        assert_eq!(proof.schema, crate::journal::IDENTITY_INDEX_SCHEMA);
+        assert_eq!(proof.stream_id, stream);
+        assert_eq!(proof.coverage_sequence, 2);
+        assert_eq!(proof.journal_head_sequence, 2);
+        assert_eq!(proof.journal_head_event_id, events[1].event_id);
+        assert_eq!(proof.coverage_event_id, events[1].event_id);
+        assert_eq!(proof.generation, state.generation);
+        let fail = |label: &str, needle: &str| {
+            let error = verify_identity_index_for_restore(
+                &recovery,
+                crate::journal::IDENTITY_INDEX_VERSION,
+            )
+            .expect_err(label);
+            let text = error.to_string();
+            assert!(text.contains(needle), "{label}: expected {needle}, got {text}");
+        };
+        // Missing coverage row.
+        pg.simple_query(&format!(
+            "DELETE FROM myrmeon_journal.identity_meta WHERE stream_id = {}",
+            pg::quote_literal(&stream)
+        ))
+        .expect("delete coverage");
+        fail("missing", "IDENTITY_INDEX_MISSING");
+        // Corrupt coverage: stale sequence, wrong anchor, wrong version.
+        crate::journal::rebuild_identity_index(&mut pg, &identity, &stream).expect("rebuild");
+        pg.simple_query(&format!(
+            "UPDATE myrmeon_journal.identity_meta SET coverage_sequence = 1 WHERE stream_id = {}",
+            pg::quote_literal(&stream)
+        ))
+        .expect("stale sequence");
+        fail("stale sequence", "IDENTITY_INDEX_COVERAGE_MISMATCH");
+        crate::journal::rebuild_identity_index(&mut pg, &identity, &stream).expect("rebuild 2");
+        pg.simple_query(&format!(
+            "UPDATE myrmeon_journal.identity_meta SET coverage_event_id = repeat('0',64) WHERE stream_id = {}",
+            pg::quote_literal(&stream)
+        ))
+        .expect("wrong anchor");
+        fail("wrong anchor", "IDENTITY_INDEX_COVERAGE_MISMATCH");
+        crate::journal::rebuild_identity_index(&mut pg, &identity, &stream).expect("rebuild 3");
+        pg.simple_query(&format!(
+            "UPDATE myrmeon_journal.identity_meta SET index_version = 2 WHERE stream_id = {}",
+            pg::quote_literal(&stream)
+        ))
+        .expect("wrong version");
+        fail("wrong version", "IDENTITY_INDEX_VERSION_MISMATCH");
+        // Missing index object (the additive schema was rolled back): unavailable, never a
+        // negative identity answer.
+        let _ = pg.simple_query(crate::journal::IDENTITY_INDEX_DOWN_SQL);
+        fail("missing object", "IDENTITY_INDEX_UNAVAILABLE");
+        // Cleanup: journal authority rows and any remaining additive objects only.
+        let _ = pg.simple_query(crate::journal::IDENTITY_INDEX_DOWN_SQL);
+        pg.simple_query(&format!(
+            "DELETE FROM myrmeon_journal.journal_events WHERE stream_id = {}; DELETE FROM myrmeon_journal.journal_streams WHERE stream_id = {};",
+            pg::quote_literal(&stream),
+            pg::quote_literal(&stream)
+        ))
+        .expect("cleanup journal rows");
+    }
+
+}

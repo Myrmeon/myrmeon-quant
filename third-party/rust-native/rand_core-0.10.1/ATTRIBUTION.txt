@@ -1,0 +1,9 @@
+Component: rand_core 0.10.1
+Ecosystem: cargo-native
+License: MIT OR Apache-2.0
+Authors: The Rand Project Developers
+Source: https://github.com/rust-random/rand_core
+Package: https://crates.io/crates/rand_core/0.10.1
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

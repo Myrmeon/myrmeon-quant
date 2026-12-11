@@ -309,7 +309,6 @@ fn validate_row(
     index: usize,
     validation: &mut NativeRows,
     previous: &mut Option<(u64, u64)>,
-    prefix_pruned: bool,
 ) -> Result<()> {
     let original = row.get_string(10).map_err(invalid)?;
     let json = Json::parse(original)?;
@@ -343,8 +342,12 @@ fn validate_row(
         let previous_sequence = optional_sequence(11)?;
         let last_omitted_book_sequence = optional_sequence(12)?;
         if let Some(previous_sequence) = previous_sequence {
-            let predecessor_matches = (prefix_pruned && previous.is_none())
-                || *previous == Some((event.source_generation, previous_sequence));
+            // The first decoded event can refer to an earlier channel or a
+            // pruned row group. Replay still requires a matching producer and
+            // generation already applied through that sequence.
+            let predecessor_matches = previous.is_none_or(|predecessor| {
+                predecessor == (event.source_generation, previous_sequence)
+            });
             if !predecessor_matches
                 || previous_sequence
                     .checked_add(1)
@@ -444,7 +447,7 @@ pub(crate) fn visit_file_with_stats(
                 let reader = file.get_row_group(group).map_err(invalid)?;
                 for row in reader.get_row_iter(None).map_err(invalid)? {
                     let row = row.map_err(invalid)?;
-                    validate_row(&mut visit, feed, format, row, row_index, &mut validation, &mut previous, selection.groups.start > 0)?;
+                    validate_row(&mut visit, feed, format, row, row_index, &mut validation, &mut previous)?;
                     row_index += 1;
                 }
             }
@@ -453,7 +456,7 @@ pub(crate) fn visit_file_with_stats(
         None => {
             for (index, row) in file.get_row_iter(None).map_err(invalid)?.enumerate() {
                 let row = row.map_err(invalid)?;
-                validate_row(&mut visit, feed, format, row, index, &mut validation, &mut previous, false)?;
+                validate_row(&mut visit, feed, format, row, index, &mut validation, &mut previous)?;
             }
             decoded_rows = validation.stats.input_rows_total;
         }

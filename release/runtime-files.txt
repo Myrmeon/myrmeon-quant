@@ -135,3 +135,15 @@ docs/benchmarks/ema-paper-20261210/scored-orders.csv
 docs/benchmarks/ema-paper-20261210.md
 native/myrmeon-runtime/sql/myrmeon-identity-index-1.up.sql => sql/myrmeon-identity-index-1.up.sql
 native/myrmeon-runtime/sql/myrmeon-journal-prefix-1.up.sql => sql/myrmeon-journal-prefix-1.up.sql
+
+# Research capture, import and replay utilities
+tools/research/README.md
+tools/research/binance/README.md
+tools/research/binance/tardis_snapshot_replay.py
+tools/research/polymarket/README.md
+tools/research/polymarket/capture.py
+tools/research/polymarket/import_external.py
+tools/research/polymarket/project_capture.py
+tools/research/polymarket/record_reader.py
+tools/research/polymarket/replay_segments.py
+tools/research/polymarket/stream.py

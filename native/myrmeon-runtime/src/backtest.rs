@@ -308,6 +308,8 @@ pub struct BacktestConfig {
     pub base: String,
     pub quote: String,
     pub fee_bps: Bps,
+    pub prediction_settlement: Option<Json>,
+    pub independent_prediction_snapshots: bool,
     /// Validated initial and maintenance rates installed in the perpetual economic domain.
     pub perp_margin: PerpMarginParams,
     pub cut_deadline_ns: i64,
@@ -486,6 +488,11 @@ impl BacktestConfig {
             .set("slow_period",self.slow_period.map(Json::int).unwrap_or(Json::Null))
             .set("data_quality",Json::object().set("accept_incomplete",Json::Bool(self.data_quality_policy.accept_incomplete))
                 .set("allowed_issues",Json::array(self.data_quality_policy.allowed_issues.iter().map(Json::str).collect())));
+        let settings = if self.independent_prediction_snapshots {
+            settings.set("independent_prediction_snapshots", Json::Bool(true))
+        } else {
+            settings
+        };
         match &self.market_event_batches {
             Some(batches) => settings.set("market_event_batches_digest", Json::str(Digest::of_json(&Json::array(
                 batches.iter().map(|batch| Json::array(batch.iter().map(|id| Json::str(id.hex())).collect())).collect()
@@ -527,7 +534,7 @@ impl BacktestConfig {
         value.config_fields("replay",&["schema","metadata","logical_run","timeline","mode","product","base","quote","fee_bps","spot_fees",
             "domain","balances","allocations","inventory","risk","perp","strategy","dataset","source_bindings","historical_feeds",
             "research_input","research_window","data_quality","execution_authorization","max_events","runs","event_limit","decision_limit",
-            "fill_limit","include_semantic_trace","send_delay_ns","fill_visibility_ns","market_policy","cut_deadline_ns","price_tick","qty_step","min_qty","max_qty","min_notional","market_event_batches"])?;
+            "fill_limit","include_semantic_trace","send_delay_ns","fill_visibility_ns","market_policy","cut_deadline_ns","price_tick","qty_step","min_qty","max_qty","min_notional","market_event_batches","prediction_settlement","independent_prediction_snapshots"])?;
         let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let strategy = jsonutil::object(&value, "strategy")?;
         strategy.config_fields("replay.strategy",&["id","version","manifest","program","component_plan","decision_triggers",
@@ -785,6 +792,39 @@ impl BacktestConfig {
             Some(filters)
         } else {None};
         let perp_margin = PerpMarginParams::configured(product,value.get("perp"))?;
+        if value.get("prediction_settlement").is_some() && component_plan.is_none() {
+            return Err(EconError::InvalidInput("prediction settlement requires component-plan Replay".into()));
+        }
+        let independent_prediction_snapshots = value.config_bool("independent_prediction_snapshots")?.unwrap_or(false);
+        let snapshot_projection = |feed: &HistoricalFeedConfig| {
+            feed.provenance == "PENDULUMFLOW_PM_V3" && feed.rules_version == "v3-independent-book-snapshot/1"
+        };
+        if independent_prediction_snapshots {
+            let instrument = domain.str_field("instrument")?;
+            let valid_feed = historical_feeds.first().is_some_and(|feed| {
+                snapshot_projection(feed)
+                    && feed.format == historical_adapter::HistoricalFormat::NormalizedMarketEventJsonl
+                    && feed.binding.channel == ChannelKind::BookSnapshot
+                    && feed.binding.product == product
+                    && feed.binding.venue.as_str() == "polymarket"
+                    && feed.binding.instrument.as_str() == instrument
+                    && expected_input_hashes.contains_key(feed.binding.alias.as_str())
+            });
+            if product != Product::PredictionClaim || component_plan.is_none()
+                || value.config_str("mode")?.unwrap_or("BACKTEST") != "BACKTEST"
+                || domain.str_field("venue")? != "polymarket"
+                || historical_feeds.len() != 1 || source_bindings.len() != 1
+                || market_event_batches.is_some() || !valid_feed
+            {
+                return Err(EconError::InvalidInput(
+                    "independent snapshot Replay requires one checksum-pinned Polymarket book snapshot projection".into(),
+                ));
+            }
+        } else if historical_feeds.iter().any(snapshot_projection) {
+            return Err(EconError::InvalidInput(
+                "independent book snapshots require independent_prediction_snapshots".into(),
+            ));
+        }
         Ok(BacktestConfig {
             archive_quality_issues,
             declared_filters,
@@ -826,6 +866,8 @@ impl BacktestConfig {
             base: jsonutil::string(&value, "base")?,
             quote: jsonutil::string(&value, "quote")?,
             fee_bps: Bps::new(jsonutil::int(&value, "fee_bps")?)?,
+            prediction_settlement: value.get("prediction_settlement").cloned(),
+            independent_prediction_snapshots,
             spot_fees: myrmeon_core::simulation::simulated_fee_policy(product, &value)?,
             perp_margin,
             cut_deadline_ns: jsonutil::cut_deadline(&value)?,
@@ -2160,6 +2202,19 @@ fn run_plan_inner(
     retain_summary_trace: bool,
     capture: Capture,
 ) -> Result<(PlanSemanticSummary, Spills)> {
+    let mut settlement_at = None;
+    if let Some(settlement) = &config.prediction_settlement {
+        settlement.config_fields("prediction_settlement", &["available_at_ns", "payout_per_share", "evidence"])?;
+        let payout = Cash::parse(settlement.str_field("payout_per_share")?)?;
+        if mode != Mode::Backtest || config.product != Product::PredictionClaim
+            || config.research_window.map(|(_, end)| end) != Some(settlement.int_field("available_at_ns")?)
+            || payout.is_negative() || payout.raw() > myrmeon_core::fixed::SCALE
+            || settlement.str_field("evidence")?.trim().is_empty()
+        {
+            return Err(EconError::InvalidInput("prediction settlement requires explicit evidence and a 0–1 payout visible at the Backtest window end".into()));
+        }
+        settlement_at = Some(settlement.int_field("available_at_ns")?);
+    }
     let trace_capture = if retain_summary_trace || config.include_semantic_trace { capture } else { Capture::Discard };
     let plan = config
         .component_plan
@@ -2191,7 +2246,9 @@ fn run_plan_inner(
     )?;
     let horizon = config.research_window.map_or(stream.last_available_at_ns(), |(_, end)| end);
     // Coverage bounds only. Matching below always reads the driver's dispatched view.
-    let market_horizon = stream.market_horizon(&config.venue, config.product, &config.instrument).min(horizon);
+    let market_horizon = stream.market_horizon(&config.venue, config.product, &config.instrument).min(
+        settlement_at.map_or(horizon, |time| time.saturating_sub(1)),
+    );
     let recorded_rules=stream.execution_rules(&config.venue,config.product,&config.instrument,&config.base,&config.quote)?;
     let execution_rules=config.effective_execution_rules(recorded_rules)?;
     let source_bounds = stream.recorded_bounds().to_vec();
@@ -2372,7 +2429,12 @@ fn run_plan_inner(
             let at = driver.clock().advance_to(scheduled.key.dispatch_ns)?;
             let book = fresh_execution_book(&execution_book, &driver, config.product, &at);
             let mark = fresh_mark(last_mark, at.ticks_ns);
-            let valuation = valuation_price(config.product, mark, book);
+            let valuation_book = if config.independent_prediction_snapshots {
+                decision_execution_book(&execution_book, &driver, config.product, &at)
+            } else {
+                book
+            };
+            let valuation = valuation_price(config.product, mark, valuation_book);
             let book_available = book.is_some();
             let before = venue.fills;
             venue.dispatch(driver.scheduler(), &scheduled, &at, &mut core, book_available, |order| {
@@ -2472,7 +2534,8 @@ fn run_plan_inner(
                         liquidity_rebases += 1;
                     }
                     venue.book.observe(&step.cut.bids, &step.cut.asks)?;
-                    execution_book = Some((step.cut.clone(), binding.freshness_ns));
+                    let freshness = if config.independent_prediction_snapshots { 0 } else { binding.freshness_ns };
+                    execution_book = Some((step.cut.clone(), freshness));
                 } else {
                     execution_book = None;
                 }
@@ -2591,7 +2654,11 @@ fn run_plan_inner(
                 .set("values", values),
         )?;
         // Warmup advances declared model and strategy state, without an economic receipt.
-        if config.is_warmup(step.logical_time.ticks_ns) { continue; }
+        if config.is_warmup(step.logical_time.ticks_ns)
+            || settlement_at.is_some_and(|time| step.logical_time.ticks_ns >= time)
+        {
+            continue;
+        }
         if draft.actions.is_empty() {
             intent_trace.push(
                 Json::object()
@@ -2708,6 +2775,39 @@ fn run_plan_inner(
                 ));
                 break;
             }
+        }
+    }
+    let mut prediction_settlement = Json::Null;
+    if let Some(settlement) = &config.prediction_settlement {
+        prediction_settlement = settlement.clone().set("status", Json::str("UNSETTLED_INCOMPLETE_EXECUTION"));
+        if abort.is_none() && market_events as usize == stream.len() && venue.economic_path_verified()
+            && !core.orders().any(|(_, order)| core.order_obligation_open(order))
+        {
+            let instrument = InstrumentId::new(config.instrument.clone())?;
+            let shares = core.strategy_position(&strategy, &instrument).map_or(Cash::ZERO, |(amount, _)| amount);
+            let payout = Cash::parse(settlement.str_field("payout_per_share")?)?;
+            let received = myrmeon_core::fixed::scale_ratio(shares, payout.raw(), myrmeon_core::fixed::SCALE, false)?;
+            if shares.is_positive() {
+                let at = driver.clock().advance_to(settlement.int_field("available_at_ns")?)?;
+                let fact = Json::object().set("simulated_settlement_id", Json::str(Digest::of_json(settlement).hex()))
+                    .set("resolution_observation", settlement.clone())
+                    .set("legs", Json::array(vec![Json::object()
+                        .set("instrument", Json::str(instrument.as_str()))
+                        .set("collateral_asset", Json::str(&config.quote))
+                        .set("fee_asset", Json::str(&config.quote))
+                        .set("fee", Json::str("0"))
+                        .set("burned_shares", Json::str(shares.to_canonical()))
+                        .set("received", Json::str(received.to_canonical()))
+                        .set("owners", Json::array(vec![Json::object()
+                            .set("strategy", Json::str(strategy.as_str()))
+                            .set("shares", Json::str(shares.to_canonical()))]))]));
+                core.apply_finalized_prediction_redemption(&fact, &at, &MonoTime::new("replay", at.ticks_ns))?;
+                equity.observe(&core, None, at.ticks_ns)?;
+            }
+            prediction_settlement = settlement.clone()
+                .set("status", Json::str(if shares.is_positive() { "SIMULATED_REDEEMED" } else { "NO_INVENTORY" }))
+                .set("shares", Json::str(shares.to_canonical()))
+                .set("received", Json::str(received.to_canonical()));
         }
     }
     let mut orders_log = Rows::new(capture);
@@ -3044,6 +3144,11 @@ fn run_plan_inner(
         report
     };
     let mut report = report;
+    if config.product == Product::PredictionClaim {
+        report = report
+            .set("prediction_fee_model", Json::str("SHARES_TIMES_RATE_TIMES_PRICE_TIMES_ONE_MINUS_PRICE_5DP"))
+            .set("prediction_settlement", prediction_settlement);
+    }
     let mut traces = [Vec::new(), Vec::new(), Vec::new()];
     for ((key, rows), summary) in [
         ("component_trace", component_trace),

@@ -765,7 +765,7 @@ class Product:
             identities.append({"dataset_id":item["id"],"alias":binding["alias"],"sha256":sha, **({"archive_quality":archive} if item.get("archive_quality_file") else {}), **({"dataset_quality":item["dataset_quality"]} if "dataset_quality" in item else {})})
         strategy=manifest["strategy_id"]
         config={k:target[k] for k in ("base","quote","fee_bps","domain","balances","max_events")}
-        config.update({k:target[k] for k in ("spot_fees","risk","perp","inventory","send_delay_ns","fill_visibility_ns","price_tick","qty_step","min_qty","max_qty","min_notional","market_policy","cut_deadline_ns") if k in target})
+        config.update({k:target[k] for k in ("spot_fees","risk","perp","inventory","send_delay_ns","fill_visibility_ns","price_tick","qty_step","min_qty","max_qty","min_notional","market_policy","cut_deadline_ns","prediction_settlement") if k in target})
         allocation=dict(target["allocation"])
         if "initial_capital" in args:
             entered=args["initial_capital"]

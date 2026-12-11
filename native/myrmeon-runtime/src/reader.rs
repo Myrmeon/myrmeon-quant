@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub struct ReaderConfig {
     pub service_addr: String,
+    pub capture_duration_ms: Option<u64>,
     pub token: String,
     pub boot_file: PathBuf,
     pub dataset: PathBuf,
@@ -148,6 +149,15 @@ impl ReaderConfig {
         // against the documented Binance limit set and are never silently clamped.
         let wire_protocol = value.config_str("wire_protocol")?.map(str::to_string);
         let public_ws = value.config_str("wire_public_ws")?.is_some();
+        let capture_duration_ms = value
+            .config_integer_in("capture_duration_ms", 1, 86_400_000)?
+            .map(|ms| ms as u64);
+        let archive_only = capture_duration_ms.is_some();
+        if archive_only && (wire_protocol.as_deref() != Some("polymarket") || !public_ws) {
+            return Err(EconError::InvalidInput(
+                "archive-only capture requires a Polymarket WebSocket".into(),
+            ));
+        }
         let snapshot_depth = if public_ws {
             if let Some(protocol) = WireProtocol::parse(
                 wire_protocol.as_deref().unwrap_or("binance-spot"),
@@ -222,10 +232,20 @@ impl ReaderConfig {
                 "refresh_history must be in 64..=65536".into(),
             ));
         }
+        let (service_addr, token, boot_file) = if archive_only {
+            (String::new(), String::new(), PathBuf::new())
+        } else {
+            (
+                jsonutil::string(&value, "service_addr")?,
+                jsonutil::string(&value, "token")?,
+                PathBuf::from(jsonutil::string(&value, "boot_file")?),
+            )
+        };
         Ok(ReaderConfig {
-            service_addr: jsonutil::string(&value, "service_addr")?,
-            token: jsonutil::string(&value, "token")?,
-            boot_file: PathBuf::from(jsonutil::string(&value, "boot_file")?),
+            service_addr,
+            capture_duration_ms,
+            token,
+            boot_file,
             // A pure network feed (controlled loopback or real public endpoint) needs no
             // fixture dataset path; a file-backed feed validates it when used.
             dataset: PathBuf::from(
@@ -721,6 +741,16 @@ pub struct PublishOutbox {
 }
 
 impl PublishOutbox {
+    fn archive_only() -> Self {
+        Self {
+            tx: None,
+            handle: None,
+            live: Arc::new(PublishLive::default()),
+            abort: None,
+            enqueue: Mutex::new(()),
+        }
+    }
+
     pub fn spawn(stream: TcpStream) -> PublishOutbox {
         let live = Arc::new(PublishLive::default());
         #[cfg(windows)]
@@ -806,6 +836,9 @@ impl PublishOutbox {
     }
 
     fn publish_with_recovery(&self, message: Json, recovery: Option<RecoveryPublication>) -> Result<()> {
+        if self.tx.is_none() && !self.live.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let _enqueue = self.enqueue.lock().expect("Reader publication lock poisoned");
         let seq = self.live.enqueued.load(Ordering::Relaxed) + 1;
         if self.live.failed.load(Ordering::Acquire) {
@@ -2457,8 +2490,7 @@ fn run_wire(
 }
 pub fn run(config_path: &Path) -> Result<()> {
     let config = ReaderConfig::load(config_path)?;
-    let boot = boot_namespace(&config.boot_file)
-        .map_err(|e| EconError::InvalidInput(format!("boot: {e}")))?;
+    let archive_only = config.capture_duration_ms.is_some();
     std::fs::create_dir_all(&config.raw_dir)
         .map_err(|e| EconError::InvalidInput(format!("raw dir: {e}")))?;
     // A network source (controlled loopback or real public feed) is always the wire path;
@@ -2481,16 +2513,22 @@ pub fn run(config_path: &Path) -> Result<()> {
     let mut capture = capture::Capture::start(&config.raw_dir, &archive_name,
         &config.venue, &config.instrument, &mode, &feed_identity(&config),
         (mode != "legacy").then(|| archive.read_boundary()));
-    let mut stream = TcpStream::connect(&config.service_addr)
-        .map_err(|e| EconError::InvalidInput(format!("reader connect: {e}")))?;
-    set_timeouts(&stream, 60_000, 60_000)
-        .map_err(|e| EconError::InvalidInput(format!("reader socket: {e}")))?;
-    handshake_client(&mut stream, PeerRole::Reader, &config.token, &boot, "reader")
-        .map_err(|e| EconError::InvalidInput(format!("reader handshake: {e}")))?;
     // A single writer owns the socket. A saturated connection stops this Reader and
     // records the accepted-but-unwritten suffix and first rejected publication.
     // The ingress thread never waits for the consumer to drain the queue.
-    let outbox = PublishOutbox::spawn(stream);
+    let outbox = if archive_only {
+        PublishOutbox::archive_only()
+    } else {
+        let boot = boot_namespace(&config.boot_file)
+            .map_err(|e| EconError::InvalidInput(format!("boot: {e}")))?;
+        let mut stream = TcpStream::connect(&config.service_addr)
+            .map_err(|e| EconError::InvalidInput(format!("reader connect: {e}")))?;
+        set_timeouts(&stream, 60_000, 60_000)
+            .map_err(|e| EconError::InvalidInput(format!("reader socket: {e}")))?;
+        handshake_client(&mut stream, PeerRole::Reader, &config.token, &boot, "reader")
+            .map_err(|e| EconError::InvalidInput(format!("reader handshake: {e}")))?;
+        PublishOutbox::spawn(stream)
+    };
     // Keep the sink owner alive through publication drain: a writer must never
     // join the fault-log sink merely because ingress has already stopped.
     let observation_scope = format!("{}-{}", config.venue, config.instrument);
@@ -2523,7 +2561,9 @@ pub fn run(config_path: &Path) -> Result<()> {
             .set("last_progress", Json::object().set("frames_written", Json::int(publish_outcome.written as i64))
                 .set("frames_undelivered", Json::int(publish_outcome.undelivered_count as i64))));
     }
-    let report_mode = if mode == "legacy" {
+    let report_mode = if archive_only {
+        "wire-public-ws-archive-only"
+    } else if mode == "legacy" {
         "legacy-historical-fixture"
     } else if config.wire_public_ws.is_some() {
         "wire-public-ws"
@@ -2579,8 +2619,8 @@ pub fn run(config_path: &Path) -> Result<()> {
             "live_public_qualified",
             Json::Bool(false),
         )
-        .set("publish_metric", Json::str("enqueue_non_blocking"))
-        .set("publish", publish_outcome.to_json());
+        .set("publish_metric", Json::str(if archive_only { "not_requested" } else { "enqueue_non_blocking" }))
+        .set("publish", if archive_only { Json::Null } else { publish_outcome.to_json() });
     let _ = jsonutil::save(&config.raw_dir.join("reader-report.json"), &report);
     // Drain the Raw FIFO, close the real sink handle and verify the actual file readback.
     // Completeness is never claimed from enqueue counters alone.
@@ -2589,7 +2629,23 @@ pub fn run(config_path: &Path) -> Result<()> {
     let publish_ok = publish_outcome.complete();
     let raw_ok = archive_report.complete();
     let execution_ok = execution.is_ok();
-    let status = if execution_ok && publish_ok && raw_ok && stats.gaps == 0 {
+    let publication_quality = if archive_only {
+        "NOT_REQUESTED"
+    } else if publish_ok {
+        "COMPLETE"
+    } else {
+        "UNDELIVERED"
+    };
+    let dataset_quality = if !raw_ok {
+        archive_report.integrity.as_str()
+    } else if stats.gaps > 0 {
+        "SOURCE_GAPS"
+    } else if archive_only && stats.events == 0 {
+        "NO_MARKET_EVENTS"
+    } else {
+        "COMPLETE"
+    };
+    let status = if execution_ok && publish_ok && raw_ok && stats.gaps == 0 && (!archive_only || stats.events > 0) {
         "READY"
     } else if !execution_ok {
         "FAILED"
@@ -2603,14 +2659,14 @@ pub fn run(config_path: &Path) -> Result<()> {
         .set("feed", Json::str(feed_identity(&config)))
         .set("source_generation", Json::int(config.source_generation as i64))
         .set("raw", raw_json.clone())
-        .set("publish", publish_outcome.to_json())
+        .set("publish", if archive_only { Json::Null } else { publish_outcome.to_json() })
         .set(
             "raw_integrity",
             Json::str(archive_report.integrity.clone()),
         )
         .set(
             "publication_quality",
-            Json::str(if publish_ok { "COMPLETE" } else { "UNDELIVERED" }),
+            Json::str(publication_quality),
         )
         .set("source_gaps", Json::int(stats.gaps as i64))
         .set(
@@ -2659,10 +2715,10 @@ pub fn run(config_path: &Path) -> Result<()> {
         )
         .set("raw_integrity", Json::str(archive_report.integrity.clone()))
         .set("raw_archive", raw_json)
-        .set("dataset_quality", Json::str(if !raw_ok { archive_report.integrity.as_str() } else if stats.gaps > 0 { "SOURCE_GAPS" } else { "COMPLETE" }))
+        .set("dataset_quality", Json::str(dataset_quality))
         .set(
             "publication_quality",
-            Json::str(if publish_ok { "COMPLETE" } else { "UNDELIVERED" }),
+            Json::str(publication_quality),
         )
         .set(
             "status",
@@ -2747,6 +2803,7 @@ pub fn legacy_row_cut_for_test(
 pub fn test_config(dataset: &Path, venue: &str, instrument: &str) -> ReaderConfig {
     ReaderConfig {
         service_addr: "127.0.0.1:1".into(),
+        capture_duration_ms: None,
         token: "test".into(),
         boot_file: PathBuf::new(),
         dataset: dataset.to_path_buf(),

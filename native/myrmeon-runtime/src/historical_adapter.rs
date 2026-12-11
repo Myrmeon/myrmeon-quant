@@ -1899,6 +1899,13 @@ impl RawProjectionCoverage {
     }
 
     fn observe_omitted(&mut self, event: &NormalizedMarketEvent) {
+        if self.selected.is_none() && event.continuity.status != QualityStatus::Gap {
+            // Before the first row of this channel, another projected channel may
+            // already hold the producer's baseline. The replay ladder must have
+            // reached this anchor before it can apply the intervening proof.
+            self.select(event);
+            return;
+        }
         self.covered = self.follows(event);
         self.last_sequence = event.source_sequence;
         if matches!(event.payload, MarketPayload::Book { .. }) {
@@ -4089,7 +4096,10 @@ impl ReplayDriver {
             stream.recorded_clocks.get(&event.binding.alias).map(TimelineId::as_str),
             proof)?;
         if let Some(reason) = applied.unknown {
-            if event.continuity.status != QualityStatus::Gap && matches!(event.payload, MarketPayload::Book { is_snapshot: false, .. }) {
+            // Partial deltas are observations. The market view has already fenced
+            // execution depth, so they can be counted without supplying liquidity.
+            if !matches!(event.continuity.status, QualityStatus::Gap | QualityStatus::Partial)
+                && matches!(event.payload, MarketPayload::Book { is_snapshot: false, .. }) {
                 return Err(EconError::InvalidInput(format!("DATA_QUALITY_NOT_ACCEPTED: BOOK_DELTA_WITHOUT_CONTIGUOUS_SNAPSHOT {reason} source={} time={} sequence={}", event.binding.alias, event.available_at_ns, event.source_sequence)));
             }
         }

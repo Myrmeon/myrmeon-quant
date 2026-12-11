@@ -5,6 +5,10 @@ description: Coordinate Myrmeon quantitative research when responsible for a res
 
 Use `AGENTS.md` for the shared entry, capability discovery, technical references and reporting contract. Apply `RSI-CHARTER.md` throughout. Treat the following as the current research method: it may evolve through the same process as other Skills.
 
+Use the [repository research tool index](../../../tools/research/README.md) for Binance Spot and USD-M historical snapshot conversion and native Replay.
+
+For Polymarket studies, use `record_reader.py` to record a public market by Gamma ID. Read its segment report for usable time bounds, order-book and trade coverage, and exclusions. Pass a segment ID and an existing strategy config to `--run-segment` for native Backtest. Use `import_external.py` for PendulumFlow v3 snapshots, price-level deltas and trades. The merged collector projection stays partial even when it matches later snapshot checkpoints. [Research utilities](../../../tools/research/polymarket/README.md)
+
 ## 1. Resume and frame the work
 
 When the research informs an operating decision, use Strategy Operations to identify that decision and the evidence that could change it.

@@ -45,14 +45,18 @@ def read_public(host, path, params):
     raise BridgeError("POLYMARKET_PUBLIC_DATA_UNAVAILABLE", f"{url}: {attempts}")
 
 
-def describe(rows, bridge):
-    reader = bridge.control_bin.with_name("myrmeon-reader" + bridge.control_bin.suffix)
+def market_claim_fields(row):
     # Select fields without changing their wire types. Exactly one Rust adapter parses
     # version and IDs for catalog, Reader, strategies and execution.
     fields = ("id", "version", "conditionId", "question", "slug", "outcomes", "active",
               "closed", "acceptingOrders", "negRisk", "resolutionSource", "resolutionStatus",
               "umaResolutionStatus", "endDate", "feesEnabled", "positionIds", "clobTokenIds")
-    selected = [{k: r[k] for k in fields if k in r} for r in rows]
+    return {key: row[key] for key in fields if key in row}
+
+
+def describe(rows, bridge):
+    reader = bridge.control_bin.with_name("myrmeon-reader" + bridge.control_bin.suffix)
+    selected = [market_claim_fields(row) for row in rows]
     return bridge.run_json(reader, ["--polymarket-claims"], json.dumps(selected), label="polymarket-claims")["json"]
 
 

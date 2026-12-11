@@ -109,7 +109,7 @@ impl EconomicCore {
         if logical.timeline_id != self.timeline {
             return Err(EconError::Conflict { what: "redemption timeline mismatch" });
         }
-        let id = Self::redemption_id(fact)?;
+        let id = self.redemption_id(fact)?;
         let digest = Digest::of_json(fact);
         if let Some(installed) = self.applied_redemptions.get(&id) {
             if *installed == digest {
@@ -131,7 +131,16 @@ impl EconomicCore {
         Ok(true)
     }
 
-    fn redemption_id(fact: &Json) -> Result<Digest> {
+    fn redemption_id(&self, fact: &Json) -> Result<Digest> {
+        if let Some(id) = fact.get("simulated_settlement_id").and_then(Json::as_str) {
+            if self.config.descriptor.mode != Mode::Backtest {
+                return Err(EconError::Unsupported("simulated prediction settlement outside Backtest"));
+            }
+            let id = Digest::parse_hex(id)?;
+            return Ok(Digest::of_json(&Json::array(vec![
+                Json::str("BACKTEST_PREDICTION_SETTLEMENT"), Json::str(id.hex()),
+            ])));
+        }
         let tx = Digest::parse_hex(fact.str_field("transaction_id")?)?;
         let wallet = fact.str_field("wallet")?;
         if wallet.len() != 42 || !wallet.starts_with("0x")
@@ -164,7 +173,7 @@ impl EconomicCore {
         }
         let fact = payload.get("fact").ok_or_else(|| EconError::InvalidJson("missing redemption fact".into()))?;
         let expected = payload.get("attribution").ok_or_else(|| EconError::InvalidJson("missing redemption attribution".into()))?;
-        let id = Self::redemption_id(fact)?;
+        let id = self.redemption_id(fact)?;
         if self.applied_redemptions.contains_key(&id) {
             return Err(EconError::DuplicateConflict { key: id.hex() });
         }

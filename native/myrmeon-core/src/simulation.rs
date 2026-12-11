@@ -223,6 +223,13 @@ pub struct SimulatedBook {
 }
 
 impl SimulatedBook {
+    pub fn best_remaining_price(&self, taker_side: Side) -> Option<Price> {
+        match taker_side {
+            Side::Buy => self.asks.remaining.first(),
+            Side::Sell => self.bids.remaining.first(),
+        }.map(|level| level.price)
+    }
+
     pub fn observe(&mut self, bids: &[Level], asks: &[Level]) -> Result<()> {
         validate_book(bids, asks)?;
         self.bids.update(bids, true)?;

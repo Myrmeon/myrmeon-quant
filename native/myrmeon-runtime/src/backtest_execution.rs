@@ -5,7 +5,7 @@ use myrmeon_core::error::{EconError, Result};
 use myrmeon_core::event::{
     ApprovedOrderRef, DecisionReceipt, SpotFeePolicy, VenueReport, VenueReportKind,
 };
-use myrmeon_core::fixed::{Cash, Price, Qty};
+use myrmeon_core::fixed::{Bps, Cash, Price, Qty, SCALE};
 use myrmeon_core::ids::{AccountId, AssetId, Digest, Product, Side};
 use myrmeon_core::json::Json;
 use myrmeon_core::perp::PerpLedger;
@@ -17,6 +17,33 @@ const ARRIVAL: &str = "ORDER_ARRIVAL";
 const EXPIRY: &str = "ORDER_VALIDITY_EXPIRED";
 const VISIBLE: &str = "VENUE_REPORT_VISIBLE";
 pub(super) const MODEL: &str = "SIMULATED_ARRIVAL_IOC";
+
+fn prediction_taker_fee(qty: Qty, price: Price, rate: Bps) -> Result<Cash> {
+    let price = i128::from(price.raw());
+    if !(0..=SCALE).contains(&price) {
+        return Err(EconError::InvalidInput("invalid prediction execution price".into()));
+    }
+    // shares * rate * price * (1 - price), rounded once to five decimal places.
+    let quantum = SCALE / 100_000;
+    let divisor = SCALE * SCALE * 10_000 * quantum;
+    let numerator = i128::from(qty.raw())
+        .checked_mul(price * (SCALE - price) * i128::from(rate.raw()))
+        .and_then(|value| value.checked_add(divisor / 2))
+        .ok_or_else(|| EconError::InvalidInput("prediction fee overflow".into()))?;
+    Ok(Cash::from_raw(numerator / divisor * quantum))
+}
+
+#[cfg(test)]
+#[test]
+fn prediction_taker_fee_rounds_once_and_is_symmetric() {
+    let qty = Qty::parse("5").unwrap();
+    let rate = Bps::new(500).unwrap();
+    for price in ["0.49", "0.51"] {
+        assert_eq!(prediction_taker_fee(qty, Price::parse(price).unwrap(), rate).unwrap(),
+            Cash::parse("0.06248").unwrap());
+    }
+    assert_eq!(prediction_taker_fee(qty, Price::parse("1").unwrap(), rate).unwrap(), Cash::ZERO);
+}
 
 fn time(ns: Option<i64>) -> Json {
     ns.map(Json::int).unwrap_or(Json::Null)
@@ -107,6 +134,11 @@ impl<'a> ReplayExecution<'a> {
             .set("resting_order_queue_model", Json::Null)
             .set("execution_market_horizon_ns", Json::int(self.market_horizon))
             .set("report_horizon_ns", Json::int(self.horizon));
+        let settings = if self.config.independent_prediction_snapshots {
+            settings.set("snapshot_execution", Json::str("OBSERVED_SNAPSHOT_TIMESTAMP_ONLY"))
+        } else {
+            settings
+        };
         if self.config.product == Product::Perpetual {
             settings.set("perp", self.config.perp_margin.to_json()
                 .set("initial_margin_basis", Json::str("CHECK_AT_ADMISSION_AND_EACH_INCREASING_EXECUTION_PRICE"))
@@ -230,7 +262,9 @@ impl<'a> ReplayExecution<'a> {
         match event.kind.as_str() {
             ARRIVAL => {
                 let order = self.orders[index].approved.clone();
-                if at.ticks_ns > self.market_horizon && at.ticks_ns <= order.deadline_mono_ns {
+                if !self.config.independent_prediction_snapshots
+                    && at.ticks_ns > self.market_horizon && at.ticks_ns <= order.deadline_mono_ns
+                {
                     // The transport clock is known. The venue outcome on an unrecorded
                     // market is unknown, so neither a fill nor a cancellation is inferred.
                     self.orders[index].arrival = Some(at.ticks_ns);
@@ -240,6 +274,8 @@ impl<'a> ReplayExecution<'a> {
                 }
                 let reason = if at.ticks_ns > order.deadline_mono_ns {
                     Some("ORDER_DEADLINE_EXPIRED")
+                } else if !book_available && self.config.independent_prediction_snapshots {
+                    Some("NO_SNAPSHOT_AT_ARRIVAL")
                 } else if !book_available {
                     Some("NO_FRESH_EXECUTION_BOOK")
                 } else {
@@ -336,6 +372,10 @@ impl<'a> ReplayExecution<'a> {
             };
             return Ok((vec![report], reason));
         }
+        if order.product == Product::PredictionClaim && order.buy_budget.is_some() {
+            return Ok((vec![VenueReport { kind: VenueReportKind::Rejected, ..template }],
+                "PREDICTION_BUDGET_REPLAY_UNSUPPORTED"));
+        }
         if order.product == Product::Perpetual {
             match self.venue_positions.check_order(
                 &order.strategy_instance,
@@ -371,6 +411,13 @@ impl<'a> ReplayExecution<'a> {
         let mut cumulative = Qty::ZERO;
         let count = outcome.fills.len();
         let mut disposition = outcome.status.as_str();
+        if order.product == Product::PredictionClaim && outcome.status == MatchStatus::ZeroFilled {
+            disposition = if self.book.best_remaining_price(order.side).is_some() {
+                "LIMIT_OUTSIDE_VISIBLE_BOOK"
+            } else {
+                "NO_VISIBLE_CONTRA_LIQUIDITY"
+            };
+        }
         for (i, fill) in outcome.fills.into_iter().enumerate() {
             if order.product == Product::Perpetual
                 && !self.can_post_margin(order, fill.qty, fill.price, fill.fee)?
@@ -387,8 +434,16 @@ impl<'a> ReplayExecution<'a> {
                 native_trade_id: Some(format!("replay-t{}", self.venue_fills + 1)),
                 price: fill.price,
                 qty: fill.qty,
-                fee: fill.fee_in(&self.config.spot_fees, self.config.fee_bps)?,
-                gross_quote: order.buy_budget.map(|_| fill.principal),
+                fee: if order.product == Product::PredictionClaim {
+                    prediction_taker_fee(fill.qty, fill.price, self.config.fee_bps)?
+                } else {
+                    fill.fee_in(&self.config.spot_fees, self.config.fee_bps)?
+                },
+                gross_quote: if order.product == Product::PredictionClaim || order.buy_budget.is_some() {
+                    Some(fill.principal)
+                } else {
+                    None
+                },
                 ..template.clone()
             };
             if self.config.spot_fees == SpotFeePolicy::Base {

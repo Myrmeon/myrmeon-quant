@@ -44,6 +44,7 @@ pub struct Feed {
     rules: String,
     pending: VecDeque<NormalizedMarketEvent>,
     raw: RawInput,
+    capture_end: Option<Instant>,
 }
 
 impl Feed {
@@ -104,6 +105,7 @@ impl Feed {
             rules: Digest::of_json(market).hex(),
             pending: VecDeque::new(),
             raw: archive.input(),
+            capture_end: c.capture_duration_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
         })
     }
 
@@ -437,8 +439,15 @@ impl Feed {
                 last_ping,
                 reconnects_left,
             } => {
+                let timeout = |end: Instant| {
+                    end.saturating_duration_since(Instant::now()).min(Duration::from_secs(5))
+                };
+                let connect_timeout = self.capture_end.map_or(Duration::from_secs(5), timeout);
+                if connect_timeout.is_zero() {
+                    return Ok(None);
+                }
                 if socket.is_none() {
-                    let mut ws = crate::exchange_network::websocket(url.as_str(), Duration::from_secs(5)).map_err(|e| invalid(&e.to_string()))?;
+                    let mut ws = crate::exchange_network::websocket(url.as_str(), connect_timeout).map_err(|e| invalid(&e.to_string()))?;
                     match ws.get_mut() {
                         MaybeTlsStream::Plain(s) => {
                             s.set_read_timeout(Some(Duration::from_secs(5)))
@@ -463,6 +472,18 @@ impl Feed {
                 }
                 let ws = socket.as_mut().unwrap();
                 loop {
+                    if let Some(end) = self.capture_end {
+                        let remaining = timeout(end);
+                        if remaining.is_zero() {
+                            return Ok(None);
+                        }
+                        match ws.get_mut() {
+                            MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(remaining)),
+                            MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(Some(remaining)),
+                            _ => return Err(invalid("unsupported WS transport")),
+                        }
+                        .map_err(|error| invalid(&error.to_string()))?;
+                    }
                     if last_ping.elapsed() >= Duration::from_secs(8) {
                         ws.send(Message::Text("PING".into()))
                             .map_err(|e| invalid(&e.to_string()))?;

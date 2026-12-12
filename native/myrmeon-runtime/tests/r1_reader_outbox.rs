@@ -197,11 +197,30 @@ fn round9_reader_blackhole_below_capacity_preserves_socket_write_timeout() {
     socket2::SockRef::from(&client).set_send_buffer_size(32768).unwrap();
     set_timeouts(&client, 2000, 250).unwrap();
     let (silent_peer, _) = listener.accept().unwrap();
+    // On Windows, loopback can accept an entire large write despite the
+    // requested send buffer. Establish real backpressure before the probe.
+    use std::io::{ErrorKind, Write};
+    socket2::SockRef::from(&silent_peer).set_recv_buffer_size(32768).unwrap();
+    client.set_nonblocking(true).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut blocked = 0;
+    let pad = [0u8; 65536];
+    while blocked < 5 {
+        assert!(Instant::now() < until, "could not saturate loopback socket");
+        match (&client).write(&pad) {
+            Ok(0) => panic!("loopback peer closed"),
+            Ok(_) => blocked = 0,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                blocked += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("socket priming failed: {err}"),
+        }
+    }
+    client.set_nonblocking(false).unwrap();
     let outbox = PublishOutbox::spawn(client);
-    // A single oversized-for-the-socket but legal IPC frame forces the
-    // pending write. Slow debug JSON encoding must not race a later publish.
     let frames = 1;
-    outbox.publish(frame(1).set("pad", Json::str("a".repeat(4 * 1024 * 1024)))).unwrap();
+    outbox.publish(frame(1).set("pad", Json::str("a".repeat(256 * 1024)))).unwrap();
     let started = Instant::now();
     let (send, received) = std::sync::mpsc::channel();
     let join = std::thread::spawn(move || send.send(outbox.finish()).unwrap());

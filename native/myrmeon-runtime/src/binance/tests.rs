@@ -1355,10 +1355,14 @@ fn usdm_execution_close_position_keeps_its_parent_and_waits_for_late_child_fills
     ]);
     let observed = observe_native_reports(approved_close_usdm(), peer, &[Kind::Canceled]);
     assert_eq!(observed.iter().map(|r| (r.kind, r.qty)).collect::<Vec<_>>(), [
-        (Kind::Unknown, Qty::ZERO), (Kind::Accepted, Qty::ZERO),
-        (Kind::Accepted, Qty::parse("1.4").unwrap()), (Kind::PartiallyFilled, Qty::parse("1.1").unwrap()),
+        // Neither the parent identity alone nor an unverified cumulative
+        // fill can clear UNKNOWN. Only the confirmed child can activate it.
+        (Kind::Unknown, Qty::ZERO),
+        (Kind::Accepted, Qty::parse("1.4").unwrap()), (Kind::Unknown, Qty::ZERO),
+        (Kind::PartiallyFilled, Qty::parse("1.1").unwrap()),
         (Kind::Canceled, Qty::parse("1.1").unwrap()),
     ]);
+    assert_eq!(observed[1].provenance, "binance:close-child");
     assert!(observed.iter().skip(1).all(|r| r.venue_order_id == "algo:88"));
 }
 
@@ -1463,4 +1467,32 @@ fn identity_only_reply_is_valid_for_post_but_not_status_recovery() {
     tracker.unknown_reported = true;
     assert!(tracker.order_query_response(&scope, &ack, &mut reports).is_err());
     assert!(reports.is_empty() && tracker.unknown_reported);
+}
+
+#[test]
+fn terminal_status_with_partial_trade_page_keeps_unknown_until_last_fill() {
+    use myrmeon_core::native_order::NativeOrder as Terms;
+    let mut order = approved(Product::Spot);
+    order.side = Side::Sell;
+    order.native_order = Some(Terms {
+        order_type: "STOP_LOSS".into(),
+        trigger_price: Some(Price::parse("97").unwrap()),
+        ..Terms::default()
+    });
+    let first = r#"{"symbol":"BTCUSDT","orderId":29,"id":101,"price":"96","qty":"0.4","commission":"0.01","commissionAsset":"USDT","time":2010,"isBuyer":false}"#;
+    let last = first.replace("101", "102").replace("0.4", "0.6");
+    let trade_query = vec![("symbol", "BTCUSDT"), ("orderId", "29"), ("fromId", "0"), ("limit", "1000")];
+    let peer = scripted_order_peer(vec![
+        ("POST", "/api/v3/order", vec![("symbol", "BTCUSDT"), ("side", "SELL"), ("quantity", "1"), ("type", "STOP_LOSS"), ("stopPrice", "97"), ("newClientOrderId", "fixture-1"), ("newOrderRespType", "FULL")], r#"{"code":-1007,"msg":"execution status unknown"}"#.into()),
+        ("GET", "/api/v3/order", vec![("symbol", "BTCUSDT"), ("origClientOrderId", "fixture-1")], r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"0","stopPrice":"97","origQty":"1","side":"SELL","type":"STOP_LOSS","timeInForce":"GTC","executedQty":"1","status":"FILLED","updateTime":2010}"#.into()),
+        ("GET", "/api/v3/myTrades", trade_query.clone(), format!("[{first}]")),
+        ("GET", "/api/v3/myTrades", trade_query, format!("[{first},{last}]")),
+    ]);
+    let reports = observe_native_execution(order, peer);
+    assert_eq!(reports.iter().map(|r| (r.kind, r.native_trade_id.as_deref())).collect::<Vec<_>>(), [
+        (Kind::Unknown, None), (Kind::PartiallyFilled, Some("101")),
+        (Kind::Unknown, None), (Kind::Filled, Some("102")),
+    ]);
+    assert_eq!(reports[1].qty, Qty::parse("0.4").unwrap());
+    assert_eq!(reports[3].qty, Qty::parse("0.6").unwrap());
 }

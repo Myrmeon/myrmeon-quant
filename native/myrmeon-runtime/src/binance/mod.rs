@@ -805,7 +805,10 @@ impl Client {
                     matches!(r.provenance.as_str(), "binance:close-child" | "binance:query-working-price"));
             }
             let still_unknown = uncertain || (tracked.unknown_reported && tracked.cumulative != tracked.accounted);
-            if still_unknown && !tracked.terminal && (!tracked.unknown_reported ||
+            // A terminal exchange status may precede the last trade page.
+            // A partial fill or child activation changes the OMS state, so
+            // keep the uncertainty fence until all quantities reconcile.
+            if still_unknown && !tracked.complete() && (!tracked.unknown_reported ||
                 reports.iter().any(|r| matches!(r.kind, Kind::Accepted | Kind::PartiallyFilled))) {
                 reports.push(tracked.report(
                     &client.scope,

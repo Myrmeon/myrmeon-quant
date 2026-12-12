@@ -387,6 +387,9 @@ fn account_proof_expiry_and_actual_reduction() {
     let strategy=StrategyId::new("target").unwrap();
     let mut order=approved(&strategy,"held");
     let mut f=crate::account_watch::Fence{valid_until:Some(12),..Default::default()};
+    f.proof_generation=Some(order.auth_generation+1);
+    assert!(f.order(&order,11));
+    f.proof_generation=Some(order.auth_generation);
     assert!(!f.order(&order,11));
     assert!(f.order(&order,12));
     order.side=Side::Sell;

@@ -132,6 +132,7 @@ impl Watch {
                 self.outcome = "MATCHED";
                 self.mark = snapshot.mark;
                 fence.valid_until = Some(cut.start.saturating_add(self.ttl));
+                fence.proof_generation = Some(cut.generation);
             }
         }
         if !self.busy && now.start >= self.next {
@@ -258,20 +259,33 @@ pub(super) fn tick(rt: &mut Runtime) {
     loss::maintain(rt, new_proof);
 }
 impl Protection {
-    pub(super) fn deny(&self, proposal: &DecisionProposal, mono: &MonoTime) -> bool {
+    pub(super) fn deny(
+        &self,
+        core: &EconomicCore,
+        proposal: &DecisionProposal,
+        mono: &MonoTime,
+    ) -> bool {
         self.fence != Fence::default()
             && self.fence.proposal(
+                core,
                 &proposal.strategy_instance,
                 &proposal.actions,
                 mono.ticks_ns,
+                proposal.auth_generation,
             )
     }
-    pub(super) fn uncertain(&self,rt:&Runtime)->bool{
-        self.blocked || self.fence.conflict || self.fence.valid_until.is_some_and(|e|rt.authority.now().ticks_ns>=e)
+    pub(super) fn uncertain(&self, rt: &Runtime) -> bool {
+        self.blocked
+            || self.watch.as_ref().is_some_and(|w| w.suspect.is_some())
+            || self.fence.conflict
+            || self
+                .fence
+                .stale(rt.core().auth_generation(), rt.authority.now().ticks_ns)
     }
     pub(super) fn status(&self, rt: &Runtime) -> Json {
         let now = rt.authority.now().ticks_ns;
-        let valid = self.fence.valid_until.is_some_and(|t| now < t);
+        let valid =
+            self.fence.valid_until.is_some() && !self.fence.stale(rt.core().auth_generation(), now);
         let watch = self
             .watch
             .as_ref()

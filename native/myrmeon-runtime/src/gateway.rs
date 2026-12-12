@@ -1578,7 +1578,7 @@ impl GatewayWriter {
         let generation_owner = self.auth_generation.clone();
         let grants = {
             let state = gate.lock().map_err(|_| refuse())?;
-            if state.lane_stopped(&lane) {
+            if state.lane_stopped(&lane) || state.risk.as_ref().is_some_and(|r|r.conflict||r.stale(generation,clock.now().ticks_ns)) {
                 return Err(refuse());
             }
             owners.iter().map(|owner| (owner.clone(), state.grant_for(owner))).collect::<Vec<_>>()
@@ -1587,7 +1587,7 @@ impl GatewayWriter {
         Ok(move |write: &mut dyn FnMut() -> std::io::Result<usize>| {
             let mut state = gate.lock().map_err(|_| refuse())?;
             let now = clock.now().ticks_ns;
-            if now > deadline_ns || generation_owner.load(Ordering::Acquire) != generation
+            if state.risk.as_ref().is_some_and(|r|r.conflict||r.stale(generation,now)) || now > deadline_ns || generation_owner.load(Ordering::Acquire) != generation
                 || grants.iter().any(|(owner, grant)|
                     state.grant_for(owner) != *grant || state.strategy_stopped(&lane, owner)
                     || state.identity_conflicts.contains(owner)
@@ -1790,7 +1790,7 @@ impl GatewayWriter {
             }
         }
         if old.mark_until.is_some_and(|deadline|now>=deadline) && next.mark_until!=old.mark_until ||
-          old.loss!=next.loss || old.conflict!=next.conflict ||
+          old.loss!=next.loss || old.conflict!=next.conflict ||old.proof_generation!=next.proof_generation ||
           old.valid_until.is_some_and(|deadline|self.clock.now().ticks_ns>=deadline) && next.valid_until!=old.valid_until {
             state.risk_epoch=state.risk_epoch.saturating_add(1);
         }

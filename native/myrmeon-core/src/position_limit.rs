@@ -21,6 +21,50 @@ impl Exposure {
     }
 }
 
+// Aggregated native reports are not proof of which OTO leg filled.
+// Maximize remaining obligation over the possible allocations of those fills.
+fn list_remainder(
+    total: Cash,
+    working: Cash,
+    qty: Cash,
+    first: Price,
+    second: Price,
+    unspent: Cash,
+) -> Result<Cash> {
+    let pending = total.checked_sub(working)?;
+    if pending.is_negative() || qty > total || unspent.is_negative() {
+        return Err(EconError::Conflict {
+            what: "invalid contingent remainder",
+        });
+    }
+    let a = if first >= second {
+        working.min(qty)
+    } else {
+        qty.checked_sub(pending)?.max(Cash::ZERO)
+    };
+    let b = qty.checked_sub(a)?;
+    Ok(first
+        .mul_qty_ceil(cash_to_qty(a)?)?
+        .checked_add(second.mul_qty_ceil(cash_to_qty(b)?)?)?
+        .min(unspent))
+}
+
+#[test]
+fn pending_fill_report_can_arrive_before_working_leg() {
+    let c = |s| Cash::parse(s).unwrap();
+    let hi = Price::parse("120").unwrap();
+    let lo = Price::parse("80").unwrap();
+    for (a, b) in [(hi, lo), (lo, hi)] {
+        assert_eq!(
+            list_remainder(c("2"), c("1"), c("1"), a, b, c("120")).unwrap(),
+            c("120")
+        );
+        assert_eq!(
+            list_remainder(c("2"), c("1"), c("1"), a, b, c("80")).unwrap(),
+            c("80")
+        );
+    }
+}
 fn remaining(order: &OrderEntry, fee: Bps) -> Result<Exposure> {
     let qty = order.outstanding_qty()?;
     let cash = match order.product {
@@ -49,11 +93,6 @@ fn remaining(order: &OrderEntry, fee: Bps) -> Result<Exposure> {
                 };
                 // Payment consumed from this exact reservation, excluding quote fees.
                 if let Some(working) = terms.working_qty {
-                    let first = Cash::from(working)
-                        .checked_sub(order.filled_qty)?
-                        .max(Cash::ZERO)
-                        .min(qty);
-                    let second = qty.checked_sub(first)?;
                     let working_price = terms.working.as_ref().and_then(|v| v.price).ok_or(
                         EconError::NotFound {
                             what: "working limit",
@@ -67,9 +106,14 @@ fn remaining(order: &OrderEntry, fee: Bps) -> Result<Exposure> {
                         .ok_or(EconError::NotFound {
                             what: "pending limit",
                         })?;
-                    working_price
-                        .mul_qty_ceil(cash_to_qty(first)?)?
-                        .checked_add(pending_price.mul_qty_ceil(cash_to_qty(second)?)?)?
+                    list_remainder(
+                        order.qty,
+                        Cash::from(working),
+                        qty,
+                        working_price,
+                        pending_price,
+                        cap.checked_sub(order.spent_principal)?,
+                    )?
                 } else if terms.exchange_order_count() > 1 {
                     terms
                         .leg_bound()

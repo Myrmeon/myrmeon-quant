@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct Records {
+    pub(super) pnl_cut: u64,
     values: BTreeMap<String, Json>,
     receipts: BTreeMap<String, Json>,
 }
@@ -12,6 +13,7 @@ impl Records {
     pub(super) fn snapshot(&self) -> Json {
         Json::object()
             .set("schema", Json::str("myrmeon-risk-state/1"))
+            .set("pnl_cut", Json::int(self.pnl_cut as i64))
             .set("values", Json::Object(self.values.clone()))
             .set("receipts", Json::Object(self.receipts.clone()))
     }
@@ -25,7 +27,14 @@ impl Records {
                 .cloned()
                 .ok_or(EconError::InvalidJson("risk snapshot map".into()))
         };
+        let pnl_cut = v.uint_field::<u64>("pnl_cut")?;
+        if pnl_cut > seq {
+            return Err(EconError::InvalidJson(
+                "risk valuation ahead of checkpoint".into(),
+            ));
+        }
         let state = Self {
+            pnl_cut,
             values: read("values")?,
             receipts: read("receipts")?,
         };
@@ -89,6 +98,9 @@ impl EconomicCore {
     }
     pub fn pending_fill_count(&self) -> usize {
         self.pending_fills.len()
+    }
+    pub fn pnl_cut(&self) -> u64 {
+        self.risk_records.as_ref().map_or(0, |r| r.pnl_cut)
     }
     pub fn evidence_sequence(&self) -> u64 {
         self.evidence_sequence

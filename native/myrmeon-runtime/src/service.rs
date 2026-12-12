@@ -3955,7 +3955,7 @@ impl Runtime {
         LogicalTime::new(self.timeline.clone(),self.logical_horizon)
     }
     fn admit_scoped(&mut self, session: &AuthenticatedSession, proposal: &DecisionProposal, logical: &LogicalTime, mono: &MonoTime, reference: &BTreeMap<InstrumentId, Price>, books: &BTreeMap<InstrumentId, MarketCut>, deadline:Option<i64>) -> Result<DomainAdmission> {
-        if self.protection.deny(proposal, mono) {
+        if self.protection.deny(self.core(),proposal, mono) {
             let risk_domain=self.domains.route_authenticated(session,proposal)?;
             let admission=self.core_mut().record_rejection(proposal,"RISK_RESTRICTED","account evidence or protection gate",logical,mono)?;
             return Ok(DomainAdmission {risk_domain,admission});
@@ -4836,9 +4836,12 @@ fn flush_core_events(runtime: &mut Runtime) {
     // one economic lane, so every produced batch belongs to that lane's stream. A batch from
     // a foreign stream is retained (never merged into the configured stream) and reported as
     // unsupported: multi-stream JournalOutbox wiring is explicitly out of scope here.
-    for batch in runtime.domains.drain_events() {
+    for mut batch in runtime.domains.drain_events() {
         if batch.risk_domain == runtime.risk_domain {
             protection::loss::financial(runtime,&batch.events);
+            if runtime.core().pending_event_count()>0 {
+                batch.events.extend(runtime.core_mut().drain_events());
+            }
             sync_journal(runtime, batch.events);
         } else {
             runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
@@ -4849,12 +4852,6 @@ fn flush_core_events(runtime: &mut Runtime) {
                     .set("events", Json::int(batch.events.len() as i64)),
             );
             runtime.journal_deferred.push(batch.events);
-        }
-    }
-    if runtime.core().pending_event_count()>0 {
-        for batch in runtime.domains.drain_events(){
-            assert_eq!(batch.risk_domain,runtime.risk_domain);
-            sync_journal(runtime,batch.events);
         }
     }
 }

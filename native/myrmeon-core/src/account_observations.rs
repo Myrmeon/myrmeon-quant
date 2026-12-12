@@ -15,7 +15,7 @@ pub(super) struct AccountObservations {
     conflicts: BTreeMap<Digest, Json>,
     pub(super) decision_conflicts: BTreeMap<Digest, Json>,
     settlements: BTreeMap<String, Json>,
-    transfers: BTreeMap<AssetId,Cash>,
+    transfers: BTreeMap<AssetId,(Cash,u64,i64)>,
     // Funding can arrive without a strategy field. Retain the actual cash recipient
     // separately from the unmodified venue witness, including across later allocations.
     funding_owners: BTreeMap<String, StrategyId>,
@@ -265,7 +265,8 @@ impl AccountObservations {
             let kind = row.str_field("kind")?;
             if kind=="TRANSFER" {
                 let amount=state.transfers.entry(AssetId::new(row.str_field("asset")?)?).or_default();
-                *amount=amount.checked_add(Cash::parse(row.str_field("amount")?)?)?;
+                amount.0=amount.0.checked_add(Cash::parse(row.str_field("amount")?)?)?;
+                amount.1+=1; amount.2=amount.2.max(row.int_field("at_ns")?);
             }
             if kind == "ACCOUNT_FEE" && !Cash::parse(row.str_field("amount")?)?.is_zero() {
                 state.unattributed_cost_count += 1;
@@ -333,7 +334,10 @@ impl EconomicCore {
     /// Observation token for the managed USD-M account. Journal decisions keep their
     /// public financial revisions even when they made no economic change.
     pub fn external_transfers(&self,asset:&AssetId)->Cash{
-        self.account_observations.transfers.get(asset).copied().unwrap_or_default()
+        self.account_observations.transfers.get(asset).copied().unwrap_or_default().0
+    }
+    pub fn transfer_cuts(&self)->impl Iterator<Item=(&AssetId,&(Cash,u64,i64))>{
+        self.account_observations.transfers.iter()
     }
     pub fn usdm_funding_economic_sequence(&self) -> u64 {
         self.account_observations.usdm_economic_sequence
@@ -350,6 +354,11 @@ impl EconomicCore {
             | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective
             | CapitalManagementInstalled => true,
         };
+        if let Some(records)=self.risk_records.as_mut(){
+            if matches!(event.event_type,FillApplied|RecoveryObserved|CapitalManagementInstalled|ReconciliationInstalled|ConflictObserved){
+                records.pnl_cut=event.sequence;
+            }
+        }
         if changes_economics || event.event_type==RecoveryObserved { self.evidence_sequence=event.sequence; }
         if changes_economics && self.account_observations.usdm_origin_ms.is_some() { self.account_observations.usdm_economic_sequence = event.sequence; }
     }
@@ -1429,7 +1438,8 @@ impl EconomicCore {
                     .checked_add(old_due)?
                     .checked_sub(due)?;
                 let net=if kind=="TRANSFER" {
-                    Some(self.external_transfers(&asset).checked_add(amount)?)
+                    let (qty,count,last)=self.account_observations.transfers.get(&asset).copied().unwrap_or_default();
+                    Some((qty.checked_add(amount)?,count.checked_add(1).ok_or(EconError::Overflow("transfer count"))?,last.max(_at)))
                 }else{None};
                 self.ledger
                     .install_unallocated(&asset, balance.max(Cash::ZERO))?;

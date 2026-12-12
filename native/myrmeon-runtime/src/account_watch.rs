@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Fence {
     pub valid_until: Option<i64>,
+    pub proof_generation: Option<u64>,
     pub conflict: bool,
     pub loss: bool,
     pub mark_until: Option<i64>,
@@ -19,7 +20,11 @@ pub(crate) struct Fence {
     pub strategies: BTreeSet<StrategyId>,
 }
 impl Fence {
-    fn deny(&self, strategy: &StrategyId, reduction: bool, now: i64) -> bool {
+    pub fn stale(&self, generation: u64, now: i64) -> bool {
+        self.valid_until.is_some_and(|t| now >= t)
+            || self.proof_generation.is_some_and(|g| g != generation)
+    }
+    fn deny(&self, strategy: &StrategyId, reduction: bool, now: i64, generation: u64) -> bool {
         self.conflict
             || !reduction
                 && (self.loss
@@ -29,30 +34,59 @@ impl Fence {
                         .get(strategy)
                         .is_some_and(|t| now >= *t)
                     || self.strategies.contains(strategy)
-                    || self.valid_until.is_some_and(|t| now >= t))
+                    || self.stale(generation, now))
     }
-    pub fn proposal(&self, owner: &StrategyId, actions: &[Action], now: i64) -> bool {
+    pub fn proposal(
+        &self,
+        core: &EconomicCore,
+        owner: &StrategyId,
+        actions: &[Action],
+        now: i64,
+        generation: u64,
+    ) -> bool {
+        if !self.deny(owner, false, now, generation) {
+            return false;
+        }
         actions.iter().any(|a| {
-            let reduction = match a {
+            if !a.is_placement() {
+                return false;
+            }
+            if self.conflict {
+                return true;
+            }
+            let (product, side, instrument, axis) = match a {
                 Action::PlaceNative {
                     product,
                     side,
-                    reduce_only,
+                    instrument,
+                    native_order,
                     ..
-                } => {
-                    if *product == Product::Perpetual {
-                        *reduce_only
-                    } else {
-                        *side == Side::Sell
-                    }
-                }
-                Action::PlaceIoc { product, side, .. } => {
-                    *product != Product::Perpetual && *side == Side::Sell
-                }
-                Action::BuyFakBudget { .. } => false,
-                _ => return false,
+                } => (
+                    *product,
+                    *side,
+                    instrument,
+                    native_order.perp_position_side().unwrap_or_default(),
+                ),
+                Action::PlaceIoc {
+                    product,
+                    side,
+                    instrument,
+                    ..
+                } => (*product, *side, instrument, Default::default()),
+                _ => return true,
             };
-            self.deny(owner, reduction, now)
+            if product != Product::Perpetual {
+                return side != Side::Sell;
+            }
+            // Core will still reject any reversal or already-reserved size,
+            // and stamps reduce_only on every provable reduction.
+            !core
+                .perp()
+                .position_on(owner, instrument, axis)
+                .is_some_and(|p| {
+                    p.qty.is_positive() && side == Side::Sell
+                        || p.qty.is_negative() && side == Side::Buy
+                })
         })
     }
     pub fn order(&self, o: &ApprovedOrderRef, now: i64) -> bool {
@@ -64,6 +98,7 @@ impl Fence {
                 o.side == Side::Sell
             },
             now,
+            o.auth_generation,
         )
     }
 }

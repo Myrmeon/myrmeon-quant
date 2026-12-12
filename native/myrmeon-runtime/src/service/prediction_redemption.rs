@@ -175,7 +175,7 @@ impl ManagedRedemption {
             self.work = None;
             match observation? {
                 Observation::Resolution(observed) => {
-                    if observed.str_field("status")? == "PAYOUT_DETERMINED" && !runtime.stopped {
+                    if observed.str_field("status")? == "PAYOUT_DETERMINED" && !runtime.stopped && !runtime.protection.uncertain(runtime) {
                         let mono = runtime.authority.now();
                         let logical = runtime.visible_time(&mono, None);
                         let generation = runtime.core().auth_generation();
@@ -214,7 +214,7 @@ impl ManagedRedemption {
         if let Some(observed) = plan.observed_transaction {
             self.launch(move || plan.transport.redemption_receipt(&plan.outcomes, &plan.asset, observed).map(Observation::Receipt))?;
         } else if let Some((end, generation)) = self.ready_to_send {
-            if runtime.journal.durable_prefix() < end {
+            if runtime.protection.uncertain(runtime) || runtime.journal.durable_prefix() < end {
                 return Ok(());
             }
             let deadline = runtime.authority.now().ticks_ns.saturating_add(10_000_000_000);
@@ -229,7 +229,7 @@ impl ManagedRedemption {
                     .map(Observation::Receipt),
                 Recovery::NoPreparedIdentity | Recovery::Unobserved(_) => Ok(Observation::Waiting),
             })?;
-        } else if !runtime.stopped && !runtime.gateway.is_stopped()
+        } else if !runtime.stopped && !runtime.gateway.is_stopped() && !runtime.protection.uncertain(runtime)
             && self.owners.iter().all(|owner| runtime.gateway.strategy_authorized(owner.as_str()))
         {
             self.launch(move || plan.transport.redemption_resolution(&plan.outcomes).map(Observation::Resolution))?;

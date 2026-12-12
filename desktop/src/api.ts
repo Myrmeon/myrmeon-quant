@@ -127,7 +127,7 @@ export async function captureHistory(
   }
 }
 
-export async function experimentRequest<T>(action: "list" | "read" | "record" | "segments" | "select", input: object): Promise<T> {
+export async function experimentRequest<T>(action: "list" | "read" | "record" | "segments" | "select" | "study" | "freeze" | "evaluate", input: object): Promise<T> {
   try {
     return await invoke<T>("research_experiments", { action, input });
   } catch (error) {

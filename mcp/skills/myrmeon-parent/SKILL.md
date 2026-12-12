@@ -83,3 +83,7 @@ Use known host delivery and access behavior; resolve uncertainty before relying 
 **6.1** Integrate the useful contributions into the authored analysis required by `AGENTS.md`. Identify who will complete the objective-level report. Reuse adequate delegated analysis and linked evidence rather than rewriting it mechanically. One report may cover several experiments and contributions; a separately completed research objective may have its own report. Include negative findings, competing explanations and unresolved limitations.
 
 **6.2** Add the concise memory entry with the finding, relevant conditions and report link. Keep earlier evidence and distinguish revised conclusions. Preserve enough current state for unfinished work: active tasks or lanes, the versions in use, pending observations, outstanding responsibility and the next action. Research completion or a method revision does not itself stop a lane or activate a strategy version. Distinguish native execution and data collection from continued agent reasoning, polling and notifications. Describe the follow-up actually arranged; continued agent work requires an active host or configured scheduler.
+
+## Prediction studies
+
+Coordinate independent studies by frozen run ID. Compare matched signals separately from account outcomes. Check sampling-clock warnings, fee assumptions, free-cash drawdown and skipped signals. Use the packaged prediction research guide referenced by AGENTS.md.

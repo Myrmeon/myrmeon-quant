@@ -61,6 +61,7 @@ mcp/myrmeon_mcp_product.py
 mcp/myrmeon_mcp_workbench.py
 mcp/myrmeon_mcp_experiments.py
 mcp/myrmeon_mcp_segments.py
+mcp/myrmeon_mcp_studies.py
 mcp/myrmeon_mcp_reports.py
 mcp/myrmeon_mcp_rustbridge.py
 mcp/myrmeon_mcp_schema.py

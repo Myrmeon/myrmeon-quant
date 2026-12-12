@@ -62,3 +62,7 @@ When an operating decision matters for future work, retain its basis, the action
 ## Relationship to the workspace document
 
 `RSI-WORKSPACE.md` describes the initial physical arrangement, revision references and required loading integration. This method describes how agents retrieve, prepare and maintain the information in that workspace. It consolidates the earlier Research Context draft into one Context Management method; there is no separate result-recording guide to maintain.
+
+## Prediction studies
+
+When retaining prediction studies, store run ID, source commitment, experiment ID, evidence type, exclusion set and prospective or retrospective status. Keep failed cases and distinguish proxy observations from native executions.

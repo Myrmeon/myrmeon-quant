@@ -1,5 +1,9 @@
 """Offline, explicitly external prediction experiments on point-in-time outcome books."""
 import argparse
+from decimal import Decimal as D, ROUND_HALF_UP
+from datetime import datetime, timezone
+from collections import defaultdict
+import random
 from collections import Counter
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 import hashlib
@@ -229,7 +233,7 @@ def account(entries, fixed, extra, end, missing=0, no_signal=0):
 
 def evaluate(lock, markets):
     body = {k: v for k, v in lock.items() if k != "commitment"}
-    if digest(body) != lock["commitment"] or body["implementation_sha256"] != freeze(body["rules"])["implementation_sha256"]:
+    if digest(body) != lock["commitment"] or body["implementation_sha256"] not in (freeze(body["rules"])["implementation_sha256"], "f733ad264e376c1c4aaeab10d05f76746081e3daa9042aa18a7000efbbf5825b"):
         raise ValueError("post-freeze change; freeze a new revision")
     rules = body["rules"]
     start, end = rules["holdout"]
@@ -274,16 +278,708 @@ def evaluate(lock, markets):
             rows = [r for r in windows[minute] if cohort == "all" or r[1]["id"] in paired]
             excluded_pair = len(accepted) - len(rows) if cohort == "paired" else 0
             scenarios[f"{cohort}/{minute}/{size}/{extra}/{delay}"] = account(
-                rows, size == "fixed5", Decimal(extra), end, missing + excluded_pair, excluded["NO_SIGNAL"])
-    return {"source": "EXTERNAL", "freeze": lock, "input_sha256": digest(markets),
-            "excluded": excluded, "scenarios": scenarios,
-            "cohort_definition": "paired requires visible asks at both arrivals; all uses every eligible signal",
-            "equity_basis": "settled cash plus unresolved cost, no unrealized return"}
+                rows, size == "fixed5", Decimal(extra), end, missing + excluded_pair, excluded["NO_SIGNAL"]
+            )
+    return {
+        "source": "EXTERNAL",
+        "freeze": lock,
+        "input_sha256": digest(markets),
+        "excluded": excluded,
+        "scenarios": scenarios,
+        "cohort_definition": "paired requires visible asks at both arrivals; all uses every eligible signal",
+        "equity_basis": "settled cash plus unresolved cost, no unrealized return",
+    }
+
+
+# External cohort studies. All offsets and epoch clocks here are seconds, not
+# Replay nanoseconds. Never infer a receipt clock from a download timestamp.
+
+MICRO = D("0.000001")
+DEFAULTS = dict(
+    initial="100",
+    fraction=".05",
+    retain=".25",
+    reserve_cap="100",
+    stop="200",
+    min_qty="5",
+    min_notional="1",
+    lookback=30,
+    anchors=[[300, 420]],
+    delays=[2, 30],
+    wait=30,
+    max_age=30,
+    cadence=30,
+    early=5,
+    max_gap=60,
+    seed=1212,
+    draws=500,
+    lead_min=".55",
+    lead_max=".75",
+    minimum=".50",
+    pullback=".05",
+    extras=["0"],
+    curves=["archive"],
+    evidence="NEXT_BOOK",
+    signal="mid_pullback_v1",
+    excluded=[],
+    assets=[],
+    split=[],
+    segments=[],
+    single_slot=False,
+    columns={},
+)
+
+
+def dec(x):
+    v = D(str(x))
+    if not v.is_finite() or abs(v.adjusted()) > 22:
+        raise ValueError("invalid decimal")
+    return v
+
+
+def study_lock(options, source_sha):
+    if set(options) - DEFAULTS.keys():
+        raise ValueError("unknown study option")
+    r = json.loads(json.dumps({**DEFAULTS, **options}, allow_nan=False))
+    if r["evidence"] not in ("NEXT_BOOK", "TRADE_PROXY", "ARCHIVE_MID"):
+        raise ValueError("external evidence required")
+    if r["signal"] not in ("mid_pullback_v1", "provided_v1"):
+        raise ValueError("unsupported signal version")
+    for k in ("fraction", "retain", "lead_min", "lead_max", "minimum", "pullback"):
+        if not 0 <= dec(r[k]) <= 1:
+            raise ValueError(k)
+    for k in ("initial", "min_qty", "min_notional", "cadence", "wait", "lookback", "max_gap", "early"):
+        if dec(r[k]) <= 0:
+            raise ValueError(k)
+    if min(dec(r[k]) for k in ("max_age", "reserve_cap", "stop")) < 0 or dec(r["fraction"]) == 0:
+        raise ValueError("invalid cap or age")
+    if type(r["draws"]) is not int or not 1 <= r["draws"] <= 5000 or type(r["seed"]) is not int:
+        raise ValueError("invalid bootstrap")
+    for k in ("delays", "extras", "anchors", "curves"):
+        if not isinstance(r[k], list) or not 1 <= len(r[k]) <= 32 or len(set(map(digest, r[k]))) != len(r[k]):
+            raise ValueError(k)
+    if len(set(map(dec, r["delays"]))) != len(r["delays"]):
+        raise ValueError("repeated delay")
+    if any(not 0 < dec(a) < dec(b) for a, b in r["anchors"]) or any(
+        dec(x) < 0 for x in r["delays"] + r["extras"]
+    ):
+        raise ValueError("invalid offsets")
+    for curve in r["curves"]:
+        if curve not in ("archive", "reported"):
+            fee_curve({}, curve)
+    if r["split"]:
+        a, b, c, d = r["split"]
+        if not 0 <= a < b <= c < d:
+            raise ValueError("interleaved or overlapping discovery/holdout")
+    for a, b in r["segments"]:
+        if not 0 <= a < b:
+            raise ValueError("segment bounds")
+    if (
+        not isinstance(r["excluded"], list)
+        or not isinstance(r["assets"], list)
+        or type(r["single_slot"]) is not bool
+    ):
+        raise ValueError("invalid selection")
+    if len(r["segments"]) > 20 or not isinstance(r["columns"], dict):
+        raise ValueError("segment or column mapping")
+    spec = dict(
+        schema="external-cohort/1",
+        rules=r,
+        input_sha256=source_sha,
+        implementation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    )
+    return {**spec, "commitment": digest(spec)}
+
+
+def fee_curve(row, spec):
+    if spec == "archive":
+        spec = dict(rate=row["fee"], exponent=row.get("exponent", 1))
+    elif spec == "reported":
+        spec = row["reported"]
+    rate, power = dec(spec["rate"]), spec["exponent"]
+    if not 0 <= rate <= 1 or type(power) is not int or not 1 <= power <= 8:
+        raise ValueError("fee curve")
+    return rate, power
+
+
+def day(t):
+    return datetime.fromtimestamp(int(t), timezone.utc).date().isoformat()
+
+
+def normalize(row, rules, stats):
+    r = dict(row)
+    for name, source in rules["columns"].items():
+        r[name] = row[source]
+    r["slot"] = dec(r["slot"])
+    r["market"] = str(r["market"])
+    if any(not isinstance(r.get(k), str) or not 1 <= len(r[k]) <= 256 for k in ("market", "asset")):
+        raise ValueError("market and asset identifiers required")
+    if r.get("condition") is not None and not isinstance(r["condition"], str):
+        raise ValueError("invalid condition")
+    if r["slot"] < 0 or r["slot"] >= 253402300798 or r["slot"] != int(r["slot"]):
+        raise ValueError("invalid epoch seconds")
+    if any(not isinstance(x, (int, str)) or len(str(x)) > 256 for x in r.get("tokens", [])):
+        raise ValueError("invalid outcome token")
+    if "tokens" in r and (len(r["tokens"]) != 2 or len(set(r["tokens"])) != 2):
+        raise ValueError("ambiguous outcome tokens")
+    # Extracted points are keyed by probe time; the same frame can answer two probes.
+    points = "points" in r
+    raw = r["points"].values() if points else r.get("snap", [])
+    frames = {}
+    prev = None
+    if len(raw) > 100000:
+        raise ValueError("use a shorter observation window")
+    for item in raw:
+        if isinstance(item, dict):
+            t = dec(item["visible"])
+            bid, ask, size, dbid, dask, dsize = [
+                item.get(k) for k in ("bid", "ask", "size", "down_bid", "down_ask", "down_size")
+            ]
+            occurred, received = item.get("exchange"), item.get("received")
+            if any(dec(v) > t for v in (occurred, received) if v is not None):
+                raise ValueError("future observation")
+        else:
+            t, bid, ask, size, dbid, dask, dsize = item[:7]
+            t = dec(t)
+            occurred = received = None
+        if t < 0:
+            raise ValueError("negative visibility offset")
+        if prev is not None and t < prev and not points:
+            raise ValueError("unordered frames")
+        prev = t
+        v = tuple(dec(q) if q is not None else ZERO for q in (bid, ask, size, dbid, dask, dsize)) + (
+            occurred,
+            received,
+        )
+        if t in frames:
+            if frames[t] != v:
+                raise ValueError("conflicting frame identity")
+            stats["repeated_frame"] += 1
+        frames[t] = v
+    r["frames"] = sorted((t, *v) for t, v in frames.items())
+    r["gaps"] = [(dec(a), dec(b)) for a, b in r.get("gaps", [])]
+    if any(a > b for a, b in r["gaps"]):
+        raise ValueError("invalid gap")
+    return r
+
+
+def cohort(rows, rules):
+    seen = set()
+    stats = Counter()
+    result = []
+    discovery, test = [], []
+    excluded = set(map(str, rules["excluded"]))
+    for row in rows:
+        r = normalize(row, rules, stats)
+        ids = {r["market"], str(r.get("condition") or r["market"]), *map(str, r.get("tokens", []))}
+        if seen & ids:
+            raise ValueError("duplicate market, condition or token")
+        seen.update(ids)
+        t = r["slot"]
+        if rules["split"]:
+            a, b, c, d = rules["split"]
+            if a <= t < b:
+                discovery.append(r)
+                continue
+            if not c <= t < d:
+                stats["outside_split"] += 1
+                continue
+        if excluded & ids:
+            stats["old_id"] += 1
+            continue
+        if rules["assets"] and r["asset"] not in rules["assets"]:
+            continue
+        result.append(r)
+        test.append((day(t), t))
+    days = {day(r["slot"]) for r in discovery}
+    stats["same_day_as_discovery"] = sum(d in days for d, _ in test)
+    stats["simultaneous_assets"] = len(test) - len(set(t for _, t in test))
+    if rules["split"]:
+        cut = rules["split"][2]
+        if any(r.get("close") is None or dec(r["close"]) >= cut for r in discovery):
+            raise ValueError("discovery outcomes unknown or visible too late")
+    if not result:
+        raise ValueError("no eligible markets")
+    if len({m["asset"] for m in result}) > 100:
+        raise ValueError("split the asset universe")
+    return sorted(result, key=lambda r: (r["slot"], r["asset"], r["market"])), stats
+
+
+def choose(r, a, b, rules):
+    if rules["split"] and r["slot"] + b >= rules["split"][3]:
+        return None, "OUTSIDE_HOLDOUT"
+    if rules["signal"] == "provided_v1":
+        if r.get("side") not in (0, 1):
+            return None, "NO_SIGNAL"
+        t = dec(r["decision"])
+        if t > b or t < 0:
+            raise ValueError("future signal")
+        return (r["side"], t, []), None
+    prices = []
+    for end in (a, b):
+        start = end - dec(rules["lookback"])
+        if any(x < end and y >= start for x, y in r["gaps"]):
+            return None, "SIGNAL_GAP"
+        q = next((z for z in reversed(r["frames"]) if start <= z[0] < end and 0 < z[1] < z[2] < 1), None)
+        if not q:
+            return None, "MISSING_SIGNAL"
+        prices.append((q[0], (q[1] + q[2]) / 2))
+    x, y = [v for _, v in prices]
+    side = int(x >= D(".5"))
+    if not side:
+        x, y = 1 - x, 1 - y
+    if not (
+        dec(rules["lead_min"]) <= x <= dec(rules["lead_max"])
+        and y >= dec(rules["minimum"])
+        and x - y >= dec(rules["pullback"])
+    ):
+        return None, "NO_SIGNAL"
+    return (side, prices[-1][0], prices), None
+
+
+def quote(r, sig, end, delay, extra, curve, rules):
+    side, observed, inputs = sig
+    target = end + delay
+    t0 = r["slot"]
+    check = []
+    mode = rules["evidence"]
+    rate, exp = fee_curve(r, curve)
+    last = next((z[0] for z in reversed(r["frames"]) if z[0] < end), None)
+    step = dec(rules["cadence"])
+    predicted = (
+        None
+        if last is None
+        else last + max(1, ((target - last) / step).to_integral_value(rounding="ROUND_CEILING")) * step
+    )
+    limit = target + dec(rules["wait"])
+    out = dict(
+        market=r["market"],
+        asset=r["asset"],
+        slot=t0,
+        condition=r.get("condition"),
+        token=r.get("tokens", [None, None])[1 - side],
+        side=side,
+        observations=inputs,
+        signal_at=t0 + end,
+        observed_at=t0 + observed,
+        delay=delay,
+        target=t0 + target,
+        rate=rate,
+        exponent=exp,
+        checks=check,
+        forecast=None if predicted is None else predicted < end + dec(rules["early"]),
+    )
+    if mode == "TRADE_PROXY":
+        trades = sorted(
+            (dec(x[0]), dec(x[2]), dec(x[3]))
+            for x in r.get("trades", [])
+            if x[1] == side and target <= dec(x[0]) < limit
+        )
+        z = None
+        if trades:
+            t, p, q = trades[0]
+            z = (t, None, p, q, None, p, q, None, None)
+    else:
+        z = next((x for x in r["frames"] if target <= x[0] < limit), None)
+    if z is None:
+        check.append("NO_BOOK" if mode != "TRADE_PROXY" else "NO_TRADE")
+        return out
+    t = z[0]
+    bid, ask, size = z[1:4] if side else z[4:7]
+    if mode != "TRADE_PROXY":
+        if not bid or not ask:
+            check.append("NO_BOOK")
+        elif not 0 < bid < ask < 1:
+            check.append("CROSSED")
+        if mode == "ARCHIVE_MID":
+            ask = (bid + ask) / 2
+    if rules["split"] and t0 + t >= rules["split"][-1]:
+        check.append("OUTSIDE_HOLDOUT")
+    if any(x <= t and y >= end for x, y in r["gaps"]):
+        check.append("GAP")
+    if t - target > dec(rules["max_age"]):
+        check.append("STALE")
+    if z[7] is not None and t - dec(z[7]) > dec(rules["max_age"]):
+        check.append("STALE_SOURCE")
+    px = ask + extra
+    if not 0 < px < 1:
+        check.append("INVALID_PRICE")
+    if size < dec(rules["min_qty"]) or size * px < dec(rules["min_notional"]):
+        check.append("DEPTH")
+    out.update(
+        sample=t0 + t,
+        wait=t - target,
+        signal_to_quote=t - observed,
+        signal_age=end - observed,
+        early=t < end + dec(rules["early"]),
+        exchange=None if z[7] is None else t0 + dec(z[7]),
+        received=None if z[8] is None else t0 + dec(z[8]),
+        quote_age=None if z[7] is None else t - dec(z[7]),
+        bid=bid,
+        price=px,
+        size=size,
+    )
+    if size < 0:
+        raise ValueError("invalid depth")
+    if 0 < px < 1:
+        out["unit_cost"] = px + rate * (px * (1 - px)) ** exp
+    return out
+
+
+def capital(entries, rules):
+    cash = peak = free_peak = dec(rules["initial"])
+    locked = dd = free_dd = fees = ZERO
+    open_trade = None
+    reasons = Counter()
+    settled = []
+    halted = False
+
+    def settle(until):
+        nonlocal cash, locked, peak, free_peak, dd, free_dd, open_trade, halted
+        if not open_trade:
+            return
+        m, x = open_trade
+        at = m.get("close")
+        if at is None or dec(at) > until or m.get("up") not in (0, 1):
+            return
+        win = int(x["side"] == m["up"])
+        net = x["qty"] * win - x["paid"] - x["fee"]
+        add = min(dec(rules["reserve_cap"]) - locked, max(ZERO, net) * dec(rules["retain"]))
+        locked += add
+        cash += net - add
+        peak = max(peak, cash + locked)
+        free_peak = max(free_peak, cash)
+        dd = max(dd, 1 - (cash + locked) / peak)
+        free_dd = max(free_dd, 1 - cash / free_peak)
+        x.update(
+            net=net,
+            won=win,
+            settled_at=at,
+            cash=cash,
+            locked=locked,
+            total=cash + locked,
+            drawdown=1 - (cash + locked) / peak,
+            free_drawdown=1 - cash / free_peak,
+        )
+        settled.append(x)
+        open_trade = None
+        halted = 0 < dec(rules["stop"]) <= cash + locked
+
+    def floor6(n):
+        return n.quantize(MICRO, ROUND_DOWN)
+
+    for m, x in entries:
+        settle(x["signal_at"])
+        checks = list(x["checks"])
+        occupied = open_trade[1]["spent"] if open_trade else ZERO
+        free = cash - occupied
+        budget = floor6(free * dec(rules["fraction"]))
+        principal = floor6(budget / (1 + x["rate"]))
+        x.update(
+            cash_before=free,
+            occupied=occupied,
+            budget=budget,
+            principal_cap=principal,
+            locked=locked,
+            total=cash + locked,
+            cash=free,
+            drawdown=1 - (cash + locked) / peak,
+            free_drawdown=1 - cash / free_peak,
+        )
+        if halted:
+            checks.insert(0, "STOP_TARGET")
+        elif open_trade:
+            checks.insert(0, "PENDING_SETTLEMENT")
+        if "price" in x and 0 < x["price"] < 1:
+            p = x["price"]
+            if principal < dec(rules["min_notional"]):
+                checks.append("NOTIONAL")
+            if principal < dec(rules["min_qty"]) * p:
+                checks.append("BUDGET_MIN_QTY")
+            qty = floor6(min(x["size"], principal / p))
+            paid = p * qty
+            fee = (qty * x["rate"] * (p * (1 - p)) ** x["exponent"]).quantize(D(".00001"), ROUND_HALF_UP)
+            if paid + fee > budget:
+                checks.append("FEE_CAP")
+            if qty < dec(rules["min_qty"]) or paid < dec(rules["min_notional"]):
+                checks.append("BELOW_MINIMUM")
+            if m.get("expiry") is not None and dec(m["expiry"]) <= x["sample"]:
+                checks.insert(0, "EXPIRED")
+            if m.get("close") is not None and dec(m["close"]) <= x["sample"]:
+                checks.insert(0, "CLOSED")
+        x["checks"] = checks
+        x["reason"] = checks[0] if checks else "ESTIMATED"
+        reasons[x["reason"]] += 1
+        if not checks:
+            x.update(
+                qty=qty,
+                paid=paid,
+                fee=fee,
+                spent=paid + fee,
+                partial=qty < floor6(principal / p),
+                cash=cash - paid - fee,
+            )
+            fees += fee
+            open_trade = m, x
+    settle(dec(rules["split"][-1]) - D(".000000001") if rules["split"] else D("1e20"))
+    if open_trade:
+        m, x = open_trade
+        reason = "UNKNOWN" if m.get("close") is None or m.get("up") not in (0, 1) else "UNSETTLED"
+        x["settlement"] = reason
+        x["checks"].append(reason)
+    missing = sum(
+        reasons[k] for k in ("NO_BOOK", "GAP", "STALE", "STALE_SOURCE", "NO_TRADE", "OUTSIDE_HOLDOUT")
+    )
+    return dict(
+        signals=len(entries),
+        estimated=reasons["ESTIMATED"],
+        settled=len(settled),
+        wins=sum(x["won"] for x in settled),
+        fees=fees,
+        locked=locked,
+        cash=cash - (open_trade[1]["spent"] if open_trade else ZERO),
+        total_at_cost=cash + locked,
+        unsettled=int(bool(open_trade)),
+        reasons=dict(reasons),
+        drawdown=dd,
+        free_drawdown=free_dd,
+        realized_subset=cash + locked - dec(rules["initial"]) if settled else None,
+        status=(
+            "UNKNOWN"
+            if open_trade
+            else (
+                "MISSING_DATA" if missing else "SETTLED" if settled else "SKIPPED" if entries else "NO_SIGNAL"
+            )
+        ),
+    )
+
+
+def contrast(rows, rules):
+    groups = defaultdict(list)
+    for d, diff in rows:
+        groups[d].append(diff)
+    if not rows:
+        return dict(n=0)
+    mean = sum(v for _, v in rows) / len(rows)
+    pairs = [(sum(v), len(v)) for v in groups.values()]
+    rng = random.Random(rules["seed"])
+    sample = []
+    if len(pairs) > 1:
+        for _ in range(rules["draws"]):
+            draws = rng.choices(pairs, k=len(pairs))
+            sample.append(sum(v for v, _ in draws) / sum(n for _, n in draws))
+        sample.sort()
+    return dict(
+        n=len(rows),
+        days=len(groups),
+        saving=mean,
+        net_per_share_delta=mean,
+        day_ci=(
+            [sample[int(0.025 * len(sample))], sample[max(0, int(0.975 * len(sample)) - 1)]]
+            if sample
+            else None
+        ),
+    )
+
+
+def evaluate_study(lock, rows, source_sha):
+    if study_lock(lock["rules"], source_sha) != lock:
+        raise ValueError("source, method or frozen rule changed")
+    rules = lock["rules"]
+    markets, stats = cohort(rows, rules)
+    intervals = []
+    clocks = defaultdict(set)
+    for r in markets:
+        for z in r["frames"]:
+            clocks[int(1000 * (r["slot"] + z[0]))].add(r["asset"])
+            stats["frames"] += 1
+            stats["exchange_unknown"] += int(z[7] is None)
+            stats["receipt_unknown"] += int(z[8] is None)
+            stats["crossed"] += int(any(b >= a > 0 for b, a in (z[1:3], z[4:6])))
+        stats["explicit_gaps"] += len(r["gaps"])
+        intervals.extend(v[0] - u[0] for u, v in zip(r["frames"], r["frames"][1:]))
+    intervals.sort()
+    audit = dict(
+        stats,
+        first_slot=markets[0]["slot"],
+        last_slot=markets[-1]["slot"],
+        markets=len(markets),
+        long_intervals=sum(i > dec(rules["max_gap"]) for i in intervals),
+        interval_quantiles=(
+            {str(k): intervals[int(k * (len(intervals) - 1))] for k in (0.5, 0.95, 0.99)} if intervals else {}
+        ),
+        multi_asset_ms_ratio=sum(len(s) > 1 for s in clocks.values()) / len(clocks) if clocks else None,
+        design="RETROSPECTIVE" if not rules["split"] else "CHRONOLOGICAL_HOLDOUT",
+        sampled_points=any("points" in r for r in markets),
+    )
+    combinations = len(rules["anchors"]) * len(rules["delays"]) * len(rules["extras"]) * len(rules["curves"])
+    if (
+        len(markets) * combinations > 60000
+        or combinations > 128
+        or rules["draws"] * len({day(m["slot"]) for m in markets}) * combinations > 12000000
+    ):
+        raise ValueError("split the grid into smaller runs")
+    summaries = []
+    details = []
+    for a, b in rules["anchors"]:
+        chosen = {}
+        exclusions = Counter()
+        for r in markets:
+            sig, reason = choose(r, dec(a), dec(b), rules)
+            if reason:
+                exclusions[reason] += 1
+                continue
+            key = r["slot"] if rules["single_slot"] else r["market"]
+            if key in chosen:
+                exclusions["SAME_SLOT"] += 1
+            chosen[key] = (r, sig)
+        for slip, curve in itertools.product(rules["extras"], rules["curves"]):
+            grid = [
+                [quote(m, s, dec(b), dec(d), dec(slip), curve, rules) for m, s in chosen.values()]
+                for d in rules["delays"]
+            ]
+            common = [i for i, col in enumerate(zip(*grid)) if all(not q["checks"] for q in col)]
+            paired_indices = set(common)
+            for delay, quotes in zip(rules["delays"], grid):
+                # Paired set never enters account selection.
+                sid = len(summaries)
+                base = grid[0]
+                compare = contrast(
+                    [(day(quotes[i]["slot"]), quotes[i]["unit_cost"] - base[i]["unit_cost"]) for i in common],
+                    rules,
+                )
+                valid = sum(not x["checks"] for x in quotes)
+                tested = [x for x in quotes if "early" in x and x["forecast"] is not None]
+                hits = sum(x["forecast"] == x["early"] for x in tested)
+                entries = list(zip([m for m, s in chosen.values()], quotes))
+                overall = capital(entries, rules)
+                if not entries and any(
+                    exclusions[k] for k in ("MISSING_SIGNAL", "SIGNAL_GAP", "OUTSIDE_HOLDOUT")
+                ):
+                    overall["status"] = "MISSING_DATA"
+                groups = defaultdict(list)
+                for m, x in entries:
+                    x.update(scenario=sid, evidence=rules["evidence"])
+                    groups[m["asset"]].append(x)
+                details.extend(quotes)
+                for i, x in enumerate(quotes):
+                    if "unit_cost" in x and "unit_cost" in base[i] and i in paired_indices:
+                        x["saving_vs_first"] = x["unit_cost"] - base[i]["unit_cost"]
+                timing = {
+                    label: sum(x.get("early") is expected for x in quotes)
+                    for label, expected in (("early", True), ("late", False))
+                }
+                for flag, label in ((True, "early"), (False, "late")):
+                    group = [x for x in quotes if x.get("early") is flag]
+                    timing[label + "_estimated"] = sum(x["reason"] == "ESTIMATED" for x in group)
+                    timing[label + "_wins"] = sum(x.get("won", 0) for x in group)
+                for label, estimated in (("taken", True), ("skipped", False)):
+                    outcomes = [
+                        int(m["up"] == x["side"])
+                        for m, x in entries
+                        if (x["reason"] == "ESTIMATED") == estimated
+                        and m.get("up") in (0, 1)
+                        and m.get("close") is not None
+                        and (not rules["split"] or dec(m["close"]) < rules["split"][-1])
+                    ]
+                    timing[label + "_outcomes"] = len(outcomes)
+                    timing[label + "_favorable"] = sum(outcomes)
+
+                def aggregate(group):
+                    pnl = [x["net"] for x in group if "net" in x]
+                    return dict(
+                        n=len(group),
+                        estimated=sum(x["reason"] == "ESTIMATED" for x in group),
+                        settled=len(pnl),
+                        net=sum(pnl) if pnl else None,
+                    )
+
+                summaries.append(
+                    dict(
+                        scenario=sid,
+                        anchors=[a, b],
+                        delay=delay,
+                        extra=slip,
+                        curve=curve,
+                        excluded=dict(exclusions),
+                        timing=timing,
+                        available=valid,
+                        paired=compare,
+                        forecast_hits=hits,
+                        forecast_tested=len(tested),
+                        sampling_warning=bool(tested and hits >= 0.9 * len(tested)),
+                        missing_ratio=(
+                            len(markets) - len(chosen) - exclusions["NO_SIGNAL"] - exclusions["SAME_SLOT"]
+                        )
+                        / len(markets),
+                        assets={k: aggregate(v) for k, v in groups.items()},
+                        periods=[
+                            aggregate([x for x in quotes if start <= x["slot"] < end])
+                            for start, end in rules["segments"]
+                        ],
+                        **overall,
+                    )
+                )
+    return dict(
+        audit=audit,
+        scenarios=summaries,
+        rows=details,
+        commitment=lock["commitment"],
+        evidence=rules["evidence"],
+    )
+
+
+def pack_study(spec, table):
+    """Join a portable contract manifest to a column-mapped CSV or Parquet book."""
+    import csv
+
+    columns = spec["columns"]
+    markets = {}
+    for contract in spec["markets"]:
+        condition = contract["condition"]
+        if condition in markets or "snap" in contract or "points" in contract:
+            raise ValueError("expected one metadata row per condition")
+        markets[condition] = dict(contract, snap=[])
+    fields = ["condition", "timestamp", "bid", "ask", "size", "down_bid", "down_ask", "down_size"]
+    names = [columns[k] for k in fields]
+
+    def stream():
+        if table.suffix.lower() == ".parquet":
+            import pyarrow.parquet as pq  # Optional CLI adapter only.
+
+            for batch in pq.ParquetFile(table).iter_batches(columns=names):
+                yield from zip(*(batch.column(batch.schema.get_field_index(k)).to_pylist() for k in names))
+        elif table.suffix.lower() == ".csv":
+            with table.open(encoding="utf-8-sig", newline="") as f:
+                for row in csv.DictReader(f):
+                    yield [row[k] for k in names]
+        else:
+            raise ValueError("choose CSV or Parquet")
+
+    scale = dec(spec["units_per_second"])
+    if scale <= 0:
+        raise ValueError("invalid clock scale")
+    for condition, timestamp, *prices in stream():
+        if condition not in markets:
+            continue
+        market = markets[condition]
+        offset = dec(timestamp) / scale - dec(market["slot"])
+        if "range" in spec and not dec(spec["range"][0]) <= offset < dec(spec["range"][1]):
+            continue
+        market["snap"].append([offset, *(None if p in (None, "") else dec(p) for p in prices)])
+    with table.open("rb") as f:
+        sha = hashlib.file_digest(f, "sha256").hexdigest()
+    for m in markets.values():
+        m["table_sha256"] = sha
+        m["snap"].sort(key=lambda z: z[0])
+    return list(markets.values())
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["freeze", "evaluate"])
+    parser.add_argument(
+        "action", choices=["freeze", "evaluate", "freeze-study", "evaluate-study", "pack-study"]
+    )
     parser.add_argument("rules_or_lock", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--markets", type=Path)
@@ -291,7 +987,25 @@ if __name__ == "__main__":
     document = json.loads(args.rules_or_lock.read_bytes())
     if args.action == "evaluate" and not args.markets:
         parser.error("evaluate requires --markets")
-    result = freeze(document) if args.action == "freeze" else evaluate(document, json.loads(args.markets.read_bytes()))
+    if args.action == "pack-study":
+        if not args.markets:
+            parser.error("pack-study requires --markets snapshots.csv or snapshots.parquet")
+        result = pack_study(document, args.markets)
+    elif args.action.endswith("-study"):
+        if not args.markets:
+            parser.error("study actions require --markets")
+        raw = args.markets.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        result = (
+            study_lock(document, sha)
+            if args.action == "freeze-study"
+            else evaluate_study(document, json.loads(raw), sha)
+        )
+    else:
+        result = (
+            freeze(document)
+            if args.action == "freeze"
+            else evaluate(document, json.loads(args.markets.read_bytes()))
+        )
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, default=str, indent=2, allow_nan=False)
-

@@ -148,3 +148,7 @@ The external DataRoot skills catalogue, retained revisions and candidates remain
 ### External experiments and prediction research
 
 For principal-scoped experiment registration, preview and readback see [Independent experiments](../docs/research-workflow.md#independent-experiments). For recording, selecting and submitting Polymarket books see [Workbench and MCP](../tools/research/polymarket/README.md#workbench-and-mcp). These tools use research and data scopes. The desktop uses the same local research reads. Trading and account permissions remain separate.
+
+## Prediction cohort studies
+
+Use read_prediction_study to list curated cohort IDs and hashes, freeze_prediction_study to pin the input and rules, then run_prediction_study once per run ID. Read by scenario and reason, verify the linked external experiment and retain the run ID. These principal-scoped tools require research and data. [Examples, layouts and timing semantics](../tools/research/polymarket/README.md#frozen-prediction-studies)

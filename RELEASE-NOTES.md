@@ -66,3 +66,7 @@ Backtest and Paper execution, including Paper historical reads, have been exerci
 Replay and Paper model visible liquidity and IOC/FAK. Venue-specific passive queues, liquidation, automatic historical funding settlement and general prediction-market payout simulation are outside the qualified simulation. [Execution modes](docs/capabilities/Modes-and-operations.md)
 
 This edition uses Myrmeon format names for Journal, strategy and MCP records. Install it alongside earlier deployments with a fresh ConfigRoot and a dedicated empty database for connected lanes. You can keep the selected DataRoot, custom Skills, reports, research memory and raw files in place. [Installing alongside an earlier edition](docs/MIGRATION.md)
+
+## r6 research update
+
+Freeze Polymarket cohorts, audit sampling and compare delay, fee and price scenarios from Backtests and experiments or MCP. Inspect per-signal exclusions, free cash, retained profits and total drawdown. Studies export linked Markdown and JSON evidence. Estimates remain separate from native Replay. Existing research records are preserved.

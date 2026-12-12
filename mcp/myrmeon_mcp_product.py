@@ -17,6 +17,7 @@ import myrmeon_mcp_polymarket as polymarket
 import myrmeon_mcp_workbench as workbench
 import myrmeon_mcp_experiments as experiments
 import myrmeon_mcp_segments as segments
+import myrmeon_mcp_studies as studies
 from myrmeon_mcp_reports import page as report_page
 from myrmeon_mcp_ledger import EFFECT_CONTROL, atomic_write_text, canonical_json, sha256_text
 from myrmeon_mcp_rustbridge import BridgeError, sha256_file
@@ -169,7 +170,7 @@ DESCRIPTIONS = {
     "read_backtest_result": "Read the complete Rust report or a named top-level field for your backtest. Large reports use byte-offset base64 pages with SHA-256 for exact reassembly.",
 }
 
-for module in (experiments, segments):
+for module in (experiments, segments, studies):
     SCHEMAS.update(module.SCHEMAS)
     DESCRIPTIONS.update(module.DESCRIPTIONS)
     SCOPES.update({name: ("research", "data") for name in module.SCHEMAS})
@@ -551,7 +552,7 @@ class Product:
         return result
 
     def call(self, name, args, ledger):
-        for module in (experiments, segments):
+        for module in (experiments, segments, studies):
             if name in module.SCHEMAS:
                 return module.call(self, name, args, ledger)
         if name in workbench.SCHEMAS:

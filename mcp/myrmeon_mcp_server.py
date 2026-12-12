@@ -2924,7 +2924,7 @@ async def on_call_tool(
         )
         return _tool_error(name, "INVALID_ARGUMENTS", str(violation))
     try:
-        if (name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS
+        if (name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
                 or name in product.CAPITAL_ACTIONS or name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
                     "list_market_captures", "read_market_capture", "read_recent_market",
                     "submit_single_contract",

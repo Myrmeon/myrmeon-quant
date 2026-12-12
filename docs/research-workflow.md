@@ -134,3 +134,7 @@ Use UTC half-open intervals. Declare source IDs and hashes from the original acq
 Read back `read_research_experiment` with the returned `experiment_id`, then use `list_research_experiments` with `report_id` and verify the identical ID. The default list is external. Use `source: "ALL"` or `"NATIVE"` and pass the returned `before` object unchanged for the next page. Retry an identical registration to recover it. Include `parent_id` when revising a rule or window. Retain prior revisions and identify post-hoc changes. A missing file or digest mismatch invalidates that reference. Preserve the record and recover the original bytes or issue a revision.
 
 See [recording and validation](../tools/research/polymarket/README.md#workbench-and-mcp) for the public Reader and held-out cost comparisons.
+
+## Paired execution estimates
+
+Use [frozen prediction studies](../tools/research/polymarket/README.md#frozen-prediction-studies) to replay each cash path independently and compare common signals separately. Inspect sampling bias, unsettled costs and skipped opportunities before attributing performance. Keep native results, later-book estimates, trade proxies and archive midpoints distinct.

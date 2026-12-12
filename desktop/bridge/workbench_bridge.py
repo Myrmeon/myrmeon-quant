@@ -550,7 +550,8 @@ def research_pending(_params):
 def research_experiments(params):
     tools = {"list": "list_research_experiments", "read": "read_research_experiment",
              "record": "record_prediction_books", "segments": "list_prediction_segments",
-             "select": "select_prediction_segment"}
+             "select": "select_prediction_segment",
+             "study": "read_prediction_study", "freeze": "freeze_prediction_study", "evaluate": "run_prediction_study"}
     tool = tools.get(params.get("action"))
     args = params.get("input", {})
     if not tool or not isinstance(args, dict):

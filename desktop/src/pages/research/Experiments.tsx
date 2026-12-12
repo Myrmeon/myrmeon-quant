@@ -1,3 +1,4 @@
+import { Study } from "./Study";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { experimentRequest } from "../../api";
@@ -59,6 +60,7 @@ export function ExperimentList({language, selected, onRun, onSelect, onReport}: 
   });
   const record = detail.data?.experiment;
   return <>
+    <Study language={language} onSelect={onSelect} />
     <div className="tabs">
       {(Object.keys(sources) as (keyof typeof sources)[]).map(key =>
         <button key={key} aria-pressed={key === source} className={source === key ? "tab on" : "tab"}

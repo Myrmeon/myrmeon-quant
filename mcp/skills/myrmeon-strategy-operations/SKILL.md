@@ -51,3 +51,7 @@ After a consequential action, inspect what the product and market actually did. 
 Use a comparison that addresses the original reason for the action. For instance, if a change was intended to reduce missed opportunities, inspect opportunity-to-order and order-to-fill behavior under relevant conditions before crediting changes in total return to that adjustment. If a new signal was adopted, test its premise rather than judging it only by the next profitable or losing trade. If the available follow-up is too short or conditions changed, retain the uncertainty and choose the next informative observation.
 
 Revise the operating judgment in light of this evidence. Identify which assumption or explanation changed, what remains unresolved, and when it is worth reconsidering the decision. Feed meaningful findings into the existing research and context methods, including evidence that argues against an adopted strategy or suggests a new line of inquiry. Preserve enough of the decision, conditions, action and actual result to resume without inventing a separate record for every observation. Use the same method in interactive or unattended work; the working arrangement determines communication, not the quality of the operating reasoning.
+
+## Prediction studies
+
+Prediction study estimates cannot authorize trading. Before treating an apparent advantage as executable, check visibility at arrival, depth, costs, settlement and native evidence. Retain negative transfer results.

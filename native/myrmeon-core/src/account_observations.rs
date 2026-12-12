@@ -331,18 +331,18 @@ impl EconomicCore {
     }
 
     pub(super) fn record_usdm_economic_transition(&mut self, event: &DomainEvent) {
-        if self.account_observations.usdm_origin_ms.is_none() { return; }
         use DomainEventType::*;
         let changes_economics = match event.event_type {
             DecisionAccepted => ["orders", "cancellations"].iter().any(|key| event.payload.get(key)
                 .and_then(Json::as_array).is_some_and(|rows| !rows.is_empty())),
-            DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
+            RiskProtectionChanged | DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
             RecoveryObserved => event.payload.str_field("disposition") != Ok("USD_M_FUNDING_WINDOW"),
             OrderInstalled | ReservationReleased | TransportInstalled | OrderSent | OrderAcknowledged
             | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective
             | CapitalManagementInstalled => true,
         };
-        if changes_economics { self.account_observations.usdm_economic_sequence = event.sequence; }
+        if changes_economics || event.event_type==RecoveryObserved { self.evidence_sequence=event.sequence; }
+        if changes_economics && self.account_observations.usdm_origin_ms.is_some() { self.account_observations.usdm_economic_sequence = event.sequence; }
     }
 
     /// Bounded status summary. Complete originals and postings remain in the Journal.
@@ -351,10 +351,10 @@ impl EconomicCore {
         let observations = &self.account_observations;
         let terminal: Vec<_> = self
             .orders
-            .values()
+            .obligations()
             .filter(|o| o.state.is_terminal() && !o.terminal_fills_complete())
             .collect();
-        let native_closes = self.orders.values().filter(|order| order.close_position_discrepancy)
+        let native_closes = self.orders.discrepancy_orders()
             .take(LIMIT).map(|order| Json::object()
                 .set("client_order_id", Json::str(order.client_order_id.as_str()))
                 .set("placement_position_qty", Json::str(order.qty.to_canonical()))

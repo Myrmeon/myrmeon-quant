@@ -94,6 +94,7 @@ use std::time::{Duration, Instant};
 mod lifecycle;
 #[path = "service/capital.rs"]
 mod capital;
+mod protection;
 #[path = "service_order_archive.rs"]
 mod order_archive;
 #[path = "paper_view.rs"]
@@ -255,6 +256,7 @@ pub struct ServiceConfig {
     pub client_namespace: String,
     pub order_deadline_ns: i64,
     pub risk_contract_version: String,
+    pub execution_risk: Option<Json>,
     pub balances: Vec<(String, Cash)>,
     pub allocations: Vec<(String, String, Cash)>,
     pub inventory: Vec<(String, String, Cash, Cash)>,
@@ -424,6 +426,14 @@ impl ServiceConfig {
         }
         myrmeon_core::core::validate_instrument_assets(&venue_name, product, &instrument, value.str_field("base")?, value.str_field("quote")?)?;
         validate_margin_account(product, domain)?;
+        if (limits.config_str("max_position_notional")?.map(Cash::parse).transpose()?.unwrap_or_default().is_positive() && product!=Product::Perpetual)
+            || limits.config_str("max_account_position_notional")?.map(Cash::parse).transpose()?.unwrap_or_default().is_positive() {
+            let basis=match product {Product::Spot=>"SPOT_REFERENCE",Product::PredictionClaim=>"OUTCOME_FIFO_PUSD",Product::Perpetual=>"GROSS_PERP"};
+            if value.str_field("risk_contract_version")?!=myrmeon_core::core::POSITION_RISK_VERSION
+                || limits.config_str("confirmed_position_basis")?!=Some(basis) {
+                return Err(EconError::InvalidInput(format!("POSITION_LIMIT_RECONFIRM_REQUIRED: previous Spot caps did not apply and prediction buys were refused. Review both limits and explicitly authorize myrmeon-risk/2 with limits.confirmed_position_basis={basis}")));
+            }
+        }
         let perp_hedge_mode = match domain.config_str("position_mode")? {
             None | Some("ONE_WAY") => false,
             Some("HEDGE") if product == Product::Perpetual && mode.uses_native_venue() => true,
@@ -576,6 +586,7 @@ impl ServiceConfig {
             client_namespace: jsonutil::string(&value, "client_namespace")?,
             order_deadline_ns: jsonutil::int(&value, "order_deadline_ns")?,
             risk_contract_version: jsonutil::string(&value, "risk_contract_version")?,
+            execution_risk:value.config_object("execution_risk")?.cloned(),
             balances: cash_map(jsonutil::object(&value, "balances")?)?,
             allocations,
             inventory,
@@ -3830,6 +3841,7 @@ fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
 }
 
 struct Runtime {
+    protection: protection::Protection,
     faults: faults::Context,
     journal_incident: Option<String>,
     journal_wait_since: Option<Instant>,
@@ -3941,6 +3953,11 @@ impl Runtime {
         LogicalTime::new(self.timeline.clone(),self.logical_horizon)
     }
     fn admit_scoped(&mut self, session: &AuthenticatedSession, proposal: &DecisionProposal, logical: &LogicalTime, mono: &MonoTime, reference: &BTreeMap<InstrumentId, Price>, books: &BTreeMap<InstrumentId, MarketCut>, deadline:Option<i64>) -> Result<DomainAdmission> {
+        if self.protection.deny(proposal, mono) {
+            let risk_domain=self.domains.route_authenticated(session,proposal)?;
+            let admission=self.core_mut().record_rejection(proposal,"RISK_RESTRICTED","account evidence or protection gate",logical,mono)?;
+            return Ok(DomainAdmission {risk_domain,admission});
+        }
         if self.groups.is_empty() { return self.domains.admit_authenticated_books(session,proposal,logical,mono,reference,books,deadline); }
         let domain = self.domains.route_authenticated(session,proposal)?;
         let intents = self.domains.cross_domain_intents(&domain,proposal)?;
@@ -4136,7 +4153,7 @@ fn gateway_state(rt: &Runtime) -> &'static str {
 }
 
 fn attach_observability(runtime: &Runtime, status: Json) -> Json {
-    let status = status.set("gateway_transport", Json::str(gateway_state(runtime)))
+    let status = status.set("execution_risk",runtime.protection.status(runtime)).set("gateway_transport", Json::str(gateway_state(runtime)))
         .set("restart_recovery_configured", Json::Bool(runtime.config.recovery.is_some()));
     let status = if runtime.config.product == Product::Perpetual {
         status.set("perp_position_mode", Json::str(if runtime.config.perp_hedge_mode { "HEDGE" } else { "ONE_WAY" }))
@@ -6662,6 +6679,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         }
     }
     let visible_at = LogicalTime::new(logical.timeline_id.clone(),logical.ticks_ns.max(proposal.cut_ref.available_at_ns));
+    let mut marks=Vec::new();
     let mut reference = BTreeMap::new();
     let mut market_tickets = BTreeMap::new();
     let mut execution_books = BTreeMap::new();
@@ -6687,7 +6705,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             }
             // Preserve the exact trigger book for execution. Revalue existing
             // inventory against the newest visible, trusted service price.
-            let mark = if runtime.config.product==Product::Spot &&
+            if runtime.config.product==Product::Spot &&
                 (runtime.config.limits.max_position_notional.is_positive() || runtime.config.limits.max_account_position_notional.is_positive())
                 && matches!(action,Action::PlaceIoc{side:myrmeon_core::ids::Side::Buy,..}|Action::PlaceNative{side:myrmeon_core::ids::Side::Buy,..}) {
                 let Some(price)=runtime.execution_books.get(instrument)
@@ -6695,15 +6713,16 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                     .and_then(|b|b.last_price.or_else(||b.bids.first().map(|l|l.price))) else {
                         return refuse_proposal(runtime,session_id,&proposal,"POSITION_LIMIT_PRICE_REQUIRED");
                     };
-                price
-            }else{basis.price};
-            reference.insert(instrument.clone(), mark);
+                marks.push((instrument,price));
+            }
+            reference.insert(instrument.clone(),basis.price);
             if let Some(book) = &basis.book { execution_books.insert(instrument.clone(), book.clone()); }
             if let Some(ticket) = &basis.market {
                 market_tickets.insert(instrument.clone(), ticket.clone());
             }
         }
     }
+    for (symbol,price) in marks{runtime.core_mut().set_spot_position_mark(symbol,price);}
     // I05: route by the authenticated transport session + the proposal's own real scope
     // (venue/account/product/instrument) and the trusted per-domain authorization table. The
     // Worker never declares a risk domain; a proposal that does not belong to an authorized
@@ -8787,9 +8806,11 @@ fn run_lane(
     let mut capital_venue_funding_verified = false;
     let mut capital_usdm_transport = None;
     let mut capital_usdm_scope = None;
+    let mut observer=None;
     let (transport, simulated_venue, credential_writes): (Arc<dyn gateway::VenueTransport>, _, _) = match (&config.binance,&config.polymarket) {
         (Some(native),None) => {
             let venue = crate::binance::BinanceTransport::new(&config, native, venue_sink, restart)?;
+            if protection::watching(&config)? {observer=Some(venue.watch(&config));}
             if fresh_live || config.capital_management && !restart { venue.verify_live_opening(&config)?; }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
             if config.capital_management {
@@ -8835,6 +8856,7 @@ fn run_lane(
         #[cfg(feature="polymarket-native")]
         (None, Some(native)) => {
             let venue=crate::polymarket::transport::Transport::new(&config,native,venue_sink)?;
+            if protection::watching(&config)? {observer=Some(venue.watch());}
             managed_redemption = prediction_redemption::ManagedRedemption::prepare(&config, native, venue.clone())?;
             let verify_opening_funding = fresh_live || (config.capital_management && !restart);
             if verify_opening_funding { venue.verify_live_opening(&config)?; }
@@ -9113,6 +9135,7 @@ fn run_lane(
         SingleExecution { armed_until_ns: None, receipt, pending: None }
     });
     let mut runtime = Runtime {
+        protection:Default::default(),
         faults: faults::Context::beside(&config.status_file, Some(config.mode.as_str()),
             Some(config.scope.as_str()), Some(&config.logical_run)),
         journal_incident: None,
@@ -9203,6 +9226,7 @@ fn run_lane(
     // The first Journal WELCOME establishes R = verified absolute D; only a validated ACK
     // later moves D. This must happen before any produced event is handed to the transport.
     handle_journal_welcome(&mut runtime, &journal_welcome);
+    protection::init(&mut runtime,observer)?;
     // I04: accepted orders replayed without any actual-writer claim are ambiguous, not
     // silently pending. Hold each obligation explicitly until independent evidence arrives.
     {
@@ -9340,6 +9364,7 @@ fn run_lane(
     loop {
         if maintenance.take_due(Instant::now()) {
             journal_retry_tick(&mut runtime);
+            protection::tick(&mut runtime);
             if runtime.last_status_write.elapsed() >= Duration::from_millis(500) {
                 write_status(&runtime);
                 runtime.last_status_write = Instant::now();
@@ -10229,6 +10254,7 @@ mod i05_merge_tests {
             client_namespace: format!("{risk_domain}.run"),
             order_deadline_ns: 60_000_000_000,
             risk_contract_version: "risk/1".into(),
+            execution_risk:None,
             balances: vec![("USDT".into(), Cash::parse("10000").unwrap())],
             allocations: vec![(
                 strategy.clone(),

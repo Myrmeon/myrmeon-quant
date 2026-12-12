@@ -255,6 +255,16 @@ impl<'a> Polygon<'a> {
         }
     }
 
+    pub(crate) fn finalized_units(&self,wallet: Wallet,asset:Option<&super::OutcomeAsset>,block:&str)->Result<U256>{
+        let (to,data)=if let Some(asset)=asset{
+            let id=asset.asset_id.parse::<U256>().map_err(|_| invalid("invalid asset id"))?;
+            (parse_address(asset.version.position_ledger())?,Erc1155::balanceOfCall{account:wallet.funder,id}.abi_encode())
+        }else{(parse_address(super::route::COLLATERAL)?,Erc20::balanceOfCall{account:wallet.funder}.abi_encode())};
+        let query=Json::object().set("to",Json::str(format!("{to:#x}"))).set("data",Json::str(format!("0x{}",alloy_primitives::hex::encode(data))));
+        let value=self.request("eth_call",vec![query,Json::str(block)])?;
+        value.as_str().filter(|v|v.len()==66 && v.starts_with("0x")).and_then(|v|v.parse::<U256>().ok()).ok_or_else(||invalid("unverified token balance"))
+    }
+
     pub(crate) fn collateral(&self, wallet: Wallet) -> Result<U256> {
         let token = parse_address(super::route::COLLATERAL)?;
         let bytes = self.call(token, Erc20::balanceOfCall { account: wallet.funder }.abi_encode())?;

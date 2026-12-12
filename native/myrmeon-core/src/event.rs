@@ -948,6 +948,7 @@ pub enum DomainEventType {
     NoOrderRecorded,
     RecoveryObserved,
     CapitalManagementInstalled,
+    RiskProtectionChanged,
 }
 
 impl DomainEventType {
@@ -968,6 +969,7 @@ impl DomainEventType {
             DomainEventType::StopEffective => "STOP_EFFECTIVE",
             DomainEventType::NoOrderRecorded => "NO_ORDER_RECORDED",
             DomainEventType::RecoveryObserved => "RECOVERY_OBSERVED",
+            DomainEventType::RiskProtectionChanged => "RISK_PROTECTION_CHANGED",
             DomainEventType::CapitalManagementInstalled => "CAPITAL_MANAGEMENT_INSTALLED",
         }
     }
@@ -989,6 +991,7 @@ impl DomainEventType {
             "STOP_EFFECTIVE" => DomainEventType::StopEffective,
             "NO_ORDER_RECORDED" => DomainEventType::NoOrderRecorded,
             "RECOVERY_OBSERVED" => DomainEventType::RecoveryObserved,
+            "RISK_PROTECTION_CHANGED" => DomainEventType::RiskProtectionChanged,
             "CAPITAL_MANAGEMENT_INSTALLED" => DomainEventType::CapitalManagementInstalled,
             other => return Err(EconError::InvalidInput(format!("unknown event type {other}"))),
         })

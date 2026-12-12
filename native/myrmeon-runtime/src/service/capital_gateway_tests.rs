@@ -334,3 +334,67 @@ fn panic_after_prefix_closes_queue_and_keeps_the_possible_send() {
     assert_eq!(venue.0.load(Ordering::Relaxed), 1);
     assert_eq!(writer.in_flight_count(), 0);
 }
+
+#[test]
+fn risk_change_and_recovery_do_not_revive_queued_authority() {
+    let strategy = StrategyId::new("stable-book").unwrap();
+    let old = approved(&strategy, "old");
+    let new = approved(&strategy, "new");
+
+
+    let (paused_tx, paused) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let config = GatewayWriterConfig::new(
+        "gw-capital-boundary",
+        Mode::LiveControlled,
+        "acct",
+        "controlled-writer",
+    )
+    .with_test_barrier(Arc::new(PauseFirst {
+        id: old.logical_order_id,
+        paused: paused_tx,
+        release: Mutex::new(release_rx),
+    }));
+    let venue = Arc::new(CountWrites(AtomicUsize::new(0)));
+    let (events_tx, events) = mpsc::channel();
+    let clock = AuthorityClockHandle::new("capital-boundary");
+    let writer = GatewayWriter::spawn(
+        config,
+        venue.clone(),
+        clock,
+        Box::new(move |event| {
+            let _ = events_tx.send(event);
+        }),
+    );
+
+    let send = |o|assert_eq!(writer.submit_with_capital_lease(o,None,0,None),SubmitAttemptOutcome::PendingHandoff);
+    send(old.clone());
+    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut fence=crate::account_watch::Fence::default();
+    fence.strategies.insert(strategy.clone());
+    writer.set_risk_fence(fence);
+    writer.set_risk_fence(Default::default());
+    release.send(()).unwrap();
+    send(new.clone());
+    for (order,expected) in [(&old,TransportKind::ProvenNotSent),(&new,TransportKind::WriterStarted),(&new,TransportKind::HandedOff)] {
+        let GatewayEvent::Fact(fact)=events.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected writer fact") };
+        assert_eq!((fact.logical_order_id,fact.kind),(order.logical_order_id,expected));
+    }
+    assert_eq!(venue.0.load(Ordering::Relaxed),1);
+}
+#[test]
+fn account_proof_expiry_and_actual_reduction() {
+    let strategy=StrategyId::new("target").unwrap();
+    let mut order=approved(&strategy,"held");
+    let mut f=crate::account_watch::Fence{valid_until:Some(12),..Default::default()};
+    assert!(!f.order(&order,11));
+    assert!(f.order(&order,12));
+    order.side=Side::Sell;
+    assert!(!f.order(&order,13));
+    order.product=Product::Perpetual;
+    assert!(f.order(&order,13));
+    order.perp_options.reduce_only=true;
+    assert!(!f.order(&order,13));
+    f.conflict=true;
+    assert!(f.order(&order,13));
+}

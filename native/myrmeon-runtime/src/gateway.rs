@@ -139,6 +139,7 @@ pub enum NotSentReason {
     DeadlineExpired,
     /// The Parent's absolute authorization for this installed strategy has expired.
     StrategyAuthorizationExpired,
+    RiskRestricted,
     /// The Core's authorization generation advanced after this order was approved.
     StaleAuthGeneration,
     /// The per-(account, endpoint) token bucket refused the attempt.
@@ -157,6 +158,7 @@ impl NotSentReason {
             NotSentReason::StopClosed => "STOP_CLOSED",
             NotSentReason::DecisionIdentityConflict => "DECISION_IDENTITY_CONFLICT",
             NotSentReason::DeadlineExpired => "DEADLINE_EXPIRED",
+            NotSentReason::RiskRestricted => "RISK_RESTRICTED",
             NotSentReason::StrategyAuthorizationExpired => "STRATEGY_AUTHORIZATION_EXPIRED",
             NotSentReason::StaleAuthGeneration => "STALE_AUTH_GENERATION",
             NotSentReason::RateLimited => "RATE_LIMITED",
@@ -175,6 +177,7 @@ impl NotSentReason {
                 NotSentReason::StopClosed => b"stop-closed".as_slice(),
                 NotSentReason::DecisionIdentityConflict => b"decision-identity-conflict".as_slice(),
                 NotSentReason::DeadlineExpired => b"deadline".as_slice(),
+                NotSentReason::RiskRestricted => b"risk-restricted".as_slice(),
                 NotSentReason::StrategyAuthorizationExpired => b"strategy-authorization-expired".as_slice(),
                 NotSentReason::StaleAuthGeneration => b"auth-generation".as_slice(),
                 NotSentReason::RateLimited => b"rate-limit".as_slice(),
@@ -1117,7 +1120,7 @@ fn diagnostic_not_sent(kind: TransportKind, digest: Digest) -> Option<&'static s
     let labels = LABELS.get_or_init(|| {
         use NotSentReason::*;
         let mut map: BTreeMap<_, _> = [StopClosed, DecisionIdentityConflict, DeadlineExpired,
-            StrategyAuthorizationExpired, StaleAuthGeneration, RateLimited, ModeMismatch,
+            RiskRestricted, StrategyAuthorizationExpired, StaleAuthGeneration, RateLimited, ModeMismatch,
             DuplicateClaim, MarketNotWritten].into_iter().map(|r| (r.wire_digest(), r.as_str())).collect();
         for (wire, name) in [
             ("reconciliation-capacity-exhausted", "RECONCILIATION_CAPACITY_EXHAUSTED"),
@@ -1183,6 +1186,7 @@ enum Admission {
 /// The lane gate state. STOP records are a *set of scoped records*, never one global bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EnqueueGrant {
+    risk:(u64,u64),
     lane: u64,
     strategy: u64,
 }
@@ -1201,6 +1205,9 @@ impl StrategyLease {
 }
 
 struct LaneGate {
+    risk: Option<crate::account_watch::Fence>,
+    risk_epoch:u64,
+    risk_strategy_epoch:BTreeMap<StrategyId,u64>,
     canceled: BTreeSet<SendAttemptId>,
     lane_grant: u64,
     strategy_grants: BTreeMap<String,u64>,
@@ -1227,6 +1234,7 @@ struct LaneGate {
 impl LaneGate {
     fn new(config: &GatewayWriterConfig, now_ns: i64) -> LaneGate {
         LaneGate {
+            risk:None,risk_epoch:0,risk_strategy_epoch:Default::default(),
             canceled: BTreeSet::new(),
             lane_grant: 0,
             strategy_grants: BTreeMap::new(),
@@ -1264,7 +1272,7 @@ impl LaneGate {
     }
 
     fn grant_for(&self, strategy: &StrategyId) -> EnqueueGrant {
-        EnqueueGrant { lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
+        EnqueueGrant { risk:(self.risk_epoch,self.risk_strategy_epoch.get(strategy).copied().unwrap_or_default()), lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
     }
 
     fn clear_stops(&mut self, lane: &LaneIdentity, target: &StopTarget) -> usize {
@@ -1392,10 +1400,13 @@ impl LaneGate {
         cancel: bool,
         clock: &MonoTime,
     ) -> Option<NotSentReason> {
+        let current=self.grant_for(&order.strategy_instance);
         if self.identity_conflicts.contains(&order.strategy_instance) {
             Some(NotSentReason::DecisionIdentityConflict)
-        } else if self.grant_for(&order.strategy_instance) != grant || self.is_blocked(order, lane) {
+        } else if current.lane!=grant.lane || current.strategy!=grant.strategy || self.is_blocked(order, lane) {
             Some(NotSentReason::StopClosed)
+        } else if !cancel && (current.risk!=grant.risk || self.risk.as_ref().is_some_and(|r|r.order(order,clock.ticks_ns))) {
+            Some(NotSentReason::RiskRestricted)
         } else if !cancel && !self.capital_lease_matches(&order.strategy_instance, capital_lease, clock.ticks_ns) {
             Some(NotSentReason::StrategyAuthorizationExpired)
         } else if self.strategy_leases.get(order.strategy_instance.as_str())
@@ -1768,6 +1779,20 @@ impl GatewayWriter {
     }
 
     /// Bind an installation once. An idempotent activation cannot extend its deadline.
+    pub(crate) fn set_risk_fence(&self,next:crate::account_watch::Fence){
+        let mut state=self.lock_gate();
+        let old=state.risk.take().unwrap_or_default();
+        if old.loss!=next.loss || old.conflict!=next.conflict ||
+          old.valid_until.is_some_and(|deadline|self.clock.now().ticks_ns>=deadline) && next.valid_until!=old.valid_until {
+            state.risk_epoch=state.risk_epoch.saturating_add(1);
+        }
+        for id in old.strategies.symmetric_difference(&next.strategies){
+            let epoch=state.risk_strategy_epoch.entry(id.clone()).or_default();
+            *epoch=epoch.saturating_add(1);
+        }
+        state.risk=Some(next);
+    }
+
     pub(crate) fn bind_strategy_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64) {
         let mut gate = self.lock_gate();
         let tag = strategy.as_str();

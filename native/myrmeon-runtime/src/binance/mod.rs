@@ -1,5 +1,6 @@
 //! Binance Spot and USD-M REST orders. Gateway owns all order writes.
 mod account;
+mod watch;
 pub(crate) use account::CapitalWalletEvidenceError;
 mod order_list;
 mod orders;
@@ -704,34 +705,28 @@ impl Client {
             };
             tracked.order_query_response(&self.scope, &body, reports)?;
         }
-        if tracked.needs_trade_page() && tracked.order.terms.approved.sor == Some(true) {
-            let native = tracked.native_id.ok_or_else(|| invalid("SOR order has no native identity"))?;
-            let mut cursor = None;
-            loop {
-                let response = self.read_query(RequestSpec::allocations(&tracked.order.instrument, native, cursor))?;
-                let next = tracked.allocation_page(&self.scope, &response, reports)?;
-                match next {
-                    Some(next) if tracked.needs_trade_page() && cursor.is_none_or(|prior| next > prior) => cursor = Some(next),
-                    _ => break,
-                }
+        // Yield after one page. A bad/expired cursor is discarded before I/O.
+        // A restart or short last page rescans by native fill identity.
+        if tracked.needs_trade_page() {
+            let native=tracked.native_id.ok_or_else(|| invalid("order has no native identity"))?;
+            if tracked.order.terms.approved.sor==Some(true) && !tracked.allocation_scan_done {
+                let cursor=tracked.allocation_cursor.take();
+                let page=self.read_query(RequestSpec::allocations(&tracked.order.instrument,native,cursor))?;
+                let next=tracked.allocation_page(&self.scope,&page,reports)?;
+                tracked.allocation_cursor=next.filter(|n|cursor.is_none_or(|c|*n>c));
+                tracked.allocation_scan_done=next.is_none() && tracked.needs_trade_page();
+            }else{
+                let cursor=tracked.trade_cursor.take().unwrap_or(0);
+                let page=self.read_query(RequestSpec::trades(p,&tracked.order.instrument,native,cursor)?)?;
+                let next=tracked.trade_page(&self.scope,&page,reports)?;
+                tracked.trade_cursor=next.filter(|n|*n>cursor);
+                if tracked.trade_cursor.is_none(){ tracked.allocation_scan_done=false; }
             }
         }
-        if tracked.needs_trade_page() {
-            let native = tracked
-                .native_id
-                .ok_or_else(|| invalid("order has no native identity"))?;
-            let mut cursor = 0;
-            loop {
-                let request = RequestSpec::trades(p, &tracked.order.instrument, native, cursor)?;
-                let next = tracked.trade_page(&self.scope, &self.read_query(request)?, reports)?;
-                if !tracked.needs_trade_page() {
-                    break;
-                }
-                match next {
-                    Some(next) if next > cursor => cursor = next,
-                    _ => break,
-                }
-            }
+        if !tracked.needs_trade_page(){
+            tracked.trade_cursor=None;
+            tracked.allocation_cursor=None;
+            tracked.allocation_scan_done=false;
         }
         Ok(())
     }
@@ -829,7 +824,8 @@ impl Client {
                 return None;
             }
             // Fetch missing trades immediately once. No placement retry.
-            if initial && tracked.needs_trade_page() && !client.paused() {
+            if !client.paused() && (initial && tracked.needs_trade_page() || tracked.trade_cursor.is_some()
+                || tracked.allocation_cursor.is_some() || tracked.allocation_scan_done && !uncertain) {
                 return Some(Duration::ZERO);
             }
             let wait = delay;

@@ -1,0 +1,197 @@
+//! Independent bounded observations. Not a recovery witness and never a posting.
+use myrmeon_core::{
+    core::EconomicCore,
+    error::{EconError, Result},
+    event::{Action, ApprovedOrderRef},
+    fixed::Cash,
+    ids::{AssetId, Product, Side, StrategyId},
+    json::Json,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Fence {
+    pub valid_until: Option<i64>,
+    pub conflict: bool,
+    pub loss: bool,
+    pub strategies: BTreeSet<StrategyId>,
+}
+impl Fence {
+    fn deny(&self, strategy: &StrategyId, reduction: bool, now: i64) -> bool {
+        self.conflict
+            || !reduction
+                && (self.loss
+                    || self.strategies.contains(strategy)
+                    || self.valid_until.is_some_and(|t| now >= t))
+    }
+    pub fn proposal(&self, owner: &StrategyId, actions: &[Action], now: i64) -> bool {
+        actions.iter().any(|a| {
+            let reduction = match a {
+                Action::PlaceNative {
+                    product,
+                    side,
+                    reduce_only,
+                    ..
+                } => {
+                    if *product == Product::Perpetual {
+                        *reduce_only
+                    } else {
+                        *side == Side::Sell
+                    }
+                }
+                Action::PlaceIoc { product, side, .. } => {
+                    *product != Product::Perpetual && *side == Side::Sell
+                }
+                Action::BuyFakBudget { .. } => false,
+                _ => return false,
+            };
+            self.deny(owner, reduction, now)
+        })
+    }
+    pub fn order(&self, o: &ApprovedOrderRef, now: i64) -> bool {
+        self.deny(
+            &o.strategy_instance,
+            if o.product == Product::Perpetual {
+                o.perp_options.reduce_only
+            } else {
+                o.side == Side::Sell
+            },
+            now,
+        )
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub balances: BTreeMap<String, Cash>,
+    pub locked: BTreeMap<String, Cash>,
+    pub positions: BTreeMap<(String, String), Cash>,
+    pub orders: BTreeSet<(String, String)>,
+    pub margin: Option<Cash>,
+    pub mark: Option<Cash>,
+}
+pub(crate) fn unavailable() -> EconError {
+    EconError::InvalidInput("incomplete current account evidence".into())
+}
+impl Snapshot {
+    pub fn balance(&mut self, asset: &str, total: Cash, locked: Cash) -> Result<()> {
+        if asset.is_empty()
+            || locked.is_negative()
+            || self.balances.insert(asset.to_owned(), total).is_some()
+        {
+            return Err(unavailable());
+        }
+        self.locked.insert(asset.to_owned(), locked);
+        Ok(())
+    }
+    pub fn order(&mut self, instrument: &str, id: &str) -> Result<()> {
+        if id.is_empty()
+            || instrument.is_empty()
+            || !self.orders.insert((instrument.into(), id.into()))
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+    // Compare only assets/markets included in this authorization. In-flight
+    // exchange state is not enough to identify missing fills or free capital.
+    pub fn compare(&self, core: &EconomicCore) -> Result<Option<String>> {
+        let c = core.config();
+        let product = c.descriptor.product;
+        let mut ids = BTreeSet::new();
+        if core.has_unresolved_settlement() || core.has_pending_prediction_redemptions() {
+            return Err(unavailable());
+        }
+        for order in core.active_orders() {
+            if !order.is_open() || order.state == myrmeon_core::oms::OrderState::Unknown {
+                return Err(unavailable());
+            }
+            let id = order.venue_order_id.as_ref().ok_or_else(unavailable)?;
+            if order
+                .native_order
+                .as_ref()
+                .is_some_and(|t| t.exchange_order_count() > 1)
+            {
+                return Err(unavailable());
+            }
+            ids.insert((order.instrument.as_str().to_owned(), id.clone()));
+        }
+        if ids != self.orders {
+            return Ok(Some("OPEN_ORDER_IDENTITY".into()));
+        }
+        for (name, value) in &self.balances {
+            let asset = AssetId::new(name)?;
+            let mut expected = core.ledger().total(&asset)?;
+            if product == Product::Perpetual && asset == c.quote {
+                expected = expected.checked_add(core.perp().total_margin()?)?;
+            }
+            if expected != *value {
+                return Ok(Some(format!(
+                    "BALANCE:{name}:{}:{}",
+                    expected.to_canonical(),
+                    value.to_canonical()
+                )));
+            }
+            if product == Product::Spot
+                && self.locked[name] > core.ledger().allocated_reserved(&asset)?
+            {
+                return Ok(Some(format!("UNEXPLAINED_LOCK:{name}")));
+            }
+        }
+        if !self.balances.contains_key(c.quote.as_str())
+            || product != Product::Perpetual && !self.balances.contains_key(c.base.as_str())
+        {
+            return Err(unavailable());
+        }
+        if product == Product::Perpetual {
+            let mut positions = BTreeMap::new();
+            for (_, pos) in core.perp().open_positions() {
+                let entry = positions
+                    .entry((
+                        pos.instrument.as_str().to_owned(),
+                        pos.position_side.as_str().to_owned(),
+                    ))
+                    .or_insert(Cash::ZERO);
+                *entry = entry.checked_add(pos.qty)?;
+            }
+            if self.positions != positions {
+                return Ok(Some("POSITION_AXIS".into()));
+            }
+            let margin = self.margin.ok_or_else(unavailable)?;
+            if margin.is_negative()
+                || margin
+                    > core
+                        .perp()
+                        .total_margin()?
+                        .checked_add(core.ledger().allocated_reserved(&c.quote)?)?
+            {
+                return Ok(Some("MARGIN_ABOVE_FUNDED".into()));
+            }
+        }
+        Ok(None)
+    }
+    pub fn summary(&self) -> Json {
+        Json::object()
+            .set(
+                "balance_assets",
+                Json::array(self.balances.keys().map(Json::str).collect()),
+            )
+            .set("position_axes", Json::int(self.positions.len() as i64))
+            .set("open_orders", Json::int(self.orders.len() as i64))
+            .set(
+                "margin",
+                self.margin
+                    .map(|m| Json::str(m.to_canonical()))
+                    .unwrap_or(Json::Null),
+            )
+    }
+}
+pub(crate) type Read = Box<dyn Fn() -> Result<Snapshot> + Send>;
+pub(crate) fn account_assets(c: &crate::service::ServiceConfig) -> BTreeSet<String> {
+    let mut names: BTreeSet<_> = c.balances.iter().map(|(name, _)| name.clone()).collect();
+    names.insert(c.quote.clone());
+    if c.product != Product::Perpetual {
+        names.insert(c.base.clone());
+        names.extend(c.spot_instruments.values().map(|(name, _)| name.clone()));
+    }
+    names
+}

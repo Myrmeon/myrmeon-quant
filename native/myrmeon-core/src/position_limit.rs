@@ -21,11 +21,18 @@ impl Exposure {
     }
 }
 
-fn remaining(order: &OrderEntry) -> Result<Exposure> {
+fn remaining(order: &OrderEntry, fee: Bps) -> Result<Exposure> {
     let qty = order.outstanding_qty()?;
     let cash = match order.product {
-        Product::PredictionClaim => order.reserved_cash,
-        Product::Perpetual => order.price.mul_qty_ceil(cash_to_qty(qty)?)?,
+        Product::PredictionClaim if order.buy_budget.is_some() => order.reserved_cash,
+        Product::PredictionClaim => {
+            let principal = order.price.mul_qty_ceil(cash_to_qty(qty)?)?;
+            principal.checked_add(principal.fee_ceil(fee)?)?
+        }
+        Product::Perpetual => order
+            .confirmed_working_price
+            .unwrap_or(order.price)
+            .mul_qty_ceil(cash_to_qty(qty)?)?,
         Product::Spot => {
             if let Some(b) = order.buy_budget {
                 b.max_principal.checked_sub(order.spent_principal)?
@@ -41,7 +48,36 @@ fn remaining(order: &OrderEntry) -> Result<Exposure> {
                         })?,
                 };
                 // Payment consumed from this exact reservation, excluding quote fees.
-                cap.checked_sub(order.spent_principal)?.max(Cash::ZERO)
+                if let Some(working) = terms.working_qty {
+                    let first = Cash::from(working)
+                        .checked_sub(order.filled_qty)?
+                        .max(Cash::ZERO)
+                        .min(qty);
+                    let second = qty.checked_sub(first)?;
+                    let working_price = terms.working.as_ref().and_then(|v| v.price).ok_or(
+                        EconError::NotFound {
+                            what: "working limit",
+                        },
+                    )?;
+                    let pending_price = terms
+                        .pending
+                        .as_ref()
+                        .and_then(|v| v.price)
+                        .or_else(|| terms.leg_bound())
+                        .ok_or(EconError::NotFound {
+                            what: "pending limit",
+                        })?;
+                    working_price
+                        .mul_qty_ceil(cash_to_qty(first)?)?
+                        .checked_add(pending_price.mul_qty_ceil(cash_to_qty(second)?)?)?
+                } else if terms.exchange_order_count() > 1 {
+                    terms
+                        .leg_bound()
+                        .ok_or(EconError::NotFound { what: "OCO bound" })?
+                        .mul_qty_ceil(cash_to_qty(qty)?)?
+                } else {
+                    cap.checked_sub(order.spent_principal)?.max(Cash::ZERO)
+                }
             } else {
                 order.price.mul_qty_ceil(cash_to_qty(qty)?)?
             }
@@ -59,6 +95,7 @@ fn remaining(order: &OrderEntry) -> Result<Exposure> {
 
 #[derive(Default, Debug, Clone)]
 pub(super) struct Outstanding {
+    pub(super) fee: Bps,
     symbols: BTreeMap<InstrumentId, (Exposure, BTreeMap<StrategyId, Exposure>)>,
     pub(super) invalid: bool,
 }
@@ -72,7 +109,7 @@ impl Outstanding {
             return;
         }
         let update = || -> Result<()> {
-            let amount = remaining(o)?;
+            let amount = remaining(o, self.fee)?;
             let (old, new) = if add {
                 (Exposure::default(), amount)
             } else {
@@ -98,6 +135,8 @@ impl Outstanding {
 // from the affected strategy only, after a committed FIFO change.
 #[derive(Default, Debug, Clone)]
 pub(super) struct Inventory {
+    spot_marks: BTreeMap<InstrumentId, Price>,
+    unproved: std::collections::BTreeSet<AssetId>,
     totals: BTreeMap<AssetId, (Exposure, BTreeMap<StrategyId, Exposure>)>,
     pub(super) invalid: bool,
 }
@@ -135,6 +174,12 @@ impl Inventory {
     }
 }
 impl EconomicCore {
+    /// Service-only current valuation, independent of the original price band.
+    pub fn set_spot_position_mark(&mut self, instrument: &InstrumentId, mark: Price) {
+        if let Some(inv) = self.position_inventory.as_mut() {
+            inv.spot_marks.insert(instrument.clone(), mark);
+        }
+    }
     pub(super) fn rebuild_position_inventory(&mut self) -> Result<()> {
         if self.position_inventory.is_none() {
             return Ok(());
@@ -156,7 +201,9 @@ impl EconomicCore {
                     && (asset == &self.config.base
                         || self.additional_spot_bases.values().any(|b| b == asset))
                 {
-                    rebuilt.refresh(&self.ledger, &owner, asset, pm)?;
+                    if rebuilt.refresh(&self.ledger, &owner, asset, pm).is_err() {
+                        rebuilt.unproved.insert(asset.clone());
+                    }
                 }
             }
         }
@@ -174,7 +221,7 @@ impl EconomicCore {
                 )
                 .is_err()
             {
-                index.invalid = true;
+                index.unproved.insert(base.clone());
             }
         }
     }
@@ -190,6 +237,11 @@ impl EconomicCore {
         if o.reduce_only || o.product != Product::Perpetual && o.side == Side::Sell {
             return Ok(None);
         }
+        let reference = self
+            .position_inventory
+            .as_ref()
+            .and_then(|v| v.spot_marks.get(&o.instrument).copied())
+            .or(reference);
         let basis = match o.product {
             Product::Spot => "spot_reference",
             Product::Perpetual => "gross_margin_notional",
@@ -228,14 +280,35 @@ impl EconomicCore {
                 )));
             }
         }
-        let delta = remaining(o)?.cash;
+        if self
+            .position_inventory
+            .as_ref()
+            .is_some_and(|v| v.unproved.contains(base))
+        {
+            return Ok(Some((
+                "POSITION_LIMIT_COST_REQUIRED",
+                format!("basis={basis} missing confirmed inventory basis"),
+            )));
+        }
+        if limits.max_account_position_notional.is_positive()
+            && self.pending_instruments.contains_key(&o.instrument)
+        {
+            return Ok(Some((
+                "POSITION_LIMIT_PENDING_FILL",
+                format!(
+                    "scope=account basis={basis} instrument={} settlement outstanding",
+                    o.instrument.as_str()
+                ),
+            )));
+        }
+        let delta = remaining(o, self.config.fee_bps)?.cash;
         let mut provisional = Exposure::default();
         for order in batch.iter().map(|p| &p.entry).filter(|v| {
             v.instrument == o.instrument
                 && !v.reduce_only
                 && (v.side == Side::Buy || v.product == Product::Perpetual)
         }) {
-            provisional.change(Exposure::default(), remaining(order)?)?;
+            provisional.change(Exposure::default(), remaining(order, self.config.fee_bps)?)?;
         }
         for (scope, limit, aggregate) in [
             ("strategy", limits.max_position_notional, false),

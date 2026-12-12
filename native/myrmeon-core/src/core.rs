@@ -11,6 +11,8 @@ mod account_observations;
 mod compact_recovery_image;
 #[path = "core_capital.rs"]
 mod core_capital;
+#[path = "risk_records.rs"]
+mod risk_records;
 #[path = "position_limit.rs"]
 mod position_limit;
 pub use position_limit::VERSION as POSITION_RISK_VERSION;
@@ -623,7 +625,7 @@ mod order_scan_index {
             self.estimates.clear();
             self.unknown_count = 0;
             self.buy_fees = BuyFees::default();
-            if let Some(v)=self.exposure.as_mut(){**v=Default::default();}
+            if let Some(v)=self.exposure.as_mut(){let fee=v.fee;**v=Default::default();v.fee=fee;}
             self.projection.get_mut().clear();
         }
         pub(super) fn get_mut(&mut self, id: &LogicalOrderId) -> Option<OrderEdit<'_>> {
@@ -719,7 +721,11 @@ pub struct EconomicCore {
     perp_execution_policies: Vec<crate::perp_execution::PerpExecutionPolicy>,
     paper_margin_policy_recorded: bool,
     orders: OrderTable,
+    risk_records: Option<Box<risk_records::Records>>,
+    evidence_sequence:u64,
     position_inventory: Option<Box<position_limit::Inventory>>,
+    pending_installs: std::collections::BTreeSet<LogicalOrderId>,
+    pending_instruments: std::collections::BTreeMap<InstrumentId,usize>,
     archived: order_archive::ArchivedOrders,
     client_index: std::collections::BTreeMap<String, LogicalOrderId>,
     venue_index: std::collections::BTreeMap<String, LogicalOrderId>,
@@ -865,8 +871,10 @@ impl EconomicCore {
         let enabled = config.risk_contract_version==POSITION_RISK_VERSION &&
             (config.limits.max_account_position_notional.is_positive() || config.limits.max_position_notional.is_positive());
         let mut orders=OrderTable::default();
-        if enabled {orders.exposure=Some(Default::default());}
+        if enabled {orders.exposure=Some(Default::default());orders.exposure.as_mut().unwrap().fee=config.fee_bps;}
         Ok(EconomicCore {
+            risk_records:None, evidence_sequence:0,
+            pending_installs:Default::default(),pending_instruments:Default::default(),
             position_inventory:(enabled && config.descriptor.product!=Product::Perpetual).then(Default::default),
             additional_spot_bases: Default::default(),
             config,
@@ -2089,6 +2097,9 @@ impl EconomicCore {
                 mono,
             ));
         }
+        if !self.pending_installs.is_empty() && proposal.actions.iter().any(Action::is_placement){
+            return Ok(self.reject(proposal,"PENDING_ORDER_INSTALL","accepted orders missing OMS installation evidence",logical,mono));
+        }
         if self.stopped {
             let reason = self.stop_reason.clone().unwrap_or_else(|| "STOP".into());
             return Ok(self.reject(proposal, "STOP_EFFECTIVE", &reason, logical, mono));
@@ -2509,14 +2520,14 @@ impl EconomicCore {
                     }
                     if order.perp_position_side()? != position_side {
                         if !order.reduce_only {
-                            other_hedge_notional = other_hedge_notional.checked_add(order.price.mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
+                            other_hedge_notional = other_hedge_notional.checked_add(order.confirmed_working_price.unwrap_or(order.price).mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
                         }
                         continue;
                     }
                     if order.side == *side {
                         same_qty = same_qty.checked_add(qty_left)?;
                         same_notional = same_notional
-                            .checked_add(order.price.mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
+                            .checked_add(order.confirmed_working_price.unwrap_or(order.price).mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
                     } else {
                         opposite = true;
                     }
@@ -3775,6 +3786,7 @@ impl EconomicCore {
                         if !self.pending_fills.contains_key(&key) {
                             self.financial_revision += 1;
                             self.next_sequence();
+                            *self.pending_instruments.entry(report.instrument.clone()).or_default()+=1;
                             self.pending_fills
                                 .insert(key, (order.id, report.clone(), self.seq));
                             let payload = Json::object()
@@ -4107,7 +4119,9 @@ impl EconomicCore {
             self.ledger.commit_suspense(balances);
             self.account_observations.remove_unclaimed(key);
         }
-        self.pending_fills.remove(&key);
+        if self.pending_fills.remove(&key).is_some(){
+            if let Some(n)=self.pending_instruments.get_mut(&order.instrument){*n-=1;if *n==0{self.pending_instruments.remove(&order.instrument);}}
+        }
         if released.is_some() {
             self.behavior.release_order(order.id);
         }
@@ -4732,7 +4746,7 @@ impl EconomicCore {
         for decision in self
             .decisions
             .values()
-            .filter(|d| d.receipt.accepted_cursor > self.seq)
+            .filter(|d| d.receipt.accepted_cursor > self.seq || d.receipt.order_refs.iter().any(|r|self.pending_installs.contains(&r.logical_order_id)))
         {
             for r in &decision.receipt.order_refs {
                 if self.orders.contains_key(&r.logical_order_id) {
@@ -4906,6 +4920,8 @@ impl EconomicCore {
             })
             .collect::<Vec<_>>();
         let mut body = Json::object();
+        if !self.pending_installs.is_empty(){body=body.set("pending_order_installations",Json::array(self.pending_installs.iter().map(|id|Json::str(id.hex())).collect()));}
+        if let Some(risk)=&self.risk_records { body=body.set("risk_protection",risk.snapshot()); }
         if self.capital.grant().is_some() {
             body = body.set("capital_management", self.capital.to_state_json());
         }
@@ -5312,6 +5328,20 @@ impl EconomicCore {
                 .ok_or_else(|| EconError::InvalidJson("missing behavior".into()))?,
         )?;
         core.seq = state.int_field("seq")? as u64;
+        if let Some(ids)=state.config_array("pending_order_installations")?{
+            for id in ids{
+                let id=LogicalOrderId(Digest::parse_hex(id.as_str().ok_or(EconError::InvalidJson("missing installation id".into()))?)?);
+                if core.orders.contains_key(&id) || !core.decisions.values().any(|d|d.receipt.order_refs.iter().any(|r|r.logical_order_id==id)){
+                    return Err(EconError::Conflict{what:"unbound pending installation"});
+                }
+                core.pending_installs.insert(id);
+            }
+        }
+        for d in core.decisions.values().filter(|d|d.receipt.accepted_cursor>core.seq){
+            for r in &d.receipt.order_refs{if !core.orders.contains_key(&r.logical_order_id){core.pending_installs.insert(r.logical_order_id);}}
+        }
+        core.evidence_sequence=core.seq;
+        if let Some(row)=state.get("risk_protection"){core.risk_records=Some(Box::new(risk_records::Records::restore(row,core.seq)?));}
         core.financial_revision = state.int_field("financial_revision")? as u64;
         core.stream_epoch = state.int_field("stream_epoch")? as u64;
         if let Some(capital) = state.get("capital_management") {
@@ -5362,6 +5392,7 @@ impl EconomicCore {
                         what: "invalid pending observation sequence",
                     });
                 }
+                *core.pending_instruments.entry(report.instrument.clone()).or_default()+=1;
                 if core
                     .pending_fills
                     .insert(key, (id, report, seq as u64))
@@ -5833,6 +5864,7 @@ impl EconomicCore {
 
     fn replay_apply(&mut self, event: &DomainEvent) -> Result<()> {
         match event.event_type {
+            DomainEventType::RiskProtectionChanged=>self.replay_risk(event),
             DomainEventType::CapitalManagementInstalled => self.replay_capital_command(event),
             DomainEventType::PaperPerpMarginPolicyInstalled => {
                 if event.sequence != 1 || self.config.descriptor.mode != Mode::Paper || !self.is_perp() || self.paper_margin_policy_recorded {
@@ -5915,6 +5947,7 @@ impl EconomicCore {
                             what: "invalid pending fill identity",
                         });
                     }
+                    *self.pending_instruments.entry(report.instrument.clone()).or_default()+=1;
                     self.pending_fills.insert(key, (order, report, event.sequence));
                     self.financial_revision += 1;
                     self.update_local_position_claims(order);
@@ -6053,6 +6086,7 @@ impl EconomicCore {
         }
         for order_ref in &receipt.order_refs {
             self.reserve_for_order_ref(order_ref)?;
+            self.pending_installs.insert(order_ref.logical_order_id);
         }
         for order_ref in &receipt.order_refs {
             let intent = BehaviorIntent {
@@ -6279,6 +6313,7 @@ impl EconomicCore {
             }
             self.client_index
                 .insert(order.client_order_id.as_str().to_string(), order.id);
+            self.pending_installs.remove(&order.id);
             self.orders.insert(order.id, order);
         }
         Ok(())
@@ -7864,6 +7899,12 @@ mod tests {
     fn usd_m_estimate_requires_operator_policy_and_reprices_only_unfilled_quantity() {
         use crate::event::{Level, MarketCut};
         let mut f = fixture_for(Mode::LiveControlled, "binance", Product::Perpetual);
+        let mut config=f.core.config.clone();
+        config.risk_contract_version=POSITION_RISK_VERSION.into();
+        config.limits.max_account_position_notional=Cash::parse("1180").unwrap();
+        let ledger=f.core.ledger.clone();
+        f.core=EconomicCore::new(config,f.timeline.clone()).unwrap();
+        f.core.ledger=ledger;
         let symbol = InstrumentId::new("BTCUSDT").unwrap();
         let venue = VenueId::new("binance").unwrap();
         let valuation = Price::parse("100").unwrap();
@@ -7917,6 +7958,13 @@ mod tests {
         assert_eq!(order.reserved_cash, expected);
         assert_eq!(order.estimated_fill_notional, Cash::parse("327").unwrap());
         assert_eq!(f.core.risk_view(&f.strategy).unwrap().in_flight_notional, Cash::parse("770").unwrap());
+        let mut next=make_proposal(&f,2,Side::Buy,"100","1");
+        if let Action::PlaceIoc{product,..}=&mut next.actions[0]{*product=Product::Perpetual;}
+        let mut snap=EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        for core in [&mut f.core,&mut snap] {
+            let result=core.admit(&next,&f.logical,&f.mono,Some(valuation)).unwrap();
+            assert!(matches!(result.disposition,Disposition::Rejected{ref code} if code=="POSITION_LIMIT"),"{:?}",result.disposition);
+        }
         let mut replay = EconomicCore::from_state_json(&opening).unwrap();
         replay.replay_events(&f.core.drain_events()).unwrap();
         assert_eq!(replay.to_state_json(), f.core.to_state_json());

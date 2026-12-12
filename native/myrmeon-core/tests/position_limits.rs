@@ -298,3 +298,87 @@ fn outcome_books_use_fifo_and_unspent_budget_without_cross_netting() {
         .order_refs
         .is_empty());
 }
+
+#[test]
+fn missing_oms_leg_blocks_risk_across_snapshot_and_later_events() {
+    let mut f = setup(Product::Spot, "150", "150", V2);
+    let opening = f.core.to_state_json();
+    let p = buy(&f, Product::Spot, 0, "1");
+    assert_eq!(submit(&mut f, &p).order_refs.len(), 1);
+    let events = f.core.drain_events();
+    f.core = EconomicCore::from_state_json(&opening).unwrap();
+    f.core.replay_events(&events[..1]).unwrap();
+    for slot in 1..=2 {
+        f.core = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        let p = buy(&f, Product::Spot, slot, "1");
+        assert!(format!("{:?}", submit(&mut f, &p).disposition).contains("PENDING_ORDER_INSTALL"));
+    }
+}
+#[test]
+fn newest_spot_mark_does_not_change_original_price_band_or_get_overwritten() {
+    let mut f = setup(Product::Spot, "150", "0", V2);
+    f.core.install_balance(&asset("BTC"), cash("1")).unwrap();
+    f.core
+        .allocate_inventory(&f.strategy, &asset("BTC"), cash("1"), cash("100"))
+        .unwrap();
+    f.core.set_spot_position_mark(
+        &InstrumentId::new("BTCUSDT").unwrap(),
+        Price::parse("140").unwrap(),
+    );
+    for slot in 0..2 {
+        let mut p = buy(&f, Product::Spot, slot, "0.25");
+        p.actions.extend(
+            make_proposal(
+                &f,
+                &f.strategy,
+                slot,
+                Side::Sell,
+                "100",
+                "0.1",
+                Product::Spot,
+                "BTCUSDT",
+            )
+            .actions,
+        );
+        if slot == 1 {
+            p.actions.reverse();
+        }
+        assert!(format!("{:?}", submit(&mut f, &p).disposition).contains("POSITION_LIMIT"));
+    }
+}
+
+#[test]
+fn latched_account_conflict_and_receipt_survive_prefix_and_checkpoint() {
+    use myrmeon_core::{ids::Digest, json::Json};
+    let mut f = setup(Product::Spot, "0", "0", V2);
+    let opening = f.core.to_state_json();
+    let payload = Json::object().set("latched", Json::Bool(true));
+    let digest = Digest::of_json(&payload);
+    let change = |core: &mut EconomicCore, cmd, identity| {
+        core.change_risk(
+            "account-watch",
+            0,
+            "observer",
+            "difference",
+            Some((cmd, identity)),
+            payload.clone(),
+            &f.logical,
+            &f.mono,
+        )
+    };
+    let seq = change(&mut f.core, "one", digest).unwrap();
+    let mut restored = EconomicCore::from_state_json(&opening).unwrap();
+    restored.replay_events(&f.core.drain_events()).unwrap();
+    let mut second = EconomicCore::from_state_json(&restored.to_state_json()).unwrap();
+    for core in [&mut f.core, &mut restored, &mut second] {
+        assert_eq!(change(core, "one", digest).unwrap(), seq);
+        assert!(change(core, "one", Digest::of(b"forged")).is_err());
+        assert!(change(core, "two", digest).is_err());
+        assert_eq!(
+            core.risk_record("account-watch").unwrap().get("value"),
+            Some(&payload)
+        );
+        assert_eq!(core.seq(), seq);
+        assert!(core.drain_events().is_empty());
+    }
+}

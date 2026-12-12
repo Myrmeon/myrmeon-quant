@@ -261,7 +261,8 @@ impl EconomicCore {
         for (strategy, book) in staged {
             *self.ledger.strategy_mut(&strategy).expect("staged strategy exists") = book;
         }
-        self.rebuild_position_inventory()?;
+        // A derived view cannot undo or interrupt an authoritative payout.
+        if self.rebuild_position_inventory().is_err(){if let Some(i)=self.position_inventory.as_mut(){i.invalid=true;}}
         if let Some(id) = reservation {
             self.pending_redemptions.remove(&id);
             self.applied_redemptions.insert(Self::settled_plan_id(id), Digest::of_json(fact));

@@ -447,8 +447,12 @@ impl Client {
         let mut leg_reports = Vec::new();
         let mut uncertain = false;
         let mut cumulative = Qty::ZERO;
-        for child in &mut tracked.children {
-            uncertain |= self.poll(child, &mut leg_reports).is_err();
+        let count=tracked.children.len();
+        if count==0{return Err(invalid("missing order list legs"));}
+        let index=tracked.child_cursor % count;
+        tracked.child_cursor=(index+1)%count;
+        uncertain |= self.poll(&mut tracked.children[index], &mut leg_reports).is_err();
+        for child in &tracked.children {
             cumulative = cumulative.checked_add(child.cumulative)?;
         }
         let kind = tracked

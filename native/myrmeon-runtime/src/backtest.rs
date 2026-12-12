@@ -171,6 +171,7 @@ impl DataQualityPolicy {
 /// service limits (defaults keep the historical backtest behaviour byte-compatible).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BacktestRiskConfig {
+    pub confirmed_position_basis: Option<String>,
     pub capital: CapitalAuthorization,
     pub max_position_notional: Cash,
     pub max_account_position_notional: Cash,
@@ -187,9 +188,10 @@ impl BacktestRiskConfig {
     pub fn from_json(value: &Json) -> Result<BacktestRiskConfig> {
         value.config_fields("replay.risk",&["capital","limits","order_deadline_ns","risk_contract_version"])?;
         let limits = jsonutil::object(value, "limits")?;
-        limits.config_fields("replay.risk.limits",&["max_account_position_notional","max_position_notional","max_order_notional","min_order_notional",
+        limits.config_fields("replay.risk.limits",&["confirmed_position_basis","max_account_position_notional","max_position_notional","max_order_notional","min_order_notional",
             "max_in_flight_notional","max_open_orders","price_band_bps"])?;
         Ok(BacktestRiskConfig {
+            confirmed_position_basis:limits.config_str("confirmed_position_basis")?.map(str::to_owned),
             capital: match value.get("capital") {
                 Some(Json::Str(cap)) => CapitalAuthorization::fixed(Cash::parse(cap)?),
                 Some(v) => myrmeon_core::state::capital_from_json(v)?,
@@ -246,7 +248,10 @@ impl BacktestRiskConfig {
             )
             .set(
                 "limits",
-                myrmeon_core::state::limits_to_json(&self.limits()),
+                {
+                    let limits=myrmeon_core::state::limits_to_json(&self.limits());
+                    if let Some(b)=&self.confirmed_position_basis {limits.set("confirmed_position_basis",Json::str(b))}else{limits}
+                },
             )
             .set("order_deadline_ns", Json::int(self.order_deadline_ns))
             .set(
@@ -814,6 +819,16 @@ impl BacktestConfig {
                 "independent book snapshots require independent_prediction_snapshots".into(),
             ));
         }
+        let risk=value.config_object("risk")?.map(BacktestRiskConfig::from_json).transpose()?;
+        if let Some(r)=&risk {
+            let basis=match product {Product::Spot=>"SPOT_REFERENCE",Product::PredictionClaim=>"OUTCOME_FIFO_PUSD",Product::Perpetual=>"GROSS_PERP"};
+            if r.confirmed_position_basis.as_deref().is_some_and(|b|b!=basis)
+                || r.risk_contract_version==myrmeon_core::core::POSITION_RISK_VERSION
+                && (r.max_position_notional.is_positive() || r.max_account_position_notional.is_positive())
+                && r.confirmed_position_basis.as_deref()!=Some(basis) {
+                return Err(EconError::InvalidInput(format!("POSITION_LIMIT_RECONFIRM_REQUIRED: {basis}")));
+            }
+        }
         Ok(BacktestConfig {
             archive_quality_issues,
             declared_filters,
@@ -874,7 +889,7 @@ impl BacktestConfig {
                 .transpose().map_err(|_| EconError::InvalidInput("event_limit exceeds platform size".into()))?,
             decision_limit: value.config_integer_in("decision_limit", 1, i64::MAX)?.map(|n| n as u64),
             fill_limit: value.config_integer_in("fill_limit", 1, i64::MAX)?.map(|n| n as u64),
-            risk: value.config_object("risk")?.map(BacktestRiskConfig::from_json).transpose()?,
+            risk,
             feed_options,
         })
     }

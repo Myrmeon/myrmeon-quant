@@ -408,6 +408,43 @@ impl Transport {
         }))
     }
 
+    pub(crate) fn watch(self:&Arc<Self>)->crate::account_watch::Read {
+        let owner=Arc::downgrade(&self.client);
+        Box::new(move||{
+            use crate::account_watch::{Snapshot,unavailable};
+            let client=owner.upgrade().ok_or_else(unavailable)?;
+            if client.claims.len()>32{return Err(unavailable());}
+            let polygon=Polygon{agent:&client.rpc,url:&client.rpc_url};
+            polygon.check_chain()?;
+            let block=polygon.request("eth_getBlockByNumber",vec![Json::str("finalized"),Json::Bool(false)])?;
+            let number=block.str_field("number")?;
+            if !number.starts_with("0x") || block.str_field("hash")?.len()!=66 {return Err(unavailable());}
+            let mut snapshot=Snapshot::default();
+            let mut balance=|name:&str,asset:Option<&OutcomeAsset>|->Result<()>{
+                let (kind,token)=if let Some(claim)=asset{(claim.route()?.allowance_asset,Some(&claim.asset_id))}else{("COLLATERAL",None)};
+                let path=client.wallet.balance_path(kind,token.map(|id|id.as_str()));
+                let row=client.clob_get(&path)?;
+                let units=polygon.finalized_units(client.wallet,asset,number)?;
+                if units.to_string()!=row.str_field("balance")?{return Err(unavailable());}
+                let amount=units.to_string().parse::<i128>().ok().and_then(|v|v.checked_mul(100)).ok_or_else(unavailable)?;
+                snapshot.balance(name,Cash::from_raw(amount),Cash::ZERO)
+            };
+            balance("pUSD",None)?;
+            for (symbol,(claim,_)) in &client.claims{balance(symbol.as_str(),Some(claim))?;}
+            let page=client.clob_get("/data/orders")?;
+            if !matches!(page.str_field("next_cursor")?,"LTE="|""){return Err(unavailable());}
+            for row in array(&page,"data")?{
+                let asset=row.str_field("asset_id")?;
+                if let Some((symbol,_))=client.claims.iter().find(|(_, (claim,_))|claim.asset_id==asset){
+                    snapshot.order(symbol.as_str(),row.str_field("id")?)?;
+                }
+            }
+            let check=polygon.request("eth_getBlockByNumber",vec![Json::str(number),Json::Bool(false)])?;
+            if check.str_field("hash")?!=block.str_field("hash")?{return Err(unavailable());}
+            Ok(snapshot)
+        })
+    }
+
     pub(crate) fn verify_live_opening(&self, service: &ServiceConfig) -> Result<()> {
         let client = &self.client;
         if client.read_rpc("eth_chainId", vec![])?.as_str() != Some("0x89") { return Err(invalid("Polygon mainnet RPC required")); }

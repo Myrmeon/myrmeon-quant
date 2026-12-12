@@ -3947,13 +3947,18 @@ struct Runtime {
 
 // Valuation is an owner-side risk check. A newer book received while a
 // decision was in flight may reprice inventory, never the decision itself.
-fn valuation_time(timeline: &TimelineId, horizon: i64, wall: i64, origin: i64, now: i64) -> LogicalTime {
-    LogicalTime::new(timeline.clone(), horizon.max(wall.saturating_add(now.saturating_sub(origin))))
+fn valuation_time(cut: &myrmeon_core::event::ExactCutRef, timeline: &TimelineId, horizon: i64, observed: i64) -> Option<i64> {
+    // A venue clock ahead of us can expire a quote, never publish it early.
+    let expiry_clock = horizon.max(observed);
+    (&cut.logical_time.timeline_id == timeline && cut.logical_time.ticks_ns <= observed
+        && cut.available_at_ns <= observed && expiry_clock <= cut.original_deadline_ns)
+        .then_some(expiry_clock)
 }
 
 impl Runtime {
-    fn risk_time(&self, mono: i64) -> LogicalTime {
-        valuation_time(&self.timeline, self.logical_horizon, self.start_wall, self.start_mono, mono)
+    fn risk_time(&self, cut: &myrmeon_core::event::ExactCutRef, mono: i64) -> Option<i64> {
+        let observed = self.start_wall.saturating_add(mono.saturating_sub(self.start_mono));
+        valuation_time(cut, &self.timeline, self.logical_horizon, observed)
     }
 
     /// The domain sees financial facts in its single-writer order; venue occurrence
@@ -6728,9 +6733,8 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             if runtime.config.product==Product::Spot &&
                 (runtime.config.limits.max_position_notional.is_positive() || runtime.config.limits.max_account_position_notional.is_positive())
                 && matches!(action,Action::PlaceIoc{side:myrmeon_core::ids::Side::Buy,..}|Action::PlaceNative{side:myrmeon_core::ids::Side::Buy,..}) {
-                let valuation = runtime.risk_time(mono.ticks_ns);
                 let Some(price)=runtime.execution_books.get(instrument)
-                    .filter(|b|protocol::execution_cut_visible_at(&b.cut_ref,&valuation))
+                    .filter(|b|runtime.risk_time(&b.cut_ref, mono.ticks_ns).is_some())
                     .and_then(|b|b.last_price.or_else(||b.bids.first().map(|l|l.price))) else {
                         return refuse_proposal(runtime,session_id,&proposal,"POSITION_LIMIT_PRICE_REQUIRED");
                     };
@@ -10362,15 +10366,17 @@ mod i05_merge_tests {
         newer.available_at_ns = 112;
         newer.original_deadline_ns = 120;
         let trigger = LogicalTime::new(timeline.clone(), 100);
-        let visible = |mono| protocol::execution_cut_visible_at(
-            &newer, &valuation_time(&timeline, 100, 100, 50, mono));
+        let visible = |horizon, now| valuation_time(&newer, &timeline, horizon, now);
         assert!(!protocol::execution_cut_visible_at(&newer, &trigger));
-        assert!(!visible(61));
-        assert!(visible(62));
-        assert!(visible(70));
-        assert!(!visible(71));
-        assert!(!protocol::execution_cut_visible_at(&newer,
-            &valuation_time(&TimelineId::new("other").unwrap(), 100, 100, 50, 63)));
+        assert_eq!(visible(100, 111), None);
+        assert_eq!(visible(100, 112), Some(112));
+        assert_eq!(visible(100, 120), Some(120));
+        assert_eq!(visible(100, 121), None);
+        assert_eq!(visible(115, 100), None);
+        assert_eq!(visible(115, 111), None);
+        assert_eq!(visible(115, 112), Some(115));
+        assert_eq!(visible(121, 112), None);
+        assert_eq!(valuation_time(&newer, &TimelineId::new("other").unwrap(), 100, 113), None);
         assert_eq!(trigger.ticks_ns, 100);
     }
 
@@ -10450,7 +10456,13 @@ mod i05_merge_tests {
         let run = PathBuf::from(std::env::var_os("MYRMEON_C4_JOINT_RUN").expect("MYRMEON_C4_JOINT_RUN"));
         let service = ServiceConfig::load(&run.join("configs/service.json")).unwrap();
         let recovery = build_recovery_config(&service).unwrap();
-        assert_eq!((recovery.pg.host.as_str(), recovery.pg.port), ("127.0.0.1", 55432));
+        // A disposable fixture may explicitly select the isolated test port.
+        let expected_port = match std::env::var("MYRMEON_TEST_PG_PORT").as_deref() {
+            Ok("55436") => 55436,
+            Ok("55432") | Err(std::env::VarError::NotPresent) => 55432,
+            _ => panic!("unexpected joint fixture port"),
+        };
+        assert_eq!((recovery.pg.host.as_str(), recovery.pg.port), ("127.0.0.1", expected_port));
         let oracle = jsonutil::load(&run.join("verified.json")).unwrap();
         let timeline = TimelineId::new(service.timeline.clone()).unwrap();
         let mut core = prepare_core(&service, &timeline);

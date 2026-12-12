@@ -477,14 +477,13 @@ impl Exposure {
             return Ok(());
         };
         let t = &cut.cut_ref;
-        let logical = rt.risk_time(now.start);
-        if !protocol::execution_cut_visible_at(t, &logical) {
+        let Some(expiry_clock) = rt.risk_time(t, now.start) else {
             return Ok(());
-        }
+        };
         let until = now.start.saturating_add(
             t.original_deadline_ns
                 .min(t.available_at_ns.saturating_add(ttl))
-                .saturating_sub(logical.ticks_ns),
+                .saturating_sub(expiry_clock),
         );
         if until <= now.start {
             return Ok(());

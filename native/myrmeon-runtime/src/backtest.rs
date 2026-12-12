@@ -775,6 +775,9 @@ impl BacktestConfig {
                 Ok(v.to_canonical())
             }).transpose()
         };
+        if product == Product::PredictionClaim && program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::PlaceNative{..})) {
+            return Err(EconError::Unsupported("prediction Replay supports IOC and BUY_FAK_BUDGET, not PLACE_NATIVE"));
+        }
         let declared_filters = if ["qty_step","price_tick","min_qty","max_qty","min_notional"].iter().any(|key|value.get(key).is_some()) {
             let filters=crate::market_adapter::SymbolRules {
                 symbol:domain.str_field("instrument")?.to_owned(),status:"DECLARED_RESEARCH_FILTERS".into(),
@@ -786,8 +789,8 @@ impl BacktestConfig {
                 if Cash::parse(min)? > Cash::parse(max)? {return Err(EconError::InvalidInput("min_qty exceeds max_qty".into()));}
             }
             if program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::BuyFakBudget{..})) &&
-                [filters.qty_step.as_ref(),filters.min_qty.as_ref(),filters.max_qty.as_ref(),filters.min_notional.as_ref()].iter().any(|v|v.is_some()) {
-                return Err(EconError::Unsupported("share-quantity or order-notional filters on a cash-budget FAK require a budget-specific venue rule"));
+                (filters.qty_step.is_some() || filters.max_qty.is_some()) {
+                return Err(EconError::Unsupported("BUY_FAK_BUDGET does not support qty_step or max_qty in Replay"));
             }
             Some(filters)
         } else {None};
@@ -2251,6 +2254,10 @@ fn run_plan_inner(
     );
     let recorded_rules=stream.execution_rules(&config.venue,config.product,&config.instrument,&config.base,&config.quote)?;
     let execution_rules=config.effective_execution_rules(recorded_rules)?;
+    if execution_rules.as_ref().is_some_and(|r| r.qty_step.is_some() || r.max_qty.is_some())
+        && config.program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::BuyFakBudget{..})) {
+        return Err(EconError::Unsupported("BUY_FAK_BUDGET does not support qty_step or max_qty in Replay"));
+    }
     let source_bounds = stream.recorded_bounds().to_vec();
     for (alias, _, _, hash) in &source_bounds { config.verify_input(alias, hash)?; }
     if let Some((start, _)) = config.research_window {
@@ -2439,6 +2446,19 @@ fn run_plan_inner(
             let before = venue.fills;
             venue.dispatch(driver.scheduler(), &scheduled, &at, &mut core, book_available, |order| {
                 match &execution_rules {
+                    Some(rules) if order.product == Product::PredictionClaim && order.buy_budget.is_some() => {
+                        let principal = order.buy_budget.unwrap().max_principal;
+                        let minimum = rules.min_notional.as_deref().map(Cash::parse).transpose()?;
+                        if minimum.is_some_and(|min| principal < min) {
+                            return Ok(Some("MINIMUM_NOTIONAL"));
+                        }
+                        // Submitted size at the limit, before improvement or partial execution.
+                        let units = myrmeon_core::fixed::scale_ratio(Cash::from_raw(principal.raw() / 100),
+                            myrmeon_core::fixed::SCALE, i128::from(order.price.raw()), false)?.raw();
+                        let mut share_rules = rules.clone();
+                        share_rules.min_notional = None;
+                        share_rules.order_violation(order.price, Qty::from_raw(u64::try_from(units.saturating_mul(100)).unwrap_or(u64::MAX)))
+                    }
                     Some(rules) => rules.order_violation(order.price, order.qty),
                     None => Ok(None),
                 }
@@ -2614,6 +2634,13 @@ fn run_plan_inner(
         }
         quality.apply_to(&mut engine);
         let mut draft = engine.on_event_with_execution(&mut state, &input, clock, execution_cut)?;
+        // Replay budgets cannot spend a fractional pUSD micro-unit. Always round down
+        // at the order boundary, keeping the strategy's arithmetic at full precision.
+        for action in &mut draft.actions {
+            if let myrmeon_core::event::Action::BuyFakBudget { total, .. } = action {
+                *total = Cash::from_raw(total.raw() / 100 * 100);
+            }
+        }
         if quality.gate(Some(&input.events)).is_some() {
             if !draft.actions.is_empty() {
                 let suppressed = draft.actions.len() as u64;

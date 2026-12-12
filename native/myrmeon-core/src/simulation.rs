@@ -244,13 +244,23 @@ impl SimulatedBook {
     // Budget FAK matching walks the same remaining ask ladder as share IOC. Both collateral
     // and inventory have six native decimals. Fee rounding is charged on each actual fill.
     fn quote_budget(&self,limit:Price,b:crate::event::BuyBudget,fees:&FeeSchedule)->Result<MatchOutcome> {
+        self.quote_budget_inner(limit, b, fees, None)
+    }
+
+    /// Replay uses the same ladder with prediction-specific fee rounding.
+    pub fn quote_budget_inner(&self, limit: Price, b: crate::event::BuyBudget, fees: &FeeSchedule,
+        prediction_fee: Option<fn(Qty, Price, Bps) -> Result<Cash>>) -> Result<MatchOutcome> {
         if !limit.is_positive() {return Err(EconError::InvalidInput("positive buy limit required".into()));}
         let mut principal=b.max_principal.raw()/100;
         let mut cash=b.total.raw()/100;
         let mut fills=Vec::new();
         for level in &self.asks.remaining {
             if level.price>limit || principal==0 || cash==0 {break;}
-            let gross_units=crate::fixed::scale_ratio(Cash::from_raw(cash),10_000,10_000+i128::from(fees.taker_bps.0),false)?.raw().min(principal);
+            let gross_units = if prediction_fee.is_some() {
+                cash.min(principal)
+            } else {
+                crate::fixed::scale_ratio(Cash::from_raw(cash),10_000,10_000+i128::from(fees.taker_bps.0),false)?.raw().min(principal)
+            };
             // Clamp to visible depth before converting to Qty, even with a very large cash cap.
             let book_units=i128::from(level.qty.raw()/100);
             if book_units<=0 {continue;}
@@ -259,9 +269,29 @@ impl SimulatedBook {
                 crate::fixed::scale_ratio(Cash::from_raw(gross_units),crate::fixed::SCALE,i128::from(level.price.raw()),false)?.raw()
             };
             if units==0 {break;}
-            let cost=crate::fixed::scale_ratio(Cash::from_raw(units),i128::from(level.price.raw()),crate::fixed::SCALE,false)?.raw();
+            let amounts = |units: i128| -> Result<(i128, i128)> {
+                let cost=crate::fixed::scale_ratio(Cash::from_raw(units),i128::from(level.price.raw()),crate::fixed::SCALE,false)?.raw();
+                let fee = match prediction_fee {
+                    Some(calculate) => calculate(Qty::from_raw((units * 100) as u64), level.price, fees.taker_bps)?.raw() / 100,
+                    None => Cash::from_raw(cost).fee_ceil(fees.taker_bps)?.raw(),
+                };
+                Ok((cost, fee))
+            };
+            // Per-level rounding to five decimals can exhaust the fee allowance.
+            // Find the largest affordable micro-share count before committing depth.
+            let mut hi = units;
+            let mut lo = 0;
+            let (cost, fee) = amounts(units)?;
+            if cost + fee > cash {
+                while lo < hi {
+                    let mid = (lo + hi + 1) / 2;
+                    let (cost, fee) = amounts(mid)?;
+                    if cost + fee <= cash { lo = mid; } else { hi = mid - 1; }
+                }
+            }
+            let units = hi;
+            let (cost, fee) = amounts(units)?;
             if cost==0 {continue;}
-            let fee=Cash::from_raw(cost).fee_ceil(fees.taker_bps)?.raw();
             principal-=cost;
             cash=cash.checked_sub(cost+fee).ok_or(EconError::Overflow("budget cash"))?;
             fills.push(MatchFill{qty:Qty::from_raw(u64::try_from(units*100).map_err(|_|EconError::Overflow("budget shares"))?),

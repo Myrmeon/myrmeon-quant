@@ -132,12 +132,24 @@ fn history(doc: &Json) -> Result<Json> {
         .map(|e| e.to_json())
         .collect();
     let more = limit > 0 && filtered.next().is_some();
+    // Probe only past observations, using the same decoded events as history.
+    let mut probes = Json::object();
+    for key in ["signal_ns", "arrival_ns", "execution_end_ns"] {
+        if let Some(at) = doc.config_int(key)? {
+            let latest = events.iter()
+                .filter(|e| (begin..=at.min(end)).contains(&e.available_at_ns))
+                .map(|e| e.available_at_ns)
+                .max();
+            probes = probes.set(key, latest.map(Json::int).unwrap_or(Json::Null));
+        }
+    }
     let mut quality = loaded.quality().to_json();
     if let Json::Object(ref mut obj) = quality {
         obj.remove("path");
     }
     Ok(Json::object()
         .set("schema", Json::str("myrmeon-history-page/1"))
+        .set("latest_visible_ns", probes)
         .set("quality", quality)
         .set("rows", Json::array(rows))
         .set(

@@ -35,6 +35,8 @@ export function ReportPanel({
       ? 2500 : auto.refetchInterval,
   });
   const summary = report.data?.report?.equity_summary;
+  const outcome = report.data?.report?.study_outcome;
+  const showReturn = outcome === "FILLED" && report.data?.task.result_may_be_presented_as_complete === true;
   const asset = summary?.quote_asset ? String(summary.quote_asset) : "";
   const money = (value: unknown) => (value === null || value === undefined ? "—" : `${String(value)} ${asset}`.trim());
   const sources = report.data?.report?.data_quality?.sources ?? [];
@@ -58,14 +60,15 @@ export function ReportPanel({
       {report.data && <p role="status">{String(report.data.task.state)} · {String(report.data.task.detail ?? "")}</p>}
       {report.data?.report ? (
         <>
-          {report.data.task.result_may_be_presented_as_complete === false &&
+          <p>{outcome} · {report.data.report.venue_dispositions?.join(" · ")}</p>
+          {report.data.task.result_may_be_presented_as_complete !== true &&
             <p className="error">{t(language, "incompleteStudy")}</p>}
           <div className="metrics">
             <Metric label={t(language, "studyFees")} value={money(report.data.report.fees)} />
             <Metric label={t(language, "openingEquity")} value={money(summary?.opening_equity)} />
             <Metric label={t(language, "closingEquity")} value={money(summary?.closing_equity)} />
-            <Metric label={t(language, "netReturn")} value={fraction(summary?.return_fraction)} />
-            <Metric label={t(language, "maxDrawdown")} value={fraction(summary?.max_drawdown_fraction)} />
+            <Metric label={t(language, "netReturn")} value={showReturn ? fraction(summary?.return_fraction) : "—"} />
+            <Metric label={t(language, "maxDrawdown")} value={showReturn ? fraction(summary?.max_drawdown_fraction) : "—"} />
             <Metric label={t(language, "fills")} value={report.data.report.fills ?? "—"} />
           </div>
           <div className="toolbar">

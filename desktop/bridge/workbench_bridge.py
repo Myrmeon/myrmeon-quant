@@ -286,7 +286,7 @@ def submission_shape(value):
     """Strict projection of prepare_example output; nothing renderer-invented."""
     if not isinstance(value, dict):
         raise BridgeFault("SUBMIT_INVALID", "submit object required")
-    allowed = {"strategy_ref", "target_id", "datasets", "initial_capital", "window"}
+    allowed = {"strategy_ref", "target_id", "datasets", "initial_capital", "window", "send_delay_ns"}
     extra = sorted(set(value) - allowed)
     if extra or value.get("strategy_ref") is None:
         raise BridgeFault("SUBMIT_INVALID", "extra keys: " + ",".join(extra))
@@ -300,7 +300,7 @@ def submission_shape(value):
     if not isinstance(capital, str) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", capital):
         raise BridgeFault("SUBMIT_INVALID", f"capital {type(capital).__name__}")
     window = value.get("window")
-    if not isinstance(window, dict) or set(window) != {"start_ns", "end_ns"}:
+    if not isinstance(window, dict) or set(window) - {"warmup_start_ns"} != {"start_ns", "end_ns"}:
         raise BridgeFault("SUBMIT_INVALID", f"window {type(window).__name__}")
 
     def nanoseconds(raw, field):
@@ -327,6 +327,13 @@ def submission_shape(value):
             raise BridgeFault("SUBMIT_INVALID", "dataset sha256")
     result = {key: value[key] for key in allowed if key in value}
     result["window"] = {"start_ns": start_ns, "end_ns": end_ns}
+    if "warmup_start_ns" in window:
+        warmup = nanoseconds(window["warmup_start_ns"], "warmup_start_ns")
+        if warmup > start_ns:
+            raise BridgeFault("SUBMIT_INVALID", "warmup must precede or equal start")
+        result["window"]["warmup_start_ns"] = warmup
+    if "send_delay_ns" in value:
+        result["send_delay_ns"] = nanoseconds(value["send_delay_ns"], "send_delay_ns")
     return result
 
 
@@ -550,8 +557,10 @@ def research_experiments(params):
         raise BridgeFault("INVALID_RESEARCH_ACTION")
     if "before" in args:
         args["before"]["created_at_ns"] = int(args["before"]["created_at_ns"])
-    for key in ("start_ns", "end_ns"):
+    for key in ("start_ns", "end_ns", "signal_ns", "warmup_start_ns", "send_delay_ns", "freshness_ns"):
         if key in args:
+            if not re.fullmatch("[0-9]{1,19}", str(args[key])):
+                raise BridgeFault("INVALID_WINDOW", key)
             args[key] = int(args[key])
     return safe(researcher().request(tool, args, timeout=120))
 
@@ -581,6 +590,28 @@ def research_runs(_params):
     }
 
 
+def study_outcome(task, report):
+    execution = report.get("execution_summary") or {}
+    dispositions = {row.get("venue_disposition") for row in report.get("orders_log") or [] if isinstance(row, dict)}
+    if dispositions & {"NO_FRESH_EXECUTION_BOOK", "NO_SNAPSHOT_AT_ARRIVAL"}:
+        return "MISSING_DATA"
+    if (execution.get("orders_with_unknown_venue_outcome") or execution.get("reports_awaiting_visibility")
+            or execution.get("orders_awaiting_arrival") or "OUTCOME_UNKNOWN_AFTER_EXECUTION_COVERAGE" in dispositions):
+        return "UNKNOWN"
+    if (report.get("rejected") or any(r.get("state") == "REJECTED" for r in report.get("orders_log") or []
+                                       if isinstance(r, dict))) and report.get("fills") == 0:
+        return "REJECTED"
+    if task.get("state") != "SUCCEEDED":
+        return "UNKNOWN"
+    if task.get("result_may_be_presented_as_complete") is not True:
+        return "MISSING_DATA" if report.get("fills") == 0 else "INCOMPLETE_COVERAGE"
+    if report.get("orders") == 0 and report.get("no_order") and report["no_order"] == report.get("decisions"):
+        return "NO_SIGNAL"
+    if report.get("fills"):
+        return "FILLED"
+    return "UNFILLED" if report.get("orders") else "UNKNOWN"
+
+
 def research_report(params):
     task_id = params.get("task_id")
     if not isinstance(task_id, str) or not task_id.startswith("task-"):
@@ -605,6 +636,9 @@ def research_report(params):
     return {
         "task": safe(task),
         "report": safe({
+            "study_outcome": study_outcome(task, report),
+            "venue_dispositions": sorted({r["venue_disposition"] for r in report.get("orders_log") or []
+                                          if isinstance(r, dict) and r.get("venue_disposition")}),
             "report_sha256": report.get("report_sha256"),
             "execution_scope": report.get("execution_scope"),
             "equity_summary": report.get("equity_summary"),

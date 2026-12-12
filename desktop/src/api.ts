@@ -83,6 +83,8 @@ export type RunRow = {
 export type ReportPayload = {
   task: Record<string, unknown>;
   report: {
+    study_outcome?: string;
+    venue_dispositions?: string[];
     report_sha256?: string;
     execution_scope?: { venue: string; product: string; instrument: string };
     equity_summary?: Record<string, string | number | null>;

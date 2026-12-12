@@ -13,6 +13,7 @@ from myrmeon_mcp_rustbridge import BridgeError, sha256_file
 
 JOB = {"type": "string", "pattern": "[A-Za-z0-9][A-Za-z0-9_-]{0,63}"}
 MARKET = {"type": "string", "pattern": "[0-9]{1,24}|btc-15m|eth-15m"}
+NS = {"type": "integer", "minimum": 0, "maximum": 2**63 - 1}
 SCHEMAS = {
     "record_prediction_books": obj({"capture_id": JOB, "market": MARKET, "outcome": TEXT,
         "seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
@@ -21,12 +22,14 @@ SCHEMAS = {
     "list_prediction_segments": obj({"capture_id": JOB, "market_id": JOB, "outcome": TEXT,
         "start_ns": {"type": "integer", "minimum": 0}, "end_ns": {"type": "integer", "minimum": 0},
         "offset": {"type": "integer", "minimum": 0}}, []),
-    "select_prediction_segment": obj({"capture_id": JOB, "segment_key": JOB}),
+    "select_prediction_segment": obj({"capture_id": JOB, "segment_key": JOB,
+        "start_ns": NS, "end_ns": NS, "warmup_start_ns": NS, "signal_ns": NS,
+        "send_delay_ns": NS, "freshness_ns": NS}, ["capture_id", "segment_key"]),
 }
 DESCRIPTIONS = {
     "record_prediction_books": "Start a bounded public Reader capture by Gamma ID or btc-15m / eth-15m. Retry the same capture_id to inspect it.",
     "list_prediction_segments": "Inspect recorded intervals and exclusions by capture, market, outcome and visible window. Omit capture_id to list jobs.",
-    "select_prediction_segment": "Verify and register one continuous book segment or independent snapshots for submit_backtest. Returns exact dataset selections and source bindings.",
+    "select_prediction_segment": "Verify and register one segment. Probe required source ranges, warmup, signal_ns and arrival using send_delay_ns. freshness_ns sets continuous book bindings only (0 = exact cut). Coverage is diagnostic, never a completeness guarantee.",
 }
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -81,6 +84,19 @@ def status(folder):
 
 
 def record(folder, binary):
+    marker = folder / "status.json"
+    try:
+        run_windows(folder, binary, marker)
+    except Exception:
+        # A worker crash should release the capture slot immediately. Keep
+        # the traceback in the local worker log, never in a client response.
+        progress = status(folder)
+        progress.update(state="INCOMPLETE", reason="WORKER_FAILED", ended_ns=time.time_ns())
+        atomic_write_text(marker, canonical_json(progress))
+        raise
+
+
+def run_windows(folder, binary, marker):
     from myrmeon_mcp_polymarket import GAMMA, read_public
 
     args = json.loads((folder / "request.json").read_text(encoding="utf-8"))
@@ -88,7 +104,6 @@ def record(folder, binary):
     series = args["market"].endswith("-15m")
     progress = {"capture_id": args["capture_id"], "state": "RUNNING", "windows": [],
                 "deadline_ns": int(end * 1e9)}
-    marker = folder / "status.json"
     atomic_write_text(marker, canonical_json(progress))
     while time.time() < end:
         slot = int(time.time()) // 900 * 900
@@ -117,15 +132,32 @@ def record(folder, binary):
                 command.append("--outcome=" + args["outcome"])
             result = subprocess.run([*command, market, str(target)], stdout=subprocess.DEVNULL,
                                     timeout=remaining + 180, check=False)
-            item["state"] = "COMPLETE" if result.returncode == 0 else "INCOMPLETE"
+            item["exit_code"] = result.returncode
+            index = target / "capture-result.json"
+            if not index.is_file():
+                item["reason"] = "CAPTURE_INDEX_MISSING"
+            else:
+                report = json.loads(index.read_text(encoding="utf-8"))
+                fields = ("outcome", "status", "reason", "reader_status", "reader_reason", "reader_exit",
+                          "recording_duration_ns", "usable_duration_ns", "exclusion_counts", "source_gaps", "reconnects")
+                outcomes = [{k: row[k] for k in fields if k in row} for row in report["captures"]]
+                item["outcomes"] = outcomes
+                if not result.returncode and outcomes and all(row["status"] == "READY" for row in outcomes):
+                    item["state"] = "COMPLETE"
+                else:
+                    if any(row["status"] in ("READY", "PARTIAL") for row in outcomes):
+                        item["state"] = "INCOMPLETE"
+                    item["reason"] = next((row["reason"] for row in outcomes if row.get("reason")),
+                                          report.get("reason", "RECORDING_FAILED"))
         except (OSError, KeyError, ValueError, BridgeError, subprocess.TimeoutExpired) as error:
             item["reason"] = getattr(error, "code", type(error).__name__)
         item["ended_ns"] = time.time_ns()
         progress["windows"].append(item)
         atomic_write_text(marker, canonical_json(progress))
-        if not series:
+        if not series or (until == end and item.get("exit_code") != 0):
             break
         time.sleep(max(0, until - time.time()))
+    progress["ended_ns"] = time.time_ns()
     progress["state"] = "COMPLETE" if progress["windows"] and all(
         row["state"] == "COMPLETE" for row in progress["windows"]) else "INCOMPLETE"
     atomic_write_text(marker, canonical_json(progress))
@@ -149,18 +181,31 @@ def iterate(folder):
                 fields = {k: row[k] for k in ("id", "status", "start_ns", "end_ns", "channels", "reason") if k in row}
                 key = sha256_text(canonical_json([directory.name, common, fields,
                                                 [d["sha256"] for d in row["datasets"]]]))
-                yield directory, {**common, **fields, "segment_key": key}, row["datasets"]
+                # Keep existing segment keys stable when adding diagnostics.
+                details = {k: row[k] for k in ("trade_identity", "book_coverage", "duration_ns") if k in row}
+                yield directory, {**common, **fields, **details, "segment_key": key}, row["datasets"]
             for exclusion in capture.get("excluded", []):
+                if str(exclusion.get("reason", "")).startswith("POLYMARKET_WS_DISCONNECTED"):
+                    exclusion = {**exclusion, "reason": "POLYMARKET_WS_DISCONNECTED"}
                 yield directory, {**common, **exclusion, "status": "EXCLUDED"}, []
             if not capture.get("segments") and not capture.get("excluded"):
                 yield directory, {**common, "status": "EXCLUDED", "reason": "NO_VERIFIED_BOOK"}, []
 
 
-def select(product, directory, summary, datasets):
-    from myrmeon_mcp_workbench import _register, BINDING
-    from myrmeon_mcp_schema import validate
+def select(product, directory, summary, datasets, request=None):
     if summary["status"] not in ("REPLAYABLE", "SNAPSHOT_ONLY") or not summary.get("channels", {}).get("BOOK_SNAPSHOT"):
         raise BridgeError("BOOK_EVIDENCE_REQUIRED", "No verified visible book. Prints and minute prices support estimates only.")
+    request = request or {}
+    start = request.get("start_ns", summary["start_ns"])
+    end = request.get("end_ns", summary["end_ns"])
+    warmup = request.get("warmup_start_ns", start)
+    signal = request.get("signal_ns", start)
+    arrival = signal + request.get("send_delay_ns", 0)
+    if not warmup <= start <= signal <= end or arrival > 2**63 - 1:
+        raise BridgeError("INVALID_WINDOW", "Require warmup <= start <= signal <= end and i64 arrival")
+    probes = []
+    from myrmeon_mcp_workbench import _register, BINDING
+    from myrmeon_mcp_schema import validate
     if not datasets or len(datasets) > 16:
         raise BridgeError("BOOK_EVIDENCE_REQUIRED", "Missing or invalid segment datasets")
     selected, bindings, qualities, rows = [], [], [], []
@@ -175,8 +220,12 @@ def select(product, directory, summary, datasets):
         feed = {k: item["feed"][k] for k in ("format", "provenance", "rules_version")}
         if feed["format"] not in ("NORMALIZED_MARKET_EVENT_JSONL", "NORMALIZED_MARKET_EVENT_PARQUET"):
             raise BridgeError("INVALID_SEGMENT_FORMAT", summary["id"])
+        # Earlier orders arrive before recorded observations at the same nanosecond.
         history = product._native("history", {"feed": {**feed, "binding": binding, "path": str(path)},
-                                               "offset": 0, "limit": 0})
+                                               "offset": 0, "limit": 0, "start_ns": warmup,
+                                               "signal_ns": signal, "arrival_ns": arrival - int(arrival > signal),
+                                               "execution_end_ns": end})
+        probes.append(history.get("latest_visible_ns", {}))
         if history.get("ok") is False:
             raise BridgeError("INVALID_SEGMENT", summary["id"])
         qualities.append(history.get("quality"))
@@ -184,6 +233,9 @@ def select(product, directory, summary, datasets):
         rows.append({"id": identity, "label": summary["id"], "binding": binding,
                   "path": str(path), "feed": feed, "sha256": item["sha256"],
                   "segment_key": summary["segment_key"], "segment_status": summary["status"]})
+        if binding["channel"] in ("BOOK_SNAPSHOT", "BOOK_DELTA"):
+            age = 0 if summary["status"] == "SNAPSHOT_ONLY" else request.get("freshness_ns", binding["freshness_ns"])
+            binding = {**binding, "freshness_ns": age}
         bindings.append(binding)
         selected.append({"alias": binding["alias"], "dataset_id": identity, "sha256": item["sha256"]})
     if not any(b["channel"] == "BOOK_SNAPSHOT" for b in bindings):
@@ -192,8 +244,56 @@ def select(product, directory, summary, datasets):
         raise BridgeError("SEGMENT_MISMATCH", "Non-unique source aliases")
     for row in rows:
         _register(product, "datasets", row)
-    return {"datasets": selected, "source_bindings": bindings, "quality": qualities,
-            "window": {k: summary[k] for k in ("start_ns", "end_ns")}, "segment": summary}
+    coverage = prediction_coverage(bindings, qualities, probes, warmup, start, end, signal, arrival)
+    return {"datasets": selected, "source_bindings": bindings, "quality": qualities, "coverage": coverage,
+            "window": {"start_ns": start, "end_ns": end, **({"warmup_start_ns": warmup} if warmup < start else {})},
+            "segment": summary}
+
+
+def prediction_coverage(bindings, qualities, probes, warmup, start, end, signal, arrival):
+    sources, issues = [], []
+    lower, upper = warmup, end
+    trade = "ABSENT"
+    for binding, quality, probe in zip(bindings, qualities, probes):
+        quality = quality or {}
+        alias, channel = binding["alias"], binding["channel"]
+        if channel == "TRADE":
+            partial = quality.get("continuity", {}).get("partial")
+            trade = "PARTIAL" if partial else quality.get("status", "UNKNOWN")
+        first = quality.get("first_available_at_ns")
+        last = quality.get("last_available_at_ns")
+        sources.append({"alias": alias, "channel": channel, "start_ns": first, "end_ns": last,
+                        "status": quality.get("status", "UNKNOWN"), "latest_visible_ns": probe})
+        if first is None or last is None:
+            issues.append(f"{alias}: NO_OBSERVATIONS")
+            upper = -1
+            continue
+        lower, upper = max(lower, first), min(upper, last)
+        if probe.get("execution_end_ns") is None or probe["execution_end_ns"] < start:
+            issues.append(f"{alias}: NO_EXECUTION_OBSERVATIONS")
+        if first > warmup or last < end:
+            issues.append(f"{alias}: WINDOW_NOT_COVERED")
+        if quality.get("status") != "COMPLETE":
+            issues.append(f"{alias}: {quality.get('status', 'UNKNOWN')}")
+    if upper < max(lower, start):
+        issues.append("NO_COMMON_EXECUTION_INTERVAL")
+    if trade == "PARTIAL":
+        issues.append("PARTIAL_TRADE_IDENTITY")
+    points = {}
+    for key, at in (("signal_ns", signal), ("arrival_ns", arrival)):
+        books = [s["latest_visible_ns"].get(key) for s in sources if s["channel"] in ("BOOK_SNAPSHOT", "BOOK_DELTA")]
+        latest = max((t for t in books if t is not None), default=None)
+        snapshot = any(s["latest_visible_ns"].get(key) is not None for s in sources if s["channel"] == "BOOK_SNAPSHOT")
+        freshness = min(b["freshness_ns"] for b in bindings if b["channel"] in ("BOOK_SNAPSHOT", "BOOK_DELTA"))
+        reason = ("OUTSIDE_WINDOW" if at > end else "NO_VISIBLE_SNAPSHOT" if not snapshot
+                  else "NO_FRESH_EXECUTION_BOOK" if at - latest > freshness else "BOOK_VISIBLE")
+        if reason != "BOOK_VISIBLE":
+            issues.append(f"{key}: {reason}")
+        points[key] = {"at_ns": at, "last_book_ns": latest, "book": reason,
+                       "inside_common_interval": lower <= at <= upper}
+    return {"sources": sources, "trade_identity": trade, "warmup_start_ns": warmup,
+            "common": {"start_ns": lower, "end_ns": upper} if lower <= upper else None,
+            "points": points, "issues": issues}
 
 
 def call(product, name, args, ledger):
@@ -214,7 +314,7 @@ def call(product, name, args, ledger):
     for directory, summary, datasets in iterate(folder):
         if name == "select_prediction_segment":
             if summary.get("segment_key") == args["segment_key"]:
-                return select(product, directory, summary, datasets)
+                return select(product, directory, summary, datasets, args)
             continue
         if any(args[k] != summary[k] for k in ("market_id", "outcome") if k in args):
             continue

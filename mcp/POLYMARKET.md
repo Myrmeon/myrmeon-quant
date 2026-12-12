@@ -19,8 +19,18 @@ Set Reader `wire_protocol=polymarket`, `polymarket_market` to the discovered mar
 Prediction claim FAK buy uses pUSD exposure including fees. For example use this action in a validated `PREDICTION_CLAIM` strategy.
 
 ```json
-{"kind":"BUY_FAK_BUDGET","total_pusd":{"kind":"CONST","value":"5.5"},"price_offset_bps":0}
+{"kind":"BUY_FAK_BUDGET","total_pusd":{"kind":"CONST","value":"5"},"price_offset_bps":0}
 ```
+
+This caps spend at 5 pUSD including fees. For a five-share cap from a flat position, use `TARGET_POSITION_IOC` with a constant target of 5. For 5% of the strategy's free quote balance at each decision, use this Replay action.
+
+```json
+{"kind":"BUY_FAK_BUDGET","price_offset_bps":0,"total_pusd":{"kind":"CALC","op":"MUL","left":{"kind":"CASH_FREE"},"right":{"kind":"CONST","value":"0.05"}}}
+```
+
+With 100 pUSD allocated, the first cap is 5. A visible fill of 5 shares at 0.70 and a fee of 0.0105 leaves 96.4895 after cancellation. The next cap is 4.824475. Pending reservations and unallocated balances are excluded. To keep a separate cash buffer, leave it outside the strategy allocation. Replay rounds the cap down to whole micro-pUSD.
+
+Replay checks the limit against the fresh book at arrival. It consumes remaining asks once, rounds each prediction fee to five decimals and cancels the unfilled remainder. The principal and shares use six decimal places. The default Replay risk minimum is 1 pUSD of principal. Venue assumptions apply separately. Declare `min_notional` for minimum funded principal or `min_qty` for minimum shares at the limit. Neither guarantees a minimum partial fill. Replay rejects `qty_step` or `max_qty` combined with budget buys, and prediction `PLACE_NATIVE` orders, during configuration. The native signing rules below apply separately.
 
 The Core reserves total pUSD, uses the trusted fee upper bound to cap principal and releases the unused remainder on terminal settlement. Improved prices may buy more shares. Sell limits are shares. `buy_budget.total_pusd`, `buy_budget.max_principal_pusd`, `spent_principal`, `filled_qty`, `fees` and fill `gross_quote` show actual quantities, spend and charges. A budget order with `qty=0` represents a pUSD-based cap. Existing share strategies retain their instrument units. Current limits still apply.
 

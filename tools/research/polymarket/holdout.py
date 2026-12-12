@@ -30,9 +30,9 @@ def freeze(rules):
         raise ValueError("discovery and holdout overlap")
     if not 0 < Decimal(rules["pullback"]) < 1 or not 0 < Decimal(rules["minimum"]) < 1:
         raise ValueError("invalid threshold")
-    if rules["max_age_ns"] <= 0:
-        raise ValueError("book freshness must be positive")
-    spec = {"rules": rules, "frozen_at_ns": time.time_ns(), "method": "visible-asks-v1",
+    if type(rules["max_age_ns"]) is not int or rules["max_age_ns"] < 0:
+        raise ValueError("book freshness must be non-negative nanoseconds")
+    spec = {"rules": rules, "frozen_at_ns": time.time_ns(), "method": "visible-asks-v2",
             "implementation_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     return {**spec, "commitment": digest(spec)}
 
@@ -51,8 +51,8 @@ def from_history(market):
     if market.get("mode") not in ("continuous", "snapshots"):
         return market
     rows = sorted(market["history"], key=lambda row: (visible_at(row), row["source_sequence"]))
-    observations, books = [], []
-    last = None
+    observations, books, incomplete = [], [], []
+    last = previous_time = None
     for row in rows:
         binding = row["binding"]
         if (binding["instrument"] != market["instrument"] or binding["venue"] != "polymarket"
@@ -62,17 +62,22 @@ def from_history(market):
         generation, seq = row["source_generation"], row["source_sequence"]
         if last is not None and last != (generation, seq - 1) and market["mode"] == "continuous":
             books.append({**clock, "kind": "gap"})
+            incomplete.append((previous_time, visible_at(row)))
         last = generation, seq
+        previous_time = visible_at(row)
         payload = row["payload"]
         if row["continuity"] != "COMPLETE":
-            books.append({**clock, "kind": "gap"})
+            incomplete.append((previous_time, previous_time))
+            if row["channel"] != "TRADE" or row["continuity"] != "PARTIAL":
+                books.append({**clock, "kind": "gap"})
         elif row["channel"] == "TRADE":
             observations.append({**clock, "price": payload["price"]})
         elif row["channel"] in ("BOOK_SNAPSHOT", "BOOK_DELTA"):
             books.append({**clock, "seq": len(books), "continuity": "COMPLETE",
                           "kind": "snapshot" if payload["is_snapshot"] else "delta",
                           "asks": [[level["price"], level["qty"]] for level in payload["asks"]]})
-    return {**market, "books": books, "observations": market.get("observations", observations)}
+    return {**market, "books": books, "observations": market.get("observations", observations),
+            "incomplete_intervals": incomplete}
 
 
 def signal(market, rules):
@@ -80,8 +85,13 @@ def signal(market, rules):
     prices = []
     for minute in (5, 7):
         end = market["open_ns"] + minute * 60 * SECOND
-        sample = [Decimal(event["price"]) for event in market["observations"]
+        if any(a < end and b >= end - 30 * SECOND for a, b in market.get("incomplete_intervals", [])):
+            return "MISSING_SIGNAL"
+        events = [event for event in market.get("observations", [])
                   if end - 30 * SECOND <= visible_at(event) < end]
+        if any(event.get("continuity", "COMPLETE") != "COMPLETE" for event in events):
+            return "MISSING_SIGNAL"
+        sample = [Decimal(event["price"]) for event in events]
         if not sample:
             return "MISSING_SIGNAL"
         if not all(ZERO < price < ONE for price in sample):
@@ -141,7 +151,7 @@ def fill(asks, rate, budget, fixed, extra):
     return qty, (paid + fee).quantize(UNIT, rounding=ROUND_UP), fee
 
 
-def account(entries, fixed, extra, end):
+def account(entries, fixed, extra, end, missing=0, no_signal=0):
     cash = high = Decimal("100")
     reserved = profit = fees = cost_basis = shares = drawdown = ZERO
     pending, curve, orders = [], [], []
@@ -201,10 +211,19 @@ def account(entries, fixed, extra, end):
         else:
             counts["NO_CONFIRMED_PAYOUT"] += 1
     settle(end - 1)
-    return dict(samples=len(entries), filled=len(orders), settled=settled, wins=wins,
+    missing += counts["NO_VISIBLE_BOOK"]
+    rejected = counts["INSUFFICIENT_CASH"] + counts["BELOW_MINIMUM_OR_CAP"]
+    status = ("MISSING_DATA" if missing else "UNKNOWN" if len(orders) > settled else
+              "LOSS" if profit < 0 else "PROFIT" if profit > 0 else "BREAKEVEN" if settled else
+              "REJECTED" if rejected else "NO_SIGNAL" if no_signal else "UNKNOWN")
+    return dict(samples=len(entries) - counts["NO_VISIBLE_BOOK"], filled=len(orders), settled=settled, wins=wins,
+                status=status, missing_data=missing, no_signal=no_signal, rejected=rejected,
+                unresolved=len(orders) - settled,
                 win_rate=Decimal(wins) / settled if settled else None,
                 binary_break_even=cost_basis / shares if shares else None,
-                net_realized=profit, fees=fees, max_realized_drawdown=drawdown, cash=cash,
+                net_realized=profit if settled and not missing and settled == len(orders) else None,
+                settled_subset_pnl=profit if settled else None, fees=fees,
+                max_realized_drawdown=drawdown if settled and not missing and settled == len(orders) else None, cash=cash,
                 committed_cost=reserved, counts=counts, curve=curve, orders=orders)
 
 
@@ -221,14 +240,19 @@ def evaluate(lock, markets):
         if not start <= market["open_ns"] < end or market["open_ns"] + 900 * SECOND > end:
             excluded["OUTSIDE_HOLDOUT"] += 1
             continue
-        if market["mode"] not in ("continuous", "snapshots"):
+        if market.get("mode") not in ("continuous", "snapshots"):
             excluded["UNVERIFIED_BOOK"] += 1
             continue
         market = from_history(market)
+        if not market.get("books"):
+            excluded["NO_BOOK"] += 1
+            continue
         if any(visible_at(b) < visible_at(a) for a, b in zip(market["books"], market["books"][1:])):
             raise ValueError("unordered visibility")
-        if not market["books"]:
-            excluded["NO_BOOK"] += 1
+        identity = market.get("trade_identity")
+        if (market.get("result_may_be_presented_as_complete") is False or identity == "PARTIAL"
+                or isinstance(identity, dict) and identity.get("unverified")):
+            excluded["INCOMPLETE_COVERAGE"] += 1
             continue
         reason = signal(market, rules)
         if reason:
@@ -236,6 +260,7 @@ def evaluate(lock, markets):
         else:
             accepted.append(market)
     scenarios = {}
+    missing = sum(excluded[k] for k in ("NO_BOOK", "UNVERIFIED_BOOK", "MISSING_SIGNAL", "INCOMPLETE_COVERAGE"))
     for delay in (2, 10):
         windows = {}
         for minute in (7, 8):
@@ -247,7 +272,9 @@ def evaluate(lock, markets):
         paired = {a[1]["id"] for a, b in zip(windows[7], windows[8]) if a[2] and b[2]}
         for minute, size, extra, cohort in itertools.product((7, 8), ("fixed5", "cash5pct"), ("0", "0.01"), ("all", "paired")):
             rows = [r for r in windows[minute] if cohort == "all" or r[1]["id"] in paired]
-            scenarios[f"{cohort}/{minute}/{size}/{extra}/{delay}"] = account(rows, size == "fixed5", Decimal(extra), end)
+            excluded_pair = len(accepted) - len(rows) if cohort == "paired" else 0
+            scenarios[f"{cohort}/{minute}/{size}/{extra}/{delay}"] = account(
+                rows, size == "fixed5", Decimal(extra), end, missing + excluded_pair, excluded["NO_SIGNAL"])
     return {"source": "EXTERNAL", "freeze": lock, "input_sha256": digest(markets),
             "excluded": excluded, "scenarios": scenarios,
             "cohort_definition": "paired requires visible asks at both arrivals; all uses every eligible signal",

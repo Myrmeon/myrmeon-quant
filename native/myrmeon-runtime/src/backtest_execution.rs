@@ -372,10 +372,6 @@ impl<'a> ReplayExecution<'a> {
             };
             return Ok((vec![report], reason));
         }
-        if order.product == Product::PredictionClaim && order.buy_budget.is_some() {
-            return Ok((vec![VenueReport { kind: VenueReportKind::Rejected, ..template }],
-                "PREDICTION_BUDGET_REPLAY_UNSUPPORTED"));
-        }
         if order.product == Product::Perpetual {
             match self.venue_positions.check_order(
                 &order.strategy_instance,
@@ -398,21 +394,21 @@ impl<'a> ReplayExecution<'a> {
                 Err(other) => return Err(other),
             }
         }
-        let outcome = self.book.quote_funded(
-            order.side,
-            order.price,
-            order.qty,
-            order.buy_budget,
-            &FeeSchedule {
-                taker_bps: self.config.fee_bps,
-            },
-        )?;
+        let fees = FeeSchedule { taker_bps: self.config.fee_bps };
+        let outcome = match (order.product, order.buy_budget) {
+            (Product::PredictionClaim, Some(budget)) => self.book.quote_budget_inner(
+                order.price, budget, &fees, Some(prediction_taker_fee),
+            )?,
+            _ => self.book.quote_funded(order.side, order.price, order.qty, order.buy_budget, &fees)?,
+        };
         let mut reports = Vec::new();
         let mut cumulative = Qty::ZERO;
         let count = outcome.fills.len();
         let mut disposition = outcome.status.as_str();
         if order.product == Product::PredictionClaim && outcome.status == MatchStatus::ZeroFilled {
-            disposition = if self.book.best_remaining_price(order.side).is_some() {
+            disposition = if order.buy_budget.is_some() && self.book.best_remaining_price(order.side).is_some_and(|p| p <= order.price) {
+                "BELOW_EXECUTABLE_PRECISION"
+            } else if self.book.best_remaining_price(order.side).is_some() {
                 "LIMIT_OUTSIDE_VISIBLE_BOOK"
             } else {
                 "NO_VISIBLE_CONTRA_LIQUIDITY"

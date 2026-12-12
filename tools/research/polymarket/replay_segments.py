@@ -16,8 +16,11 @@ BOOK_CHANNELS = {"BOOK_SNAPSHOT", "BOOK_DELTA"}
 def records(archive):
     import zstandard
 
-    with archive.open("rb") as raw, io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(raw)) as stream:
-        yield from stream
+    try:
+        with archive.open("rb") as raw, io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(raw)) as stream:
+            yield from stream
+    except zstandard.ZstdError as error:
+        raise ValueError("Corrupt Reader archive") from error
 
 
 def utc(ns):
@@ -37,9 +40,15 @@ def extend(span, row, time_ns):
 def scan(archive, raw_report, depth):
     segments, exclusions = [], []
     bids, asks = {}, {}
-    seen = set()
+    seen = {}
+    first = raw_report["first_seq"]
+    if first is not None and (type(first) is not int or first < 1):
+        raise ValueError("Invalid first raw sequence")
+    if "bytes_written" in raw_report and archive.stat().st_size != raw_report["bytes_written"]:
+        raise ValueError("Raw archive size differs from Reader report")
+    count = 0
     active = None
-    previous = None
+    previous = previous_event = None
     last_time = None
     excluded = None
     digest = hashlib.sha256()
@@ -54,7 +63,11 @@ def scan(archive, raw_report, depth):
             excluded["channels"][event["channel"]] += 1
         extend(excluded, row, last_time)
 
-    for ordinal, line in enumerate(records(archive), raw_report["first_seq"]):
+    for line in records(archive):
+        if first is None:
+            raise ValueError("Nonempty archive lacks an initial sequence")
+        ordinal = first + count
+        count += 1
         digest.update(line)
         row = json.loads(line)
         if row["raw_seq"] != ordinal or row["raw_session"] != raw_report["session"]:
@@ -63,7 +76,7 @@ def scan(archive, raw_report, depth):
         if schema == WIRE:
             continue
         if schema != EVENT:
-            exclude(schema, row)
+            exclude("FEED_RECONNECTED" if schema == "myrmeon-raw-feed-reconnect/1" else "NON_MARKET_RECORD", row)
             bids.clear()
             asks.clear()
             previous = None
@@ -79,17 +92,31 @@ def scan(archive, raw_report, depth):
         if last_time is not None and at < last_time:
             raise ValueError("Reader archive availability clock moved backwards")
         last_time = at
+        # Reader derives the event digest and logical ticks from local clocks
+        # and sequence. Compare market content separately from that envelope.
+        content = {k: v for k, v in event.items() if k not in
+                   ("source_sequence", "received_at_ns", "available_at_ns", "digest", "logical_time")}
+        content["timeline"] = event.get("logical_time", {}).get("timeline")
+        fingerprint = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).digest()
+        repeated = identity in seen
+        prior = seen.setdefault(identity, fingerprint)
+        exact = previous_event == event and previous is not None
         if previous is not None and previous != (origin, sequence - 1):
             active = None
             if not snapshot:
                 reason = "SOURCE_SEQUENCE_OR_RULES_CHANGED"
         previous = (origin, sequence)
-        if identity in seen:
-            reason = "REPEATED_EVENT_IDENTITY"
-        seen.add(identity)
+        previous_event = event
+        # Native projection checks every raw position. Removing even an exact
+        # duplicate would invalidate this proof, so retain the boundary.
+        if exact:
+            reason = "EXACT_EVENT_RETRANSMISSION"
+        elif repeated:
+            reason = "EVENT_IDENTITY_CONFLICT" if prior != fingerprint else "REPEATED_EVENT_IDENTITY"
         continuity = event["continuity"]
         if continuity in {"GAP", "INVALID"} or (channel in BOOK_CHANNELS and continuity != "COMPLETE"):
-            reason = event["continuity_reason"] or continuity
+            detail = event.get("continuity_reason") or continuity
+            reason = detail.split(":", 1)[0] if detail.startswith("POLYMARKET_WS_DISCONNECTED") else detail
         if reason:
             exclude(reason, row, event)
             bids.clear()
@@ -127,9 +154,17 @@ def scan(archive, raw_report, depth):
             active["trade_identity"]["verified" if continuity == "COMPLETE" else "unverified"] += 1
         active["feeds"].setdefault(channel, {key: event[key] for key in ("binding", "provenance", "rules_version")})
 
+    if ((first is None) != (count == 0) or raw_report.get("written", count) != count
+            or raw_report["readback"].get("records", count) != count
+            or ("last_seq" in raw_report and raw_report["last_seq"] != (first + count - 1 if count else None))):
+        raise ValueError("Raw record count or range differs from Reader report")
     value = digest.hexdigest()
     if value != raw_report["readback"]["content_sha256"]:
         raise ValueError("Raw archive differs from its verified Reader readback SHA-256")
+    if not count:
+        exclusions.append({"reason": "NO_DATA"})
+    elif not segments and not exclusions:
+        exclusions.append({"reason": "NO_MARKET_EVENTS"})
     return segments, exclusions, value
 
 

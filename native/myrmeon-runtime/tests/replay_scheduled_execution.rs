@@ -128,6 +128,99 @@ impl Drop for Fixture {
     }
 }
 
+fn prediction_budget() -> Fixture {
+    let mut f = Fixture::new("PREDICTION_CLAIM", &[]);
+    f.config["base"] = json!("BTCUSDT");
+    f.config["quote"] = json!("pUSD");
+    f.config["balances"] = json!({"BTCUSDT":"0","pUSD":"120"});
+    f.config["allocations"] = json!([{"strategy":"s","asset":"pUSD","amount":"100"}]);
+    f.config["fee_bps"] = json!(100);
+    f.config["strategy"]["authorized_capabilities"] = json!(["READ_MARKET","PREDICTION_IOC","PREDICTION_BUDGET_BUY"]);
+    f.config["strategy"]["program"]["rules"] = json!([{
+        "id":"five-percent","when":{"kind":"ALWAYS"},
+        "action":{"kind":"BUY_FAK_BUDGET","price_offset_bps":0,"total_pusd":{
+            "kind":"CALC","op":"MUL","left":{"kind":"CASH_FREE"},"right":{"kind":"CONST","value":"0.05"}}}
+    }]);
+    let books = [100, 110, 130].map(|t| json!({"ts_ns":t,
+        "bids":[{"price":"0.68","qty":"10"}],"asks":[{"price":"0.7","qty":"5"}]}).to_string());
+    fs::write(f.dir.join("book.jsonl"), books.join("\n")).unwrap();
+    f
+}
+
+#[test]
+fn prediction_dynamic_budget() {
+    let f = prediction_budget();
+    let r = f.run();
+    assert_eq!(r["orders_log"][0]["buy_budget"]["max_total"], "5");
+    assert_eq!(r["orders_log"][1]["buy_budget"]["max_total"], "4.824475");
+    assert_eq!(r["fills_log"].as_array().unwrap().len(), 1);
+    assert_eq!(r["fills_log"][0]["fee"], "0.0105");
+    let mut fixed = prediction_budget();
+    fixed.config["strategy"]["program"]["rules"] = json!([target("5","EQ","fixed")]);
+    let control = fixed.run();
+    assert_eq!(control["ledger"]["strategies"][0]["balances"], r["ledger"]["strategies"][0]["balances"]);
+    assert_eq!(control["ledger"]["totals"], r["ledger"]["totals"]);
+}
+
+#[test]
+fn prediction_fee_half_quantum_does_not_overdraw() {
+    let mut f = prediction_budget();
+    f.config["strategy"]["program"]["rules"][0]["action"]["total_pusd"] =
+        json!({"kind":"CONST","value":"0.000562"});
+    let book = json!({"ts_ns":100,"bids":[{"price":"0.09","qty":"5"}],"asks":[{"price":"0.1","qty":"5"}]});
+    fs::write(f.dir.join("book.jsonl"), book.to_string()).unwrap();
+    assert_eq!(f.run()["fills"], 0); // below default Replay risk minimum
+    f.config["risk"] = json!({"capital":"100","limits":{
+        "max_order_notional":"100","min_order_notional":"0","max_in_flight_notional":"100",
+        "max_open_orders":8,"price_band_bps":10000}});
+    let r = f.run();
+    // 0.005556 shares crosses the half-quantum and costs 0.000565 including fees.
+    assert_eq!(r["fills_log"][0]["qty"], "0.005555");
+    assert_eq!(r["fills_log"][0]["gross_quote"], "0.000555");
+    assert_eq!(r["fills_log"][0]["fee"], "0");
+}
+
+#[test]
+fn prediction_reservations_and_stale_arrivals() {
+    let mut f = prediction_budget();
+    f.config["fill_visibility_ns"] = json!(15);
+    let r = f.run();
+    assert_eq!(r["fills_log"][0]["visible_at_ns"], 115);
+    assert_eq!(r["orders_log"][1]["buy_budget"]["max_total"], "4.75");
+    f.config["source_bindings"][0]["freshness_ns"] = json!(0);
+    f.config["send_delay_ns"] = json!(5);
+    let stale = f.run();
+    assert_eq!(stale["orders_log"][0]["venue_disposition"], "NO_FRESH_EXECUTION_BOOK");
+    assert_eq!(stale["orders_log"][0]["state"], "UNKNOWN");
+    assert_eq!(stale["fills"], 0);
+}
+
+#[test]
+fn prediction_limits_minimum_and_improvement() {
+    let mut f = prediction_budget();
+    f.config["min_notional"] = json!("5");
+    assert_eq!(f.run()["orders_log"][0]["venue_disposition"], "MINIMUM_NOTIONAL");
+    f.config["min_notional"] = json!("1");
+    f.config["min_qty"] = json!("8");
+    assert_eq!(f.run()["orders_log"][0]["venue_disposition"], "MINIMUM_QUANTITY");
+    f.config["min_qty"] = json!("5");
+    f.config["source_bindings"][0]["required_depth"] = json!(3);
+    f.config["send_delay_ns"] = json!(5);
+    let books = [100, 103, 120].map(|t| json!({"ts_ns":t,
+        "bids":[{"price":"0.39","qty":"10"},{"price":"0.2","qty":"10"},{"price":"0.1","qty":"10"}],
+        "asks":if t==100 {json!([{"price":"0.7","qty":"5"},{"price":"0.8","qty":"10"},{"price":"0.9","qty":"10"}])} else {
+            json!([{"price":"0.4","qty":"5"},{"price":"0.5","qty":"6"},{"price":"0.8","qty":"10"}])
+        }}).to_string());
+    fs::write(f.dir.join("book.jsonl"), books.join("\n")).unwrap();
+    let r = f.run();
+    assert_eq!(r["fills_log"][0]["qty"], "5");
+    assert_eq!(r["fills_log"][0]["gross_quote"], "2");
+    assert_eq!(r["fills_log"][1]["qty"], "5.90099");
+    assert_eq!(r["fills_log"][1]["gross_quote"], "2.950495");
+    assert_eq!(r["orders_log"][0]["state"], "FILLED");
+    assert_eq!(r["fills"], 2);
+}
+
 #[test]
 fn both_engines_match_at_arrival_and_trade_only_on_visible_reports() {
     for legacy in [false, true] {

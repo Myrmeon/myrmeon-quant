@@ -169,6 +169,7 @@ def result(task_id):
         info = await session.call("read_backtest_result", {"task_id": task_id, "limit": 1})
         available = set(info.get("fields", ()))
         names = ("execution_scope", "equity_summary", "equity_curve", "orders_log", "fills_log",
+                 "execution_summary", "decisions", "no_order", "rejected",
                  "ledger", "outcome", "input", "logical_time", "research_window", "data_quality",
                  "strategy_id", "strategy_version", "manifest_digest", "orders", "fills", "fees", "prediction_settlement",
                  "effective_configuration", "simulation_assumptions", "execution_model", "liquidity_model", "source_digests")

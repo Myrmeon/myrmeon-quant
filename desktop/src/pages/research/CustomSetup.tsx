@@ -14,7 +14,7 @@ import {
 } from "../../api";
 import { t, type Language } from "../../i18n";
 
-import { PredictionSegments, type Selection } from "./PredictionSegments";
+import { CoveragePreview, PredictionSegments, type Selection } from "./PredictionSegments";
 
 const FORMATS = [
   "SYNTHETIC_SPOT_BOOK_JSONL",
@@ -77,6 +77,7 @@ export function CustomSetup({ language, onAccepted, pending, onPending }: {
       program: { schema: "myrmeon-strategy-ir/1", rules: [{ id: "observe", when: { kind: "ALWAYS" }, action: { kind: "NO_ORDER" } }] },
     }, null, 2));
   const [selection, setSelection] = useState<Selection>();
+  const [diagnostic, setDiagnostic] = useState(false);
   const [settlement, setSettlement] = useState({available_at_ns: "", payout_per_share: "", evidence: ""});
   const [targetForm, setTargetForm] = useState({
     product: "SPOT", target_id: "desk-spot-v1", venue: "sim", instrument: "BTCUSDT", base: "BTC", quote: "USDT",
@@ -121,6 +122,9 @@ export function CustomSetup({ language, onAccepted, pending, onPending }: {
   const validateStrategy = () =>
     guard("strategy", async () => {
       const definition = JSON.parse(strategyText) as Record<string, unknown>;
+      if (selection && JSON.stringify(definition.source_bindings) !== JSON.stringify(selection.source_bindings)) {
+        throw new Error(language === "zh" ? "来源或时效已更改，请重新选择片段并预检。" : "Bindings changed. Reselect the segment to refresh coverage.");
+      }
       const result = await composeStrategy(definition);
       setComposed(result.strategy_ref);
       await strategies.refetch();
@@ -151,7 +155,8 @@ export function CustomSetup({ language, onAccepted, pending, onPending }: {
         target_id: target,
         datasets: selection?.datasets ?? [{ dataset_id: registered!.dataset, alias: JSON.parse(datasetForm.binding).alias, sha256: registered!.sha256 }],
         initial_capital: submitForm.capital,
-        window: { start_ns: submitForm.start_ns, end_ns: submitForm.end_ns },
+        window: selection?.window ?? { start_ns: submitForm.start_ns, end_ns: submitForm.end_ns },
+        ...(selection && {send_delay_ns: selection.send_delay_ns}),
       });
       if (record.state === "UNKNOWN" || record.state === "PENDING") {
         onPending(record.command_id);
@@ -196,6 +201,7 @@ export function CustomSetup({ language, onAccepted, pending, onPending }: {
           const plan = JSON.parse(strategyText);
           setStrategyText(JSON.stringify({...plan, execution_scope, source_bindings: data.source_bindings}, null, 2));
           setSelection(data);
+          setDiagnostic(false);
           setRegistered(null);
           setTarget(null);
           setComposed(null);
@@ -205,7 +211,7 @@ export function CustomSetup({ language, onAccepted, pending, onPending }: {
           setSubmitForm({...data.window, capital: "100"});
           datasets.refetch();
         }} />
-        {selection && <p className="ok-text">{selection.segment.market_id} · {selection.segment.outcome} · {selection.segment.status}</p>}
+        {selection && <CoveragePreview data={selection} language={language} />}
         <div className="grid-2">
           <label className="field">
             <span>dataset_id</span>
@@ -298,11 +304,11 @@ export function CustomSetup({ language, onAccepted, pending, onPending }: {
         <div className="grid-3">
           <label className="field">
             <span>start_ns</span>
-            <input value={submitForm.start_ns} onChange={(event) => setSubmitForm({ ...submitForm, start_ns: event.target.value })} />
+            <input readOnly={!!selection} value={submitForm.start_ns} onChange={(event) => setSubmitForm({ ...submitForm, start_ns: event.target.value })} />
           </label>
           <label className="field">
             <span>end_ns</span>
-            <input value={submitForm.end_ns} onChange={(event) => setSubmitForm({ ...submitForm, end_ns: event.target.value })} />
+            <input readOnly={!!selection} value={submitForm.end_ns} onChange={(event) => setSubmitForm({ ...submitForm, end_ns: event.target.value })} />
           </label>
           <label className="field">
             <span>initial_capital</span>
@@ -311,7 +317,9 @@ export function CustomSetup({ language, onAccepted, pending, onPending }: {
         </div>
         <div className="toolbar">
           {pending && <p role="status">{t(language, "pendingNote")} · {pending}</p>}
-          <button type="button" onClick={submitCustom} disabled={!!pending || busy !== null || !composed || !target || (!registered && !selection)}>
+          {!!selection?.coverage.issues.length && <label><input type="checkbox" checked={diagnostic} onChange={e => setDiagnostic(e.target.checked)} />
+            {language === "zh" ? "仅作诊断回放，保留原生质量检查" : "Diagnostic replay only, subject to native quality checks"}</label>}
+          <button type="button" onClick={submitCustom} disabled={!!pending || busy !== null || !composed || !target || (!registered && !selection) || (!!selection?.coverage.issues.length && !diagnostic)}>
             {t(language, "submitCustom")}
           </button>
           {busy ? <span className="muted small" role="status">{busy}…</span> : null}

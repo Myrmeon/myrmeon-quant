@@ -214,7 +214,7 @@ LANGUAGE = {
     "component_source_field": {"kind":"SOURCE_FIELD", "alias":"spot-book", "field":"best_bid"},
     "decision_triggers": "List channel kinds, such as BOOK_SNAPSHOT or BOOK_DELTA, from the bound sources. A trigger determines when the program evaluates. RAW_FIELD operands select data by alias and field.",
     "rolling_components": "Use rolling@1 with one declared SOURCE_FIELD port plus window_ns (EVENT or AVAILABLE time) or window_events. COUNT uses visible source observations after the aggressor filter. Combine named rolling outputs with CALC and AND/OR. Use list_components for operations, resource limits and source fields. Time-based outputs advance at subsequent evaluation times even on another source's trigger.",
-    "prediction_budget": "BUY_FAK_BUDGET(total_pusd, price_offset_bps) explicitly caps quote spend including fees. total_pusd is an Myrmeon fixed-point operand. On improved prices a larger number of outcome shares may be filled. Requires a funded prediction-claim manifest.",
+    "prediction_budget": "BUY_FAK_BUDGET(total_pusd, price_offset_bps) explicitly caps quote spend including fees. For 5% of available cash use CALC MUL(CASH_FREE, CONST 0.05), not CONST 5 (fixed pUSD) or TARGET_POSITION_IOC (shares). Replay rounds the total down to micro-pUSD. A declared min_notional applies to funded principal, min_qty at the limit; qty_step and max_qty are unsupported for budget Replay. On improved prices a larger number of outcome shares may be filled. Requires a funded prediction-claim manifest.",
     "native_execution": "PLACE_NATIVE requires an order_deadline_ns, a native adapter and independent strategy execution authorization. The deadline governs dispatch. An accepted resting or conditional order remains at the venue. Backtest and simulated Paper have no native order model. Use state or an occurrence-specific condition to avoid submitting a new order at each trigger.",
     "native_order_eligibility": {
         "binance-spot": {
@@ -731,6 +731,12 @@ class Product:
         target=self._find("targets",args["target_id"])
         if request.get("execution_scope")!=target["execution_scope"] or "BACKTEST" not in manifest.get("mode_compat",[]):
             raise BridgeError("RESEARCH_TARGET_MISMATCH",args["target_id"])
+        if target["execution_scope"].get("product") == "PREDICTION_CLAIM":
+            actions = {rule["action"]["kind"] for rule in request.get("program", {}).get("rules", [])}
+            if "PLACE_NATIVE" in actions:
+                raise BridgeError("REPLAY_ORDER_UNSUPPORTED", "Prediction Replay accepts IOC or BUY_FAK_BUDGET, not PLACE_NATIVE")
+            if "BUY_FAK_BUDGET" in actions and any(k in target for k in ("qty_step", "max_qty")):
+                raise BridgeError("REPLAY_BUDGET_FILTER_UNSUPPORTED", "BUY_FAK_BUDGET cannot apply qty_step or max_qty")
         bindings=manifest["source_bindings"]
         provided = args.get("datasets", [])
         selections = {item["alias"]: item for item in provided}

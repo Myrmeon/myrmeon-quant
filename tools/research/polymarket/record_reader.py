@@ -1,6 +1,7 @@
 """Capture a public Gamma market using Myrmeon's native Reader and Raw Writer."""
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 from replay_segments import BOOK_CHANNELS, scan, stage
@@ -25,22 +27,92 @@ def write(path, document):
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
 
 
+def reader_failure(message):
+    # Leave the original Reader stderr on disk. Never expose endpoints or
+    # exception text via MCP.
+    text = message.lower()
+    for reason, markers in (
+        ("CONNECTION_REFUSED", ("10061", "connection refused", "os error 111", "os error 61")),
+        ("CONNECTION_TIMEOUT", ("timed out", "timeout", "10060")),
+        ("CROSSED_BOOK_RESNAPSHOT", ("market cut is crossed",)),
+        ("CONNECTION_FAILED", ("connect", "websocket", "dns", "tls", "ws_disconnected")),
+        ("DECODE_FAILED", ("decode", "parse", "json", "invalid event", "missing event_type")),
+    ):
+        if any(marker in text for marker in markers):
+            return reason
+    return "READER_FAILED"
+
+
+def failed(outcome, reason, reader_exit=None):
+    return {"outcome": outcome["name"], "status": "FAILED", "reader_exit": reader_exit,
+            "segments": [], "excluded": [{"reason": reason}], "datasets": [], "projection_errors": [],
+            "reason": reason, "usable_duration_ns": 0, "exclusion_counts": {reason: 1}}
+
+
 def inspect_archive(args, outcome, quality_path, folder, reader_exit, depth):
-    result = {"outcome": outcome["name"], "status": "FAILED", "reader_exit": reader_exit,
-              "segments": [], "excluded": [], "datasets": [], "projection_errors": []}
-    if not quality_path.exists():
-        return result
+    result = failed(outcome, "QUALITY_REPORT_MISSING", reader_exit)
+    try:
+        if quality_path.is_file():
+            result["excluded"] = []
+            result.pop("reason")
+            project_archive(args, outcome, quality_path, folder, result, depth)
+    except (json.JSONDecodeError, UnicodeError, KeyError, AttributeError, TypeError, ArithmeticError):
+        result = failed(outcome, "DECODE_FAILED", reader_exit)
+    except (ValueError, OSError):
+        result = failed(outcome, "RAW_ARCHIVE_CORRUPT", reader_exit)
+    except ImportError:
+        result = failed(outcome, "ARCHIVE_DECODER_UNAVAILABLE", reader_exit)
+
+    if reader_exit or result.get("reader_status") == "FAILED":
+        log = quality_path.parent / "reader.stderr.log"
+        message = ""
+        if log.is_file():
+            with log.open("rb") as stream:
+                message = stream.read(8192).decode("utf-8", errors="replace")
+        result["reader_reason"] = reader_failure(message)
+        if result["reader_reason"] != "READER_FAILED" or not result.get("reason"):
+            result["reason"] = result["reader_reason"]
+    exclusions = result["excluded"]
+    result["exclusion_counts"] = dict(Counter(row["reason"] for row in exclusions))
+    usable = [row for row in result["segments"] if row["status"] == "REPLAYABLE"]
+    result["usable_duration_ns"] = sum(row["duration_ns"] for row in usable)
+    if not usable:
+        result["status"] = "FAILED"
+        result.setdefault("reason", exclusions[0]["reason"] if exclusions else "NO_VERIFIED_BOOK")
+    elif (reader_exit or result["reader_status"] != "READY" or exclusions or result["projection_errors"]
+          or result["source_gaps"]):
+        result["status"] = "PARTIAL"
+        result.setdefault("reason", "PARTIAL_COVERAGE")
+    else:
+        result["status"] = "READY"
+    return result
+
+
+def project_archive(args, outcome, quality_path, folder, result, depth):
     quality = json.loads(quality_path.read_text(encoding="utf-8"))
     raw_report = quality["raw"]
     archive = quality_path.parent / raw_report["file"]
-    result.update(status=quality["status"], raw_archive=str(archive), quality_file=str(quality_path),
+    result.update(reader_status=quality["status"], raw_archive=str(archive), quality_file=str(quality_path),
                   raw_integrity=quality["raw_integrity"], source_gaps=quality["source_gaps"],
                   required_book_depth=depth)
+    if archive.name.startswith("raw-market-") and archive.name.endswith(".jsonl.zst"):
+        session = archive.name.removeprefix("raw-market-").removesuffix(".jsonl.zst")
+        marker = quality_path.parent / f"capture-{session}.json"
+        if marker.is_file():
+            try:
+                capture = json.loads(marker.read_text(encoding="utf-8"))
+                duration = capture["ended_at_ns"] - capture["started_at_ns"]
+                if duration >= 0 and capture["archive_file"] == archive.name:
+                    result.update(recording_duration_ns=duration, reconnects=capture.get("reconnects"))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # An optional observation must not invalidate the sealed archive.
     if quality["raw_integrity"] != "COMPLETE" or not raw_report["complete"]:
         result["excluded"].append({"reason": "RAW_ARCHIVE_UNVERIFIED"})
-        return result
+        return
     segments, excluded, digest = scan(archive, raw_report, depth)
     result["excluded"] = excluded
+    if not segments:
+        return
     for index, segment in enumerate(segments, 1):
         segment["id"] = f"o{outcome['index']}-s{index:03}"
     with tempfile.TemporaryDirectory(dir=folder) as temp:
@@ -69,8 +141,9 @@ def inspect_archive(args, outcome, quality_path, folder, reader_exit, depth):
                     })
                     if normalized["rows"] != segment["channels"][channel]:
                         raise RuntimeError("Native row count differs from the selected Reader interval")
-                except RuntimeError as error:
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
                     segment["status"] = "NATIVE_PROJECTION_REJECTED"
+                    segment["reason"] = "NATIVE_PROJECTION_REJECTED"
                     result["projection_errors"].append({"segment": segment["id"], "channel": channel, "error": str(error)})
                     break
                 with destination.open("rb") as data:
@@ -87,7 +160,6 @@ def inspect_archive(args, outcome, quality_path, folder, reader_exit, depth):
             if segment["status"] == "REPLAYABLE":
                 result["datasets"].extend(segment["datasets"])
             result["segments"].append(segment)
-    return result
 
 
 def record_outcome(args, market, outcome):
@@ -102,10 +174,30 @@ def record_outcome(args, market, outcome):
         "polymarket_market": market, "publish_depth": args.depth, "active_refresh": False,
     }
     write(folder / "reader.json", config)
+    started = time.monotonic_ns()
     with (folder / "reader.stderr.log").open("w", encoding="utf-8") as stderr:
         run = subprocess.run([args.reader, "--config", folder / "reader.json"],
                              stdout=subprocess.DEVNULL, stderr=stderr, check=False)
-    return inspect_archive(args, outcome, folder / "raw-quality.json", folder, run.returncode, args.depth)
+    duration = time.monotonic_ns() - started
+    result = inspect_archive(args, outcome, folder / "raw-quality.json", folder, run.returncode, args.depth)
+    result.setdefault("recording_duration_ns", duration)
+    return result
+
+
+def capture_one(args, claim, outcome):
+    try:
+        if not args.from_capture:
+            return record_outcome(args, claim, outcome)
+        name = f"outcome-{outcome['index']}"
+        source = args.from_capture.resolve() / name
+        target = args.output / name
+        target.mkdir()
+        depth = json.loads((source / "reader.json").read_text(encoding="utf-8"))["publish_depth"]
+        return inspect_archive(args, outcome, source / "raw-quality.json", target, None, depth)
+    except (OSError, subprocess.SubprocessError):
+        return failed(outcome, "READER_IO_FAILED")
+    except (ValueError, KeyError, TypeError, RuntimeError):
+        return failed(outcome, "DECODE_FAILED")
 
 
 def run_segment(args):
@@ -204,14 +296,25 @@ def main():
         return 0
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "mcp"))
     from myrmeon_mcp_polymarket import GAMMA, market_claim_fields, read_public
+    from myrmeon_mcp_rustbridge import BridgeError
+    from myrmeon_mcp_ledger import atomic_write_text
 
     market_file = args.from_capture / "market.json" if args.from_capture else args.market_json
-    if market_file:
-        market = json.loads(market_file.read_text(encoding="utf-8-sig"))
-    else:
-        market, _ = read_public(GAMMA, f"/markets/{args.market_id}", {})
-    claim = market_claim_fields(market)
-    described, = native(args.reader, "--polymarket-claims", [claim])
+    try:
+        if market_file:
+            market = json.loads(market_file.read_text(encoding="utf-8-sig"))
+        else:
+            market, _ = read_public(GAMMA, f"/markets/{args.market_id}", {})
+        claim = market_claim_fields(market)
+        described, = native(args.reader, "--polymarket-claims", [claim])
+    except (BridgeError, OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+        reason = getattr(error, "code", "MARKET_BINDING_FAILED")
+        args.output.mkdir(parents=True)
+        report = {"market_id": args.market_id, "reason": reason, "captures": []}
+        atomic_write_text(args.output / "capture-result.json", json.dumps(report))
+        print(json.dumps(report))
+        print(f"record_reader: {error}", file=sys.stderr)
+        return 1
     if described["id"] != args.market_id or described["mapping"] != "RESOLVED":
         parser.error("market ID or outcome binding could not be verified")
     outcomes = [item for item in described["outcomes"] if args.outcome is None or item["name"] == args.outcome]
@@ -220,25 +323,14 @@ def main():
     args.output.mkdir(parents=True)
     args.timeline = f"capture-pm-{args.market_id}-{uuid4().hex}"
     write(args.output / "market.json", market)
-    if args.from_capture:
-        original = args.from_capture.resolve()
-        captures = []
-        for outcome in outcomes:
-            name = f"outcome-{outcome['index']}"
-            source = original / name
-            if not source.is_dir() and args.outcome is None:
-                continue
-            target = args.output / name
-            target.mkdir()
-            depth = json.loads((source / "reader.json").read_text(encoding="utf-8"))["publish_depth"]
-            captures.append(inspect_archive(args, outcome, source / "raw-quality.json", target, None, depth))
-        if not captures:
+    if args.from_capture and args.outcome is None:
+        outcomes = [o for o in outcomes if (args.from_capture / f"outcome-{o['index']}").is_dir()]
+        if not outcomes:
             parser.error("No saved Reader outcome directories found")
-    else:
-        with ThreadPoolExecutor(max_workers=min(2, len(outcomes))) as pool:
-            captures = list(pool.map(lambda outcome: record_outcome(args, claim, outcome), outcomes))
+    with ThreadPoolExecutor(max_workers=min(2, len(outcomes))) as pool:
+        captures = list(pool.map(lambda outcome: capture_one(args, claim, outcome), outcomes))
     report = {"market_id": args.market_id, "captures": captures}
-    write(args.output / "capture-result.json", report)
+    atomic_write_text(args.output / "capture-result.json", json.dumps(report, ensure_ascii=False))
     datasets = [{key: value for key, value in row.items() if key != "projection"}
                 for item in captures for row in item.get("datasets", [])]
     if datasets:
@@ -246,7 +338,7 @@ def main():
             "schema": "myrmeon-research-catalog/1", "datasets": datasets, "targets": [],
         })
     print(json.dumps(report, ensure_ascii=False))
-    if any(not item["datasets"] for item in captures):
+    if any(item["status"] != "READY" for item in captures):
         return 1
     return 0
 

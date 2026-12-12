@@ -3919,6 +3919,8 @@ struct Runtime {
     logical_horizon: i64,
     pending_events: usize,
     admission_rejects: BTreeMap<String, u64>,
+    // Count actual decisions separately from admission errors and wire attempts.
+    decision_refusals: DecisionRefusals,
     last_status_write: std::time::Instant,
     economic_restore_complete: bool,
     restore: RestoreState,
@@ -6336,6 +6338,44 @@ fn trace_proposal(
     trace.record(record);
 }
 
+// Fixed cardinality, no I/O and no allocation on accepted decisions.
+// A rejected proposal is distinct from an approved but unsent order.
+#[derive(Default)]
+struct DecisionRefusals(BTreeMap<String, u64>);
+
+impl DecisionRefusals {
+    fn record(&mut self, disposition: &Disposition) {
+        let Some(code) = disposition.code() else { return };
+        let safe = code.len() <= 80 && !code.is_empty()
+            && code.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+        let key = if safe && (self.0.len() < 128 || self.0.contains_key(code)) { code } else { "OTHER" };
+        if let Some(n) = self.0.get_mut(key) {
+            *n = n.saturating_add(1);
+        } else {
+            self.0.insert(key.into(), 1);
+        }
+    }
+    fn json(&self) -> Json {
+        Json::Object(self.0.iter().map(|(key, n)|
+            (key.clone(), Json::int((*n).min(i64::MAX as u64) as i64))).collect())
+    }
+}
+
+#[test]
+fn diagnostic_decision_counts_are_bounded_and_separate_from_sends() {
+    let mut counts = DecisionRefusals::default();
+    counts.record(&Disposition::Accepted);
+    counts.record(&Disposition::Duplicate);
+    assert!(counts.0.is_empty());
+    counts.record(&Disposition::Rejected { code: "RISK_LIMIT".into() });
+    counts.record(&Disposition::Rejected { code: "private detail".into() });
+    for i in 0..500 { counts.record(&Disposition::Rejected { code: format!("CODE_{i}") }); }
+    counts.record(&Disposition::Rejected { code: "RISK_LIMIT".into() });
+    assert_eq!(counts.json().int_field("RISK_LIMIT"), Ok(2));
+    assert!(counts.0.len() <= 129 && !counts.0.contains_key("private detail"));
+    assert_eq!(counts.0.values().sum::<u64>(), 503);
+}
+
 /// Refuse a proposal without touching economic state (fail-closed send gate).
 fn refuse_proposal(
     runtime: &mut Runtime,
@@ -6352,6 +6392,7 @@ fn refuse_proposal(
         economic_revision: runtime.core().financial_revision(),
         order_refs: Vec::new(),
     };
+    runtime.decision_refusals.record(&receipt.disposition);
     trace_proposal(runtime, "REFUSE", proposal, None, 0, Some(code));
     send_to_id(
         &runtime.sessions,
@@ -6714,6 +6755,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             }
             let admission = domain_admission.admission;
             let receipt = admission.receipt.clone();
+            runtime.decision_refusals.record(&receipt.disposition);
             if tracks_durable_cursor && receipt.disposition == Disposition::Accepted {
                 if let Some(cursor) = runtime.sessions.get_mut(&session_id).and_then(|s| s.durable_accepted_cursor.as_mut()) {
                     *cursor = (*cursor).max(receipt.accepted_cursor);
@@ -8224,6 +8266,7 @@ fn lane_status_json(runtime: &Runtime) -> Json {
         )
         .set("lane_progress", Json::Object(lanes))
         .set("admission_rejects", Json::Object(admission_rejects))
+        .set("decision_refusals", runtime.decision_refusals.json())
         .set(
             "authenticated_routed_decisions",
             Json::int(
@@ -9119,6 +9162,7 @@ fn run_lane(
             .and_then(|t| t.get("ticks_ns")).and_then(Json::as_i64).unwrap_or(0),
         pending_events: 0,
         admission_rejects: BTreeMap::new(),
+        decision_refusals: DecisionRefusals::default(),
         last_status_write: std::time::Instant::now(),
         economic_restore_complete,
         restore: restore.clone(),

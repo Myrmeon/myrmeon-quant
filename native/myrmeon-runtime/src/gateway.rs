@@ -1107,19 +1107,59 @@ fn append_line(path: &Path, line: &str) -> bool {
     }
 }
 
+// Decode the existing digest only on the background logger. Never
+// classify an ambiguous send as a refusal or change the canonical fact.
+fn diagnostic_not_sent(kind: TransportKind, digest: Digest) -> Option<&'static str> {
+    if !matches!(kind, TransportKind::ProvenNotSent | TransportKind::CancelProvenNotSent) {
+        return None;
+    }
+    static LABELS: std::sync::OnceLock<BTreeMap<Digest, &'static str>> = std::sync::OnceLock::new();
+    let labels = LABELS.get_or_init(|| {
+        use NotSentReason::*;
+        let mut map: BTreeMap<_, _> = [StopClosed, DecisionIdentityConflict, DeadlineExpired,
+            StrategyAuthorizationExpired, StaleAuthGeneration, RateLimited, ModeMismatch,
+            DuplicateClaim, MarketNotWritten].into_iter().map(|r| (r.wire_digest(), r.as_str())).collect();
+        for (wire, name) in [
+            ("reconciliation-capacity-exhausted", "RECONCILIATION_CAPACITY_EXHAUSTED"),
+            ("transport-timeout-before-prefix", "TRANSPORT_TIMEOUT_BEFORE_PREFIX"),
+            ("transport-permission-before-prefix", "TRANSPORT_PERMISSION_BEFORE_PREFIX"),
+            ("transport-validation-before-prefix", "TRANSPORT_VALIDATION_BEFORE_PREFIX"),
+            ("transport-zero-prefix", "TRANSPORT_ZERO_PREFIX"),
+        ] {
+            map.insert(Digest::of(wire.as_bytes()), name);
+        }
+        map
+    });
+    Some(labels.get(&digest).copied().unwrap_or("UNCLASSIFIED"))
+}
+
+#[test]
+fn diagnostic_not_sent_decodes_only_proven_unsent_facts() {
+    let limit = NotSentReason::RateLimited.wire_digest();
+    assert_eq!(diagnostic_not_sent(TransportKind::ProvenNotSent, limit), Some("RATE_LIMITED"));
+    assert_eq!(diagnostic_not_sent(TransportKind::CancelProvenNotSent,
+        Digest::of(b"reconciliation-capacity-exhausted")), Some("RECONCILIATION_CAPACITY_EXHAUSTED"));
+    assert_eq!(diagnostic_not_sent(TransportKind::PossiblySent, limit), None);
+    assert_eq!(diagnostic_not_sent(TransportKind::HandedOff, limit), None);
+    assert_eq!(diagnostic_not_sent(TransportKind::ProvenNotSent, Digest::ZERO), Some("UNCLASSIFIED"));
+}
+
 fn fact_log_line(
     fact: &TransportFact,
     writer_id: &str,
     account: &str,
     endpoint: &str,
 ) -> String {
-    Json::object()
+    let mut line = Json::object()
         .set("schema", Json::str("myrmeon-gateway-fact-log/1"))
         .set("writer_id", Json::str(writer_id.to_string()))
         .set("account", Json::str(account.to_string()))
         .set("endpoint", Json::str(endpoint.to_string()))
-        .set("fact", fact.to_json())
-        .canonical_string()
+        .set("fact", fact.to_json());
+    if let Some(reason) = diagnostic_not_sent(fact.kind, fact.wire_digest) {
+        line = line.set("not_sent_reason", Json::str(reason));
+    }
+    line.canonical_string()
 }
 
 

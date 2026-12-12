@@ -75,6 +75,7 @@ pub const DEFAULT_MAX_REPLAY_EVENTS: usize = 2_000_000;
 /// - `reconcile_observed` installs observed native fills without fabricating orders and
 ///   returns the Economic Core reconciliation report.
 pub trait RecoveryKernel {
+    fn prior_risk_cut(&self) -> Result<Json> { Ok(Json::Null) }
     /// Select the new writer generation only after the old prefix was verified and replayed.
     fn begin_recovery_epoch(&mut self, _epoch: u64) {}
     fn reconcile_terminal(&mut self, _record: &VenueTerminalWitness, _logical: &LogicalTime, _mono: &MonoTime) -> Result<()> {
@@ -131,6 +132,28 @@ pub trait RecoveryKernel {
 /// live-equivalent transitions; `semantic_snapshot` is the deterministic state document
 /// whose digest is `EconomicCore::semantic_digest()`.
 impl RecoveryKernel for EconomicCore {
+    // Taken before this boot installs any witness. A price-only interruption
+    // cannot be disproved by replay of a flat cash balance at a later cut.
+    fn prior_risk_cut(&self) -> Result<Json> {
+        if !self.risk_states().any(|(k,_)| k.starts_with("loss/")) { return Ok(Json::Null); }
+        let quote = &self.config().quote;
+        let mut exposed = std::collections::BTreeSet::new();
+        for (id, book) in self.ledger().strategies() {
+            if book.assets.total_map()?.iter().any(|(a,q)| a != quote && !q.is_zero()) {
+                exposed.insert(format!("strategy:{}", id.as_str()));
+            }
+        }
+        for (id, _) in self.perp().open_positions() {
+            exposed.insert(format!("strategy:{}", id.as_str()));
+        }
+        let mut any = !exposed.is_empty();
+        for asset in self.ledger().accounted_assets() {
+            if &asset != quote && !self.ledger().total(&asset)?.is_zero() { any = true; break; }
+        }
+        if any { exposed.insert("account".to_owned()); }
+        Ok(Json::object().set("cut", Json::int(self.pnl_cut() as i64))
+            .set("unverified_marks", Json::array(exposed.into_iter().map(Json::str).collect())))
+    }
     fn begin_recovery_epoch(&mut self, epoch: u64) {
         self.set_stream_epoch(epoch);
     }
@@ -1254,6 +1277,7 @@ fn reconcile_restored<K: RecoveryKernel>(
     } = observations;
     let RestoredPrefix { replay, prior_horizon, checkpoint_status, checkpoint_base, checkpoint_details } = prefix;
     let timeline = TimelineId::new(config.timeline.clone())?;
+    let prior_risk = kernel.prior_risk_cut()?;
     kernel.begin_recovery_epoch(next_epoch);
     let mono = clock.now();
     let observed_utc_ns = clock.utc_now_ns();
@@ -1316,6 +1340,7 @@ fn reconcile_restored<K: RecoveryKernel>(
         .set("witness_differences", Json::array(differences.iter().map(Json::str).collect()))
         .set("reconciled_in_memory", Json::Bool(restore_complete))
         .set("correction_end", Json::int(kernel.current_sequence() as i64))
+        .set("risk_before_reconciliation", prior_risk)
         .set("prior_durable_logical_ns", Json::int(prior_horizon))
         .set("observation_utc_ns", Json::int(observed_utc_ns))
         .set("installation_logical_time", Json::object()

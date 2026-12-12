@@ -182,6 +182,8 @@ impl ManagedRedemption {
                         let reserve = runtime.core_mut().reserve_prediction_redemption(&self.plan.ownership, &logical, &mono)?;
                         debug_assert_eq!(reserve, self.plan.id());
                         self.ready_to_send = Some((runtime.core().seq(), generation));
+                        // This process alone can prove the hold has never reached the sender.
+                        runtime.protection.unbroadcast = Some(reserve);
                         flush_core_events(runtime);
                     }
                 }
@@ -220,9 +222,10 @@ impl ManagedRedemption {
             let deadline = runtime.authority.now().ticks_ns.saturating_add(10_000_000_000);
             let mut first = runtime.gateway.redemption_write_fence(&self.owners, generation, deadline)
                 .map_err(|_| invalid_redemption("sending authority is closed"))?;
-            self.ready_to_send = None;
             self.launch(move || plan.sender.as_ref().expect("controlled sender")
                 .broadcast(&plan.approval(), &mut first).map(Observation::Delivery))?;
+            self.ready_to_send = None;
+            runtime.protection.unbroadcast = None;
         } else if runtime.core().pending_prediction_redemption(plan.id()) {
             self.launch(move || match plan.sender.as_ref().expect("controlled sender").recover(&plan.approval())? {
                 Recovery::Receipt {identity, ..} => plan.transport.redemption_receipt(&plan.outcomes, &plan.asset, identity.hash)

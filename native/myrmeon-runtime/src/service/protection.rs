@@ -83,7 +83,12 @@ impl Watch {
             .min(self.ttl / 2),
         );
     }
-    fn poll(&mut self, rt: &Runtime, fence: &mut Fence) -> Option<Json> {
+    fn poll(
+        &mut self,
+        rt: &Runtime,
+        fence: &mut Fence,
+        unbroadcast: Option<Digest>,
+    ) -> Option<Json> {
         let now = Cut::here(rt);
         if self.busy {
             let (cut, result) = match self.rx.try_recv() {
@@ -99,7 +104,8 @@ impl Watch {
                 self.retry(now.start, "CUT_CHANGED_OR_STALE");
                 return None;
             }
-            let Ok((diff, snapshot)) = result.and_then(|s| s.compare(rt.core()).map(|d| (d, s)))
+            let Ok((diff, snapshot)) =
+                result.and_then(|s| s.compare(rt.core(), unbroadcast).map(|d| (d, s)))
             else {
                 self.retry(now.start, "INCOMPLETE_EVIDENCE");
                 return None;
@@ -147,6 +153,7 @@ impl Watch {
 }
 #[derive(Default)]
 pub(super) struct Protection {
+    pub(super) unbroadcast: Option<Digest>,
     limits: loss::Limits,
     fence: Fence,
     watch: Option<Watch>,
@@ -223,7 +230,11 @@ pub(super) fn tick(rt: &mut Runtime) {
             p.fence.valid_until = Some(0);
         }
     }
-    let change = p.watch.as_mut().unwrap().poll(rt, &mut p.fence);
+    let change = p
+        .watch
+        .as_mut()
+        .unwrap()
+        .poll(rt, &mut p.fence, p.unbroadcast);
     let new_proof = old.valid_until != p.fence.valid_until;
     if p.fence != old {
         rt.gateway.set_risk_fence(p.fence.clone());

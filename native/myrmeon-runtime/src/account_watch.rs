@@ -136,11 +136,18 @@ impl Snapshot {
     }
     // Compare only assets/markets included in this authorization. In-flight
     // exchange state is not enough to identify missing fills or free capital.
-    pub fn compare(&self, core: &EconomicCore) -> Result<Option<String>> {
+    pub fn compare(
+        &self,
+        core: &EconomicCore,
+        unbroadcast: Option<myrmeon_core::ids::Digest>,
+    ) -> Result<Option<String>> {
         let c = core.config();
         let product = c.descriptor.product;
         let mut ids = BTreeSet::new();
-        if core.has_unresolved_settlement() || core.has_pending_prediction_redemptions() {
+        if core.has_unresolved_settlement()
+            || (core.has_pending_prediction_redemptions()
+                && !unbroadcast.is_some_and(|id| core.only_pending_redemption(id)))
+        {
             return Err(unavailable());
         }
         for order in core.active_orders() {

@@ -10,6 +10,11 @@ impl EconomicCore {
         self.pending_redemptions.contains_key(&id)
     }
 
+    /// Local, not yet handed to a sender. A replayed/ambiguous hold has no such proof.
+    pub fn only_pending_redemption(&self, id: Digest) -> bool {
+        self.pending_redemptions.len() == 1 && self.pending_prediction_redemption(id)
+    }
+
     pub fn has_pending_prediction_redemptions(&self) -> bool {
         !self.pending_redemptions.is_empty()
     }

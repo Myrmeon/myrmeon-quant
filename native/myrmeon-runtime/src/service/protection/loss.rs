@@ -146,6 +146,25 @@ impl State {
         }
         Ok(flow)
     }
+    // The operator supplies a reconciliation of the unpriced movement delta.
+    // Bind it to the exact cumulative cut, never replace the historical total.
+    fn attest_flow(&mut self, row: &Json, actual: (Cash, u64, i64)) -> Result<()> {
+        let id = AssetId::new(row.str_field("asset")?)?;
+        let (qty, count, at) = actual;
+        let (prior, n, _, net) = self.movements.get(&id).copied().unwrap_or_default();
+        let delta = cash(row, "value_delta")?;
+        if count <= n
+            || count != row.uint_field::<u64>("count")?
+            || at != row.int_field("at_ns")?
+            || cash(row, "quantity")? != qty
+            || (count == n + 1
+                && (delta.is_zero() || qty == prior || delta.is_negative() != (qty < prior)))
+        {
+            return Err(invalid());
+        }
+        Arc::make_mut(&mut self.movements).insert(id, (qty, count, at, net.checked_add(delta)?));
+        Ok(())
+    }
     fn seed_once(&mut self, policy: Policy) -> Result<bool> {
         if self.seed.as_ref() == Some(&policy) {
             return Ok(false);
@@ -523,6 +542,15 @@ struct Book {
     last_seen: i64,
 }
 impl Book {
+    fn require_mark_review(&mut self, exposed: bool) -> bool {
+        if exposed && self.state.policy.enabled() && self.state.latched.is_none() {
+            // Neither fresh prices nor the recovered fill prefix can prove that
+            // a price-only trigger did not occur immediately before a crash.
+            self.state.latched = Some("UNVERIFIED_MARK_INTERVAL".into());
+            return true;
+        }
+        false
+    }
     fn recover_missing_cut(&mut self, cut: u64, assessed: u64) -> bool {
         if self.state.policy.enabled()
             && self.state.latched.is_none()
@@ -557,10 +585,15 @@ impl Book {
         }
         let (equity, _) = self.exposure.value(at.start)?;
         let mut next = self.state.clone();
-        if let (Some(b), Some(before)) = (&mut next.basis, prior) {
+        if let Some(b) = &mut next.basis {
             if day(at.wall) > day(b.last) {
-                b.day_open = before.equity;
-                b.last = at.wall;
+                if let Some(before) = prior.filter(|v| day(v.at) + 1 == day(at.wall)) {
+                    b.day_open = before.equity;
+                    b.last = at.wall;
+                } else if next.policy.daily.is_some() {
+                    // A missing boundary cannot be replaced by a post-fill mark.
+                    return Err(invalid());
+                }
             }
         }
         let reading = next.observe(equity, self.exposure.flow, at.wall)?;
@@ -809,10 +842,28 @@ pub(super) fn init(rt: &mut Runtime, p: &mut Protection) -> Result<()> {
             );
         }
     }
-    let cut = rt.core().pnl_cut();
+    let prior = rt
+        .restore
+        .diagnostics
+        .as_ref()
+        .and_then(|v| v.get("risk_before_reconciliation"));
+    let cut = match prior.filter(|v| **v != Json::Null) {
+        Some(v) => v.uint_field("cut")?,
+        None => rt.core().pnl_cut(),
+    };
+    let uncovered = prior
+        .and_then(|v| v.get("unverified_marks"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<BTreeSet<_>>>()
+        .ok_or_else(invalid)?;
     let assessed = revision(rt, "valuation-complete");
     for (scope, b) in &mut limits.books {
-        if b.recover_missing_cut(cut, assessed) {
+        if b.recover_missing_cut(cut, assessed)
+            || b.require_mark_review(uncovered.contains(scope.as_str()))
+        {
             b.sequence = post(
                 rt,
                 &format!("{PREFIX}{scope}"),
@@ -1104,7 +1155,26 @@ fn control(
                 ),
             );
         if cap.is_none() {
-            out = out.set("observer", p.status(rt));
+            out = out
+                .set("observer", p.status(rt))
+                .set("evidence_sequence", Json::int(now.sequence as i64))
+                .set("day", Json::int(day(now.wall)))
+                .set(
+                    "transfer_cuts",
+                    Json::array(
+                        rt.core()
+                            .transfer_cuts()
+                            .filter(|(id, _)| *id != &rt.core().config().quote)
+                            .map(|(id, (qty, n, t))| {
+                                Json::object()
+                                    .set("asset", Json::str(id.as_str()))
+                                    .set("quantity", amount(*qty))
+                                    .set("count", Json::int(*n as i64))
+                                    .set("at_ns", Json::int(*t))
+                            })
+                            .collect(),
+                    ),
+                );
         }
         return Ok(out);
     }
@@ -1193,7 +1263,7 @@ fn control(
             )?;
             p.release = Some(seq);
         }
-        "RISK_SET" | "RISK_SELECT" | "RISK_DISABLE" | "RISK_RESUME" => {
+        "RISK_SET" | "RISK_SELECT" | "RISK_DISABLE" | "RISK_RESUME" | "RISK_VERIFY_BASIS" => {
             if action == "RISK_SELECT" {
                 let cap = cap.ok_or_else(denied)?;
                 let row = rt.core().risk_record(&grant_key).ok_or_else(denied)?;
@@ -1225,6 +1295,70 @@ fn control(
                 .map(|b| b.state.clone())
                 .unwrap_or_default();
             match action {
+                "RISK_VERIFY_BASIS" => {
+                    if cap.is_some()
+                        || !rt.economic_restore_complete
+                        || state.basis.is_none()
+                        || now.sequence > durable
+                        || req.uint_field::<u64>("evidence_sequence")? != now.sequence
+                        || rt.core().has_unresolved_settlement()
+                        || rt.core().has_pending_prediction_redemptions()
+                        || p.fence.conflict
+                        || p.watch.as_ref().is_some_and(|w| {
+                            w.outcome != "MATCHED"
+                                || !w.verified.is_some_and(|c| c.matches(now, w.ttl))
+                        })
+                    {
+                        return Err(denied());
+                    }
+                    let evidence = Digest::parse_hex(req.str_field("evidence_sha256")?)?;
+                    if evidence == Digest::ZERO {
+                        return Err(invalid());
+                    }
+                    let mut changed = false;
+                    if let Some(rows) = req.config_array("transfers")? {
+                        if target.is_some() {
+                            return Err(denied());
+                        }
+                        for row in rows {
+                            let id = AssetId::new(row.str_field("asset")?)?;
+                            if id == rt.core().config().quote {
+                                return Err(invalid());
+                            }
+                            let actual = rt
+                                .core()
+                                .transfer_cuts()
+                                .find(|(a, _)| *a == &id)
+                                .ok_or_else(invalid)?
+                                .1;
+                            state.attest_flow(row, *actual)?;
+                            changed = true;
+                        }
+                    }
+                    if req.get("day_open").is_some() {
+                        let b = state.basis.as_mut().ok_or_else(invalid)?;
+                        if day(now.wall) <= day(b.last)
+                            || req.int_field("day")? != day(now.wall)
+                            || p.limits.books.get(scope).is_none_or(|b| b.latest.is_some())
+                        {
+                            return Err(invalid());
+                        }
+                        let open = cash(req, "day_open")?;
+                        if !open.is_positive() {
+                            return Err(invalid());
+                        }
+                        b.day_open = open;
+                        b.last = now.wall;
+                        changed = true;
+                    }
+                    if !changed {
+                        return Err(invalid());
+                    }
+                    // Attestation and unlocking must be separate durable commands.
+                    if state.latched.is_none() {
+                        state.latched = Some("RECONCILED_BASIS".into());
+                    }
+                }
                 "RISK_DISABLE" => match req.str_field("metric")? {
                     "daily_loss" => state.policy.daily = None,
                     "drawdown_bps" => state.policy.drawdown = None,
@@ -1272,6 +1406,14 @@ fn control(
                 b.latest = prior.latest;
                 b.last_seen = prior.last_seen;
             }
+            if action == "RISK_VERIFY_BASIS" && req.get("day_open").is_some() {
+                let base = b.state.basis.as_mut().ok_or_else(invalid)?;
+                // day_open is today's flow-adjusted opening value. observe()
+                // will still adjust total units for all intervening flows.
+                base.day_open = base
+                    .day_open
+                    .checked_sub(b.exposure.flow.checked_sub(base.flow)?)?;
+            }
             b.valid = true;
             b.observe(now)?;
             if action == "RISK_RESUME" {
@@ -1289,10 +1431,13 @@ fn control(
                 }
                 b.state.latched = None;
             }
-            let state = b
+            let mut state = b
                 .state
                 .json()
                 .set("reading", b.latest.ok_or_else(invalid)?.json());
+            if action == "RISK_VERIFY_BASIS" {
+                state = state.set("verified_basis", req.clone());
+            }
             let seq = post(rt, &key, expected, principal, why, cmd, state)?;
             b.sequence = seq;
             b.armed_at = seq;
@@ -1455,6 +1600,46 @@ mod second_review {
             Some("INCOMPLETE_RISK_PREFIX")
         );
         assert!(book.blocked(999));
+    }
+    #[test]
+    fn expired_mark_at_rollover_requires_verified_basis() {
+        let mut b = Book {
+            valid: true,
+            ..Default::default()
+        };
+        b.state.policy.set("daily_loss", "300", false).unwrap();
+        b.exposure.cash = Cash::parse("10000").unwrap();
+        let mut cut = Cut {
+            epoch: 1,
+            generation: 1,
+            sequence: 1,
+            start: 1,
+            wall: DAY - OFFSET - 2,
+        };
+        b.observe(cut).unwrap();
+        b.valid = false;
+        cut.wall += 1;
+        assert!(b.observe(cut).is_err());
+        b.valid = true;
+        cut.wall += 2;
+        b.exposure.cash = Cash::parse("9700").unwrap();
+        assert!(b.observe(cut).is_err());
+        assert!(b.blocked(999));
+        assert!(b.require_mark_review(true));
+        assert!(!b.require_mark_review(true));
+        assert_eq!(b.state.latched.as_deref(), Some("UNVERIFIED_MARK_INTERVAL"));
+        let mut s = State::from(&b.state.json()).unwrap();
+        let r = Json::object()
+            .set("asset", Json::str("BTC"))
+            .set("quantity", Json::str("2"))
+            .set("count", Json::int(2))
+            .set("at_ns", Json::int(100))
+            .set("value_delta", Json::str("500"));
+        let actual = (Cash::parse("2").unwrap(), 2, 100);
+        assert!(s.attest_flow(&r, (actual.0, 3, 100)).is_err());
+        s.attest_flow(&r, actual).unwrap();
+        assert!(s.attest_flow(&r, actual).is_err());
+        assert_eq!(State::from(&s.json()).unwrap(), s);
     }
     #[test]
     fn first_post_midnight_fill_is_not_the_opening_equity() {

@@ -1,5 +1,7 @@
 # Operate a Myrmeon lane
 
+Before migrating positive position limits, read [execution protection](execution-protection.md) for the new basis, account observation, threshold delegation and STOP reporting.
+
 Complete [installation](../INSTALL.md) once. Use the same private Windows profile when preparing, inspecting or running a lane. In each operator terminal set the verified installation path, external configuration and data paths, and dedicated CPython environment from the installation guide.
 
 ## Research sample

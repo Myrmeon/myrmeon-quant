@@ -207,8 +207,8 @@ fn public_positions(wallet: Wallet, get: impl Fn(&str) -> io::Result<Json>) -> J
 }
 
 impl Clob {
-    fn connect(&self) -> io::Result<Session> {
-        let session = self.http.connect_read()?;
+    fn connect(&self, path: &str) -> io::Result<Session> {
+        let session = if path.starts_with("/auth/") { self.http.connect()? } else { self.http.connect_read()? };
         if let Some(observation) = &self.read_connected {
             observation.store(true, Ordering::Relaxed);
         }
@@ -248,7 +248,7 @@ impl Clob {
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
         let http = Http {
-            standby: Default::default(), read_slot: Default::default(),
+            standby: Default::default(), read_slot: Default::default(), write_slot: Default::default(),
             target: crate::native_http::Target::Controlled(endpoint),
             tls: Arc::new(tls),
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -319,7 +319,7 @@ impl Clob {
         let signature = Zeroizing::new(l1_signature(key, time).map_err(io::Error::other)?);
         let when = time.to_string();
         let mut response = self.http.send_application(
-            self.connect()?, Method::GET, "/auth/derive-api-key", &[
+            self.connect("/auth/derive-api-key")?, Method::GET, "/auth/derive-api-key", &[
                 ("POLY_ADDRESS", self.address.as_str()),
                 ("POLY_SIGNATURE", signature.as_str()),
                 ("POLY_TIMESTAMP", when.as_str()),
@@ -426,7 +426,7 @@ impl Clob {
         timestamp: u64,
         gate: Option<&mut FirstWrite<'_>>,
     ) -> io::Result<Pending> {
-        let session = if gate.is_some() { self.http.connect_order()? } else { self.connect()? };
+        let session = if gate.is_some() { self.http.connect_order()? } else { self.connect(path)? };
         // Bind the live L2 authorization after network waits. Controlled
         // signatures use their fixed fixture clock.
         let timestamp = if matches!(self.http.target, crate::native_http::Target::Production(_)) {

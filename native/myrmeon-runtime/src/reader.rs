@@ -621,6 +621,12 @@ impl RecoveryPublication {
 struct PublishLive {
     enqueued: AtomicU64,
     written: AtomicU64,
+    observe: bool,
+    queue_wait_peak_ns: AtomicU64,
+    ingress_age_peak_ns: AtomicU64,
+    source_skew_peak_ns: AtomicU64,
+    clock_exceptions: AtomicU64,
+    age_samples: AtomicU64,
     failed: AtomicBool,
     first_not_enqueued: AtomicU64,
     possibly_sent: AtomicU64,
@@ -632,6 +638,49 @@ struct PublishLive {
 }
 
 impl PublishLive {
+    // Observe from a weak reference. No file operations or periodic locks
+    // on ingress, including when the consumer has stopped reading.
+    fn watch(live: &Arc<Self>, dir: std::path::PathBuf) {
+        let weak = Arc::downgrade(live);
+        let _ = std::thread::Builder::new().name("reader-pressure".into()).spawn(move || {
+            use std::io::Write;
+            let path = dir.join(format!("reader-pressure-{}-{}.csv",std::process::id(),jsonutil::now_ns()));
+            let Ok(mut file) = std::fs::OpenOptions::new().create_new(true).write(true).open(path) else { return };
+            let _ = writeln!(file,"utc_ns,enqueued,written,backlog,wire_bytes,peak_frames,peak_bytes,peak_wait_ns,samples,peak_inbound_ns,peak_source_skew_ns,clock_exceptions,failed");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let Some(live) = weak.upgrade() else { break };
+                let done = live.written.load(Ordering::Acquire);
+                let queued = live.enqueued.load(Ordering::Acquire);
+                if writeln!(file,"{},{queued},{done},{},{},{},{},{},{},{},{},{},{}",jsonutil::now_ns(),
+                    queued.saturating_sub(done),live.outstanding_bytes.load(Ordering::Relaxed),
+                    live.outstanding_frames_peak.load(Ordering::Relaxed),
+                    live.outstanding_bytes_peak.load(Ordering::Relaxed),
+                    live.queue_wait_peak_ns.load(Ordering::Relaxed),live.age_samples.load(Ordering::Relaxed),
+                    live.ingress_age_peak_ns.load(Ordering::Relaxed),live.source_skew_peak_ns.load(Ordering::Relaxed),
+                    live.clock_exceptions.load(Ordering::Relaxed),live.failed.load(Ordering::Relaxed)).is_err() { break; }
+            }
+        });
+    }
+
+    fn observe_times(&self, published: i64, received: i64, venue: Option<i64>) {
+        // Exchange skew includes clock offset. Never treat it as a deadline.
+        let observe = |peak: &AtomicU64, end: i64, start: i64| {
+            if let Some(ns) = end.checked_sub(start).filter(|d| start > 0 && (0..86_400_000_000_000).contains(d)) {
+                peak.fetch_max(ns as u64, Ordering::Relaxed);
+            } else {
+                self.clock_exceptions.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        observe(&self.ingress_age_peak_ns, published, received);
+        if let Some(occurred) = venue { observe(&self.source_skew_peak_ns, received, occurred); }
+        self.age_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn sample_due(&self) -> bool {
+        self.observe && self.enqueued.load(Ordering::Relaxed) % 1024 == 0
+    }
+
     fn set_failure(&self, error: String) {
         self.error.lock().expect("Reader publication error lock poisoned").get_or_insert(error);
         self.failed.store(true, Ordering::Release);
@@ -752,7 +801,9 @@ impl PublishOutbox {
     }
 
     pub fn spawn(stream: TcpStream) -> PublishOutbox {
-        let live = Arc::new(PublishLive::default());
+        let samples = std::env::var_os("MYRMEON_EXEC_SAMPLE_DIR").filter(|v| !v.is_empty());
+        let live = Arc::new(PublishLive { observe: samples.is_some(), ..Default::default() });
+        if let Some(dir) = samples { PublishLive::watch(&live, dir.into()); }
         #[cfg(windows)]
         let abort = crate::service_winsock_send::CancelSignal::new().map(Arc::new);
         #[cfg(not(windows))]
@@ -801,6 +852,9 @@ impl PublishOutbox {
                 let write_started = Instant::now();
                 let wait_ns = write_started.duration_since(frame.queued_at)
                     .as_nanos().min(i64::MAX as u128) as u64;
+                if writer_live.observe && wait_ns > report.max_wait_to_write_ns {
+                    writer_live.queue_wait_peak_ns.store(wait_ns, Ordering::Relaxed);
+                }
                 report.max_wait_to_write_ns = report.max_wait_to_write_ns.max(wait_ns);
                 #[cfg(windows)]
                 let write_result = sender.write_frame_with_timeout(&frame.payload, write_timeout);
@@ -946,7 +1000,13 @@ fn publish(
     stats: &mut PublishStats,
     recovery: Option<RecoveryPublication>,
 ) -> Result<()> {
-    let message = protocol::market_cut_with_events(cut, None, events).set("published_utc_ns",Json::int(jsonutil::now_ns()));
+    let message = protocol::market_cut_with_events(cut, None, events);
+    let published = jsonutil::now_ns();
+    if outbox.live.sample_due() {
+        let reference = &cut.cut_ref;
+        outbox.live.observe_times(published, reference.received_at_ns, reference.occurred_at_ns);
+    }
+    let message = message.set("published_utc_ns",Json::int(published));
     let started = Instant::now();
     outbox
         .publish_with_recovery(message, recovery)
@@ -978,7 +1038,14 @@ fn publish_typed(
     if events.is_empty() {
         return Ok(());
     }
-    let message = protocol::market_event(events, boundary, None).set("published_utc_ns",Json::int(jsonutil::now_ns()));
+    let message = protocol::market_event(events, boundary, None);
+    let published = jsonutil::now_ns();
+    if outbox.live.sample_due() {
+        if let Some(oldest) = events.iter().min_by_key(|event| event.received_at_ns) {
+            outbox.live.observe_times(published, oldest.received_at_ns, oldest.occurred_at_ns);
+        }
+    }
+    let message = message.set("published_utc_ns",Json::int(published));
     outbox
         .publish(message)
         .map_err(|error| EconError::InvalidInput(format!("reader typed publish: {error}")))?;
@@ -3265,4 +3332,19 @@ mod tests {
         assert!(report.int_field("rate_limit_remaining_ms").unwrap() >= 1_900);
         assert_eq!(report.int_field("transient_backoff_ms").unwrap(), 0);
     }
+}
+
+#[test]
+fn sampled_ingress_distinguishes_source_skew_and_local_backlog() {
+    let stats = PublishLive { observe: true, ..Default::default() };
+    assert!(stats.sample_due());
+    stats.observe_times(150, 100, Some(90));
+    stats.observe_times(90, 100, Some(101));
+    assert_eq!(stats.ingress_age_peak_ns.load(Ordering::Relaxed), 50);
+    assert_eq!(stats.source_skew_peak_ns.load(Ordering::Relaxed), 10);
+    assert_eq!(stats.clock_exceptions.load(Ordering::Relaxed), 2);
+    stats.enqueued.store(1023,Ordering::Relaxed);
+    assert!(!stats.sample_due());
+    stats.enqueued.store(1024,Ordering::Relaxed);
+    assert!(stats.sample_due());
 }

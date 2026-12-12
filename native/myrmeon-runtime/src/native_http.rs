@@ -1,14 +1,7 @@
-//! One verified TLS connection per HTTP request. There are no automatic redirects,
-//! retries or application data in the handshake.
-//!
-//! T15 authenticated-connection-reuse decision (R9, 20261210): reuse stays
-//! **EVIDENCE-GATED and DISABLED by default**. Enabling it requires real controlled
-//! evidence for slow read/write, peer close, UNKNOWN transport outcomes, expired
-//! authorization/credential rotation and partial writes, proving that the FirstWrite /
-//! PROVEN_NOT_SENT / UNKNOWN fences and every per-request signature/authorization and
-//! absolute deadline survive reuse without a blind re-send. Until that evidence exists,
-//! each request opens a fresh TLS session (`Connection: close`, no pool, no retry) and a
-//! failed or uncertain write is surfaced as UNKNOWN rather than repeated.
+//! Verified TLS. No redirects, 0-RTT or automatic replay. All optimizations
+//! default off. A slot belongs to a single client, credential revision and
+//! purpose. Only fully consumed, explicitly framed successes can return.
+//! Each new request is signed after checkout and crosses its own send gate.
 use crate::gateway::FirstWrite;
 use myrmeon_core::json::Json;
 use rustls::pki_types::ServerName;
@@ -152,7 +145,24 @@ impl ProductionVenue {
     }
 }
 
-/// One unused TLS connection per controlled endpoint. No order, signature,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct Options { warm: bool, reads: bool, writes: bool }
+
+fn options_for(target: Target, enabled: impl Fn(&str) -> bool) -> Options {
+    let prefix = match target {
+        Target::Controlled(addr) if addr.ip().is_loopback() => "MYRMEON_LOOPBACK_",
+        Target::Production(_) => "MYRMEON_EXEC_TLS_",
+        _ => return Options::default(),
+    };
+    let flag = |key: &str| enabled(&format!("{prefix}{key}"));
+    Options { warm: flag("PRECONNECT"), reads: flag("REUSE_READS"), writes: flag("REUSE_WRITES") }
+}
+
+fn options(target: Target) -> Options {
+    options_for(target, |key| std::env::var(key).as_deref() == Ok("1"))
+}
+
+/// One unused TLS connection per execution client. No order, signature,
 /// account, credential or application data enters the handshake worker.
 pub(crate) struct Standby {
     refill: std::sync::mpsc::SyncSender<()>,
@@ -160,15 +170,14 @@ pub(crate) struct Standby {
 }
 impl Standby {
     fn start(http: &Http) -> Option<Self> {
-        if !matches!(http.target, Target::Controlled(_))
-            || std::env::var("MYRMEON_LOOPBACK_PRECONNECT").as_deref() != Ok("1") {
+        if !options(http.target).warm {
             return None;
         }
         let (refill, rx) = std::sync::mpsc::sync_channel(1);
         let ready = Arc::new(std::sync::Mutex::new(None));
         let slot = ready.clone();
         let (target, tls, timeout) = (http.target, http.tls.clone(), http.timeout);
-        std::thread::Builder::new().name("loopback-preconnect".into()).spawn(move || {
+        std::thread::Builder::new().name("execution-preconnect".into()).spawn(move || {
             while rx.recv().is_ok() {
                 if slot.lock().unwrap().is_some() { continue; }
                 if let Ok(session) = Http::handshake(target, tls.clone(), timeout) {
@@ -176,27 +185,30 @@ impl Standby {
                 }
             }
         }).ok()?;
+        let _ = refill.try_send(());
         Some(Self { refill, ready })
     }
-    fn take(&self) -> Option<Session> {
-        let session = self.ready.lock().unwrap().take();
+    fn take(&self, timeout: Duration) -> Option<Session> {
+        let session = self.ready.lock().ok()?.take();
+        // Do not schedule a second handshake when a stale standby must be replaced.
+        let candidate = match session {
+            Some(s) => Some(s.checkout(timeout)?),
+            None => None,
+        };
         let _ = self.refill.try_send(());
-        let s = session?;
-        s.socket.remaining().ok()?;
-        // Discard FIN, errors and unsolicited bytes. A later error after
-        // checkout never causes an automatic retry.
-        s.socket.stream.set_nonblocking(true).ok()?;
-        let peek = s.socket.stream.peek(&mut [0u8; 1]);
-        s.socket.stream.set_nonblocking(false).ok()?;
-        if matches!(peek, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock) { Some(s) } else { None }
+        candidate
     }
 }
 
-// Experimental read-only reuse. A connection belongs to this Http instance,
-// never crosses credentials or targets, and cannot be borrowed for an order.
+// A peer can close after checkout. A later failure is never retried here.
 type ReadSlot = Arc<std::sync::Mutex<Option<Session>>>;
+fn checkout(slot: &ReadSlot, timeout: Duration) -> Option<Session> {
+    let candidate = slot.lock().ok()?.take();
+    candidate?.checkout(timeout)
+}
 
 pub(crate) struct Http {
+    pub write_slot: std::sync::OnceLock<Option<ReadSlot>>,
     pub read_slot: std::sync::OnceLock<Option<ReadSlot>>,
     pub standby: std::sync::OnceLock<Option<Standby>>,
     pub target: Target,
@@ -237,17 +249,52 @@ impl Write for TimedSocket {
 }
 
 pub(crate) struct Session {
+    born: Instant,
+    requests: u16,
     tls: ClientConnection,
     socket: TimedSocket,
 }
 
+// The owning writer handles exactly one synchronous attempt at a time.
+// Carried into the existing async latency log, never the economic journal.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Preparation {
+    pub path: &'static str,
+    pub connect_ns: i64,
+    pub signing_ns: i64,
+    pub encode_ns: i64,
+}
+thread_local! {
+    static CURRENT: std::cell::Cell<(Preparation, Option<Instant>)> = const {
+        std::cell::Cell::new((Preparation { path: "", connect_ns: 0, signing_ns: 0, encode_ns: 0 }, None))
+    };
+}
+pub(crate) fn take_preparation() -> Preparation {
+    CURRENT.with(|slot| slot.take().0)
+}
+fn elapsed(start: Instant) -> i64 { start.elapsed().as_nanos().min(i64::MAX as u128) as i64 }
+
+impl Session {
+    fn checkout(mut self, timeout: Duration) -> Option<Self> {
+        if self.requests >= 64 || self.born.elapsed() >= Duration::from_secs(30)
+            || self.tls.wants_write() { return None; }
+        self.socket.stream.set_nonblocking(true).ok()?;
+        if !matches!(self.socket.stream.peek(&mut [0; 1]), Err(ref e)
+            if e.kind() == io::ErrorKind::WouldBlock) { return None; }
+        self.socket.stream.set_nonblocking(false).ok()?;
+        self.socket.deadline = Instant::now().checked_add(timeout)?;
+        Some(self)
+    }
+}
+
 pub(crate) struct Pending {
-    read_slot: Option<ReadSlot>,
+    return_slot: Option<ReadSlot>,
     session: Session,
     call: Call<RecvResponse>,
 }
 
 pub(crate) struct Response {
+    pub reused: bool,
     pub status: u16,
     pub body: Json,
     pub retry_after: Option<Duration>,
@@ -255,7 +302,9 @@ pub(crate) struct Response {
 
 impl Http {
     pub(crate) fn production(venue: ProductionVenue, timeout: Duration) -> io::Result<Self> {
-        Self::with_public_roots(Target::Production(venue), timeout)
+        let client = Self::with_public_roots(Target::Production(venue), timeout)?;
+        client.standby.get_or_init(|| Standby::start(&client));
+        Ok(client)
     }
 
     pub(crate) fn account_read(venue: ProductionVenue, timeout: Duration) -> io::Result<Self> {
@@ -274,7 +323,7 @@ impl Http {
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
-            standby: Default::default(), read_slot: Default::default(), target, tls: Arc::new(tls),
+            standby: Default::default(), read_slot: Default::default(), write_slot: Default::default(), target, tls: Arc::new(tls),
             runtime: tokio::runtime::Builder::new_multi_thread().worker_threads(1)
                 .enable_all().build()?,
             timeout,
@@ -292,38 +341,34 @@ impl Http {
         while tls.is_handshaking() || tls.wants_write() {
             tls.complete_io(&mut socket)?;
         }
-        Ok(Session { tls, socket })
+        Ok(Session { born: Instant::now(), requests: 0, tls, socket })
     }
 
     pub fn connect(&self) -> io::Result<Session> {
         Self::handshake(self.target, self.tls.clone(), self.timeout)
     }
     fn reads(&self) -> Option<&ReadSlot> {
-        self.read_slot.get_or_init(|| {
-            (matches!(self.target, Target::Controlled(_))
-                && std::env::var("MYRMEON_LOOPBACK_REUSE_READS").as_deref() == Ok("1"))
-                .then(ReadSlot::default)
-        }).as_ref()
+        self.read_slot.get_or_init(|| options(self.target).reads.then(ReadSlot::default)).as_ref()
     }
-
+    fn writes(&self) -> Option<&ReadSlot> {
+        self.write_slot.get_or_init(|| options(self.target).writes.then(ReadSlot::default)).as_ref()
+    }
     pub(crate) fn connect_read(&self) -> io::Result<Session> {
-        if let Some(mut session) = self.reads().and_then(|slot| slot.lock().ok()?.take()) {
-            if session.socket.remaining().is_ok() && session.socket.stream.set_nonblocking(true).is_ok() {
-                let quiet = matches!(session.socket.stream.peek(&mut [0u8;1]),
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock);
-                if quiet && session.socket.stream.set_nonblocking(false).is_ok() {
-                    session.socket.deadline = Instant::now() + self.timeout;
-                    return Ok(session);
-                }
-            }
-        }
+        if let Some(s) = self.reads().and_then(|slot| checkout(slot, self.timeout)) { return Ok(s); }
         self.connect()
     }
-
     pub(crate) fn connect_order(&self) -> io::Result<Session> {
-        if let Some(session) = self.standby.get_or_init(|| Standby::start(self))
-            .as_ref().and_then(Standby::take) { return Ok(session); }
-        self.connect()
+        let begin = Instant::now();
+        let (session, path) = if let Some(s) = self.writes().and_then(|slot| checkout(slot, self.timeout)) {
+            (s, "REUSED")
+        } else if let Some(s) = self.standby.get_or_init(|| Standby::start(self))
+            .as_ref().and_then(|standby| standby.take(self.timeout)) {
+            (s, "STANDBY")
+        } else {
+            (self.connect()?, "FRESH")
+        };
+        CURRENT.with(|slot| slot.set((Preparation { path, connect_ns: elapsed(begin), ..Default::default() }, Some(Instant::now()))));
+        Ok(session)
     }
 
     pub fn send(
@@ -349,6 +394,7 @@ impl Http {
         body: &[u8],
         mut first: Option<&mut FirstWrite<'_>>,
     ) -> io::Result<Pending> {
+        let encoding = first.is_some().then(Instant::now);
         if let Target::AccountRead(venue) = self.target {
             if !venue.permits_account_read(&method, target, body) || first.is_some() {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -369,7 +415,12 @@ impl Http {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if !target.starts_with('/') { return Err(invalid("invalid request target")); }
-        let read_slot = if method == Method::GET && first.is_none() { self.reads().cloned() } else { None };
+        let read_slot = match (&method, first.is_some()) {
+            (&Method::GET, false) if !target.starts_with("/auth/") => self.reads().cloned(),
+            (&Method::POST | &Method::DELETE, true) => self.writes().cloned(),
+            _ => None,
+        };
+        session.requests += 1;
         let mut builder = Request::builder().method(method)
             .uri(format!("https://{}{target}", self.target.authority()))
             .header("Connection", if read_slot.is_some() { "keep-alive" } else { "close" }).header("Accept","application/json")
@@ -401,6 +452,16 @@ impl Http {
         if ciphertext.is_empty() {
             return Err(invalid("no TLS application record"));
         }
+        if let Some(start) = encoding {
+            CURRENT.with(|slot| {
+                let (mut p, signed) = slot.get();
+                if let Some(signed) = signed {
+                    p.signing_ns = start.saturating_duration_since(signed).as_nanos().min(i64::MAX as u128) as i64;
+                    p.encode_ns = elapsed(start);
+                    slot.set((p, None));
+                }
+            });
+        }
         let deadline = session.socket.deadline;
         session.socket.remaining()?;
         session.socket.stream.set_nonblocking(true)?;
@@ -426,7 +487,15 @@ impl Http {
                 // Expose a positive prefix separately. Every remaining encrypted application
                 // byte is governed by the same scoped STOP and expiry as the first byte.
                 let end = if offset == 0 { 1 } else { ciphertext.len() };
-                gate(&mut || io.try_write(&ciphertext[offset..end]))
+                gate(&mut || {
+                    // A response before this request is unsolicited. Nothing
+                    // may leave this socket and the order is never replayed.
+                    if offset == 0 && session.requests > 1 && !matches!(
+                        session.socket.stream.peek(&mut [0; 1]),
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
+                    ) { return Err(invalid("reused connection was not quiet")); }
+                    io.try_write(&ciphertext[offset..end])
+                })
             } else {
                 io.try_write(&ciphertext[offset..])
             };
@@ -455,7 +524,7 @@ impl Http {
         }
         session.socket.deadline = Instant::now() + self.timeout;
         Ok(Pending {
-            read_slot,
+            return_slot: read_slot,
             session,
             call: response,
         })
@@ -526,9 +595,12 @@ impl Pending {
             exchange_document(std::str::from_utf8(&result).map_err(http_error)?)?;
         // Explicitly framed, successful, single responses only. Never pool
         // EOF-delimited, ambiguous, unsolicited, or partially consumed data.
-        if let Some(slot) = self.read_slot {
+        let reused = self.session.requests > 1;
+        if let Some(slot) = self.return_slot {
             let h = response.headers();
             if status == 200 && input.is_empty() && !close_delimited
+                && response.version() == ureq_proto::http::Version::HTTP_11
+                && !h.contains_key("upgrade") && !h.contains_key("trailer")
                 && !h.contains_key("transfer-encoding")
                 && h.get_all("connection").iter().count() == 1
                 && h.get("connection").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"keep-alive"))
@@ -541,7 +613,7 @@ impl Pending {
             }
         }
         Ok(Response {
-            status,
+            reused, status,
             body: json,
             retry_after,
         })
@@ -605,4 +677,18 @@ mod official_scope_tests {
             assert!(!site.permits_account_read(&Method::GET,read,b"{}"));
         }
     }
+}
+
+#[test]
+fn tls_pool_options_isolate_authentication_and_controlled_endpoints() {
+    let local = Target::Controlled("127.0.0.1:1234".parse().unwrap());
+    let all = Options { warm: true, reads: true, writes: true };
+    for site in [ProductionVenue::BinanceSpot, ProductionVenue::BinanceUsdM, ProductionVenue::Polymarket] {
+        assert_eq!(options_for(Target::Production(site), |_| false), Options::default());
+        assert_eq!(options_for(Target::Production(site), |n| n.starts_with("MYRMEON_EXEC_TLS_")), all);
+        assert_eq!(options_for(Target::Production(site), |n| n.starts_with("MYRMEON_LOOPBACK_")), Options::default());
+        assert_eq!(options_for(Target::AccountRead(site), |_| true), Options::default());
+    }
+    assert_eq!(options_for(local, |n| n.starts_with("MYRMEON_EXEC_TLS_")), Options::default());
+    assert_eq!(options_for(Target::BinancePortfolioRead, |_| true), Options::default());
 }

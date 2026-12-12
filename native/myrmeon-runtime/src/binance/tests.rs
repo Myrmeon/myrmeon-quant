@@ -257,7 +257,7 @@ fn native_client_with_scope(address: SocketAddr, scope: Scope, sink: Sink) -> Ar
             .with_root_certificates(roots)
             .with_no_client_auth();
     let http = Http {
-        standby: Default::default(), read_slot: Default::default(),
+        standby: Default::default(), read_slot: Default::default(), write_slot: Default::default(),
         target: wire::Target::Controlled(address),
         tls: Arc::new(tls),
         timeout: Duration::from_secs(3),

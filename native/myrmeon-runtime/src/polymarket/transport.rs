@@ -147,7 +147,7 @@ fn terminal_kind(kind: OrderKind, status: OrderStatus, full: bool, qty: Qty) -> 
     }
 }
 
-fn placement_kind(t: &Tracked, status: u16, body: &Json) -> K {
+fn placement_kind(t: &Tracked, status: u16, body: &Json, reused: bool) -> K {
     let id = body.get("orderID").and_then(Json::as_str).unwrap_or_default();
     let verified_id = id.parse::<B256>().ok() == Some(t.order);
     let success = body.get("success").and_then(Json::as_bool);
@@ -173,7 +173,20 @@ fn placement_kind(t: &Tracked, status: u16, body: &Json) -> K {
         Some("no orders found to match with FAK order. FAK orders are partially filled or killed if no match is found.") => t.terms.kind == OrderKind::Fak,
         _ => false,
     };
-    if refused && (verified_id || id.is_empty()) { K::Rejected } else { K::Unknown }
+    if refused && rejection_bound(verified_id, id, reused) { K::Rejected } else { K::Unknown }
+}
+
+fn rejection_bound(verified_id: bool, id: &str, reused: bool) -> bool {
+    verified_id || (!reused && id.is_empty())
+}
+
+#[test]
+fn late_unbound_rejection_cannot_retire_a_reused_order() {
+    assert!(!rejection_bound(false, "", true));
+    assert!(!rejection_bound(false, "other", true));
+    assert!(!rejection_bound(false, "other", false));
+    assert!(rejection_bound(true, "current", true));
+    assert!(rejection_bound(false, "", false));
 }
 
 fn order_terms(native: Option<&NativeOrder>) -> Result<OrderTerms> {
@@ -952,7 +965,7 @@ impl Client {
             if std::mem::take(&mut initial) {
                 let response = pending.take().and_then(|p| p.read().ok());
                 drop(reply.take());
-                let kind = response.as_ref().map_or(K::Unknown, |r| placement_kind(&t, r.status, &r.body));
+                let kind = response.as_ref().map_or(K::Unknown, |r| placement_kind(&t, r.status, &r.body, r.reused));
                 if let Ok(r) = client.report(&t, kind, jsonutil::now_ns()) {
                     (client.sink)(VenueAdapterEvent::Reports(vec![r]));
                 }

@@ -2282,7 +2282,12 @@ impl FactEmitter {
             let logical = order.logical_order_id;
             let client = order.client_order_id.clone();
             let writer = self.writer_id.clone();
+            let prep = crate::native_http::take_preparation();
             self.log.log_line(path, move || Json::object()
+                .set("connection_path", if prep.path.is_empty() { Json::Null } else { Json::str(prep.path) })
+                .set("connection_acquire_ns", if prep.path.is_empty() { Json::Null } else { Json::int(prep.connect_ns) })
+                .set("auth_and_request_ns", if prep.path.is_empty() { Json::Null } else { Json::int(prep.signing_ns) })
+                .set("http_tls_encode_ns", if prep.path.is_empty() { Json::Null } else { Json::int(prep.encode_ns) })
                 .set("logical_order_id", Json::str(logical.hex()))
                 .set("client_order_id", Json::str(client.as_str()))
                 .set("queued_mono_ns", Json::int(queued))
@@ -2491,6 +2496,7 @@ fn writer_loop(
                         }
                         Ok(n)
                     };
+                    let _ = crate::native_http::take_preparation();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &cancel {
                         Some(intent) => transport.send_cancel(intent, &mut first),
                         None => transport.send_order(&message, &mut first),

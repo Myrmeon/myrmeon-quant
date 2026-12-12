@@ -142,7 +142,7 @@ impl Sender {
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
         let http = Http {
-            standby: Default::default(), read_slot: Default::default(),
+            standby: Default::default(), read_slot: Default::default(), write_slot: Default::default(),
             target: Target::Controlled(endpoint),
             tls: Arc::new(tls),
             runtime: tokio::runtime::Builder::new_current_thread()

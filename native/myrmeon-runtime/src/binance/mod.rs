@@ -756,7 +756,9 @@ impl Client {
                         uncertain = tracked
                             .order_response(&client.scope, &response.body, &mut reports)
                             .is_err();
-                    } else if (400..500).contains(&response.status) {
+                    } else if !response.reused && (400..500).contains(&response.status) {
+                        // An error code alone cannot bind a late response on
+                        // a reused connection to the current client ID.
                         let code = response.body.int_field("code").unwrap_or(0);
                         // Duplicate client ID, timeout, generic engine errors and rate limits
                         // cannot prove execution did not happen. Query them by the original ID.
@@ -908,7 +910,7 @@ impl BinanceTransport {
                     .build()
                     .map_err(|_| invalid("native socket readiness runtime"))?;
                 Http {
-                    standby: Default::default(), read_slot: Default::default(),
+                    standby: Default::default(), read_slot: Default::default(), write_slot: Default::default(),
                     target: wire::Target::Controlled(*address),
                     timeout: native.timing.timeout,
                     tls: Arc::new(tls),

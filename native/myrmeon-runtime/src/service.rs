@@ -3407,7 +3407,7 @@ struct MarketStats {
 /// Optional diagnostics trace (MYRMEON_TRACE_DIR/service-trace.jsonl). Bounded background
 /// writer; drops are counted and reported. Never economic data, never on the hot path.
 struct ServiceTrace {
-    tx: Option<mpsc::SyncSender<String>>,
+    tx: Option<mpsc::SyncSender<Json>>,
     handle: Option<thread::JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
     written: Arc<AtomicU64>,
@@ -3421,7 +3421,7 @@ impl ServiceTrace {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let (tx, rx) = mpsc::sync_channel::<String>(TRACE_QUEUE);
+        let (tx, rx) = mpsc::sync_channel::<Json>(TRACE_QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let written = Arc::new(AtomicU64::new(0));
         let thread_written = written.clone();
@@ -3434,7 +3434,7 @@ impl ServiceTrace {
                 .ok();
             while let Ok(line) = rx.recv() {
                 if let Some(file) = file.as_mut() {
-                    if writeln!(file, "{line}").is_ok() {
+                    if writeln!(file, "{}", line.canonical_string()).is_ok() {
                         thread_written.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -3449,9 +3449,9 @@ impl ServiceTrace {
         })
     }
 
-    fn record(&self, value: &Json) {
+    fn record(&self, value: Json) {
         if let Some(tx) = self.tx.as_ref() {
-            if tx.try_send(value.canonical_string()).is_err() {
+            if tx.try_send(value).is_err() {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -6332,7 +6332,7 @@ fn trace_proposal(
     if let Some(code) = code {
         record = record.set("code", Json::str(code.to_string()));
     }
-    trace.record(&record);
+    trace.record(record);
 }
 
 /// Refuse a proposal without touching economic state (fail-closed send gate).
@@ -6470,7 +6470,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             .is_some_and(|(_, history)| history.lock().unwrap().model_proposal_matches(message));
         if !matched { return refuse_proposal(runtime, session_id, &proposal, "MODEL_ADOPTION_UNVERIFIED"); }
         if let Some(trace) = runtime.trace.as_ref() {
-            trace.record(&Json::object().set("kind", Json::str("MODEL_ADMISSION"))
+            trace.record(Json::object().set("kind", Json::str("MODEL_ADMISSION"))
                 .set("decision", Json::str(proposal.decision_key.as_string()))
                 .set("input_cursor", message.get("model_input_cursor").cloned().unwrap_or(Json::Null))
                 .set("model_adoptions", message.get("model_adoptions").cloned().unwrap_or(Json::Null)));
@@ -8846,6 +8846,10 @@ fn run_lane(
     let writer_risk_domain = myrmeon_core::ids::RiskDomainId::new(config.risk_domain.clone())?;
     gateway_config.risk_domain = Some(writer_risk_domain);
     gateway_config.require_simulated_market = simulated_venue.is_some();
+    if config.binance.is_some() || config.polymarket.is_some() {
+        gateway_config.send_workers = std::env::var("MYRMEON_EXEC_WRITERS").ok()
+            .and_then(|v| v.parse().ok()).filter(|n| (1..=16).contains(n)).unwrap_or(4);
+    }
     gateway_config.authorized_strategies = config
         .allocations
         .iter()
@@ -9331,7 +9335,14 @@ fn run_lane(
                     .map(|order| (order.id, order.fills.len(), order.state.as_str() == "UNKNOWN" || runtime.gateway.is_stopped()));
                 // I05: route the venue report to the lane that owns its order identity (an
                 // explicit wrong-domain report is refused by the multi-domain owner).
-                let result = domain.and_then(|domain| runtime.domains.apply_report(&domain, &report, &logical, &mono));
+                let result = domain.and_then(|domain| {
+                    let applied = runtime.domains.apply_report(&domain, &report, &logical, &mono);
+                    runtime.domains.core(&domain)
+                        .ok_or(myrmeon_core::error::EconError::NotFound { what: "report domain" })?
+                        .report_outcome(&report, applied)
+                });
+                // A pending quote is safely tracked. The core still owns the
+                // reservation and blocks new risk until native proof arrives.
                 let applied = result.is_ok();
                 if let Err(err) = result {
                     runtime.backpressure = true;

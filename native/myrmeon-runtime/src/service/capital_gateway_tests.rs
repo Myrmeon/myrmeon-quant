@@ -162,3 +162,95 @@ fn replaced_capital_lease_is_fenced_inside_first_write() {
     }
     assert_eq!(venue.0.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn parallel_instruments_keep_fifo_and_recheck_revoked_funds() {
+    let a = StrategyId::new("held").unwrap();
+    let b = StrategyId::new("fast").unwrap();
+    let first = approved(&a, "slow");
+    let next = approved(&a, "after");
+    let mut other = approved(&b, "other");
+    other.instrument = InstrumentId::new("ETHUSDT").unwrap();
+    let (paused_tx, paused) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let mut config = GatewayWriterConfig::new("gw-parallel", Mode::LiveControlled, "acct", "controlled-writer")
+        .with_test_barrier(Arc::new(PauseFirst {
+            id: first.logical_order_id, paused: paused_tx, release: Mutex::new(release_rx),
+        }));
+    config.send_workers = 3;
+    let venue = Arc::new(CountWrites(AtomicUsize::new(0)));
+    let (tx, rx) = mpsc::channel();
+    let mut writer = GatewayWriter::spawn(config, venue.clone(), AuthorityClockHandle::new("parallel"),
+        Box::new(move |e| tx.send(e).unwrap()));
+    let lease = Digest::of(b"current");
+    for strategy in [&a, &b] {
+        writer.bind_capital_lease(strategy, lease, crate::jsonutil::now_ns() + 10_000_000_000, None);
+    }
+    let submit = |order| assert_eq!(writer.submit_with_capital_lease(order, None, 0, Some(lease)), SubmitAttemptOutcome::PendingHandoff);
+    submit(first.clone());
+    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    submit(next.clone());
+    submit(first.clone());
+    submit(other.clone());
+    let expect = |seq, id, kind| {
+        let GatewayEvent::Fact(fact) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!() };
+        assert_eq!((fact.writer_sequence, fact.logical_order_id, fact.kind), (seq, id, kind));
+    };
+    expect(1, other.logical_order_id, TransportKind::WriterStarted);
+    expect(2, other.logical_order_id, TransportKind::HandedOff);
+    writer.close_capital_lease(&a);
+    release.send(()).unwrap();
+    expect(3, first.logical_order_id, TransportKind::ProvenNotSent);
+    expect(4, next.logical_order_id, TransportKind::ProvenNotSent);
+    writer.shutdown();
+    assert_eq!(venue.0.load(Ordering::Relaxed), 1);
+    assert_eq!(writer.in_flight_count(), 0);
+    assert!(rx.try_recv().is_err());
+}
+
+/// Synthetic writer soak, no adapter or exchange. Each product has an
+/// independent stream, the fixture checks every start, handoff and sequence.
+#[test]
+#[ignore = "explicit offline stress run"]
+fn execution_writer_soak() {
+    let strategy = StrategyId::new("soak").unwrap();
+    let mut cfg = GatewayWriterConfig::new("gw-soak", Mode::LiveControlled, "acct", "controlled-writer");
+    cfg.send_workers = 4;
+    cfg.rate_capacity = 500_000;
+    cfg.rate_refill_per_second = 500_000;
+    let venue = Arc::new(CountWrites(AtomicUsize::new(0)));
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let pending = Mutex::new(BTreeSet::new());
+    let mut writer = GatewayWriter::spawn(cfg, venue.clone(), AuthorityClockHandle::new("soak"), Box::new(move |e| {
+        let GatewayEvent::Fact(fact) = e else { panic!() };
+        assert_eq!(fact.writer_sequence as usize, seen.fetch_add(1, Ordering::Relaxed)+1);
+        let mut set = pending.lock().unwrap();
+        match fact.kind {
+            TransportKind::WriterStarted => assert!(set.insert(fact.logical_order_id)),
+            TransportKind::HandedOff => assert!(set.remove(&fact.logical_order_id)),
+            _ => panic!("unexpected transport outcome"),
+        }
+    }));
+    let started = std::time::Instant::now();
+    let seconds = std::env::var("MYRMEON_SOAK_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(0u64);
+    for i in 0..100_000 {
+        if seconds > 0 {
+            std::thread::sleep((Duration::from_secs_f64(seconds as f64 * i as f64 / 100_000.0)).saturating_sub(started.elapsed()));
+        }
+        for (sym, product) in [("BTCUSDT", Product::Spot), ("ETHUSDT", Product::Perpetual), ("CLAIM", Product::PredictionClaim)] {
+            let mut order = approved(&strategy, &format!("{sym}{i}"));
+            order.instrument = InstrumentId::new(sym).unwrap();
+            order.product = product;
+            while !writer.submit(order.clone(), 0) {
+                assert!(started.elapsed() < Duration::from_secs(seconds + 300));
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+    }
+    writer.shutdown();
+    assert_eq!(venue.0.load(Ordering::Relaxed), 300_000);
+    assert_eq!(count.load(Ordering::Relaxed), 600_000);
+    assert_eq!(writer.in_flight_count(), 0);
+    println!("writer-only starts=300000 handoffs=300000 inflight=0 elapsed={:?}", started.elapsed());
+}

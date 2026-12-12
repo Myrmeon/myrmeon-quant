@@ -2904,14 +2904,30 @@ mod tests {
     }
 
     #[test]
+    fn oversized_frame_rejected_before_enqueue() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let outbox = PublishOutbox::spawn(stream);
+        assert!(outbox.publish(Json::str("x".repeat(myrmeon_platform::ipc::MAX_FRAME_BYTES))).is_err());
+        let outcome = outbox.finish();
+        assert!(outcome.failed);
+        assert_eq!(outcome.first_not_enqueued, Some(1));
+        assert_eq!(outcome.written, 0);
+        assert_eq!(outcome.first_undelivered, None);
+    }
+
+    #[test]
     fn recovery_witness_not_confirmed_on_failed_frame_write() {
         let (dir, context, observer) = publication_witness_fixture();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_peer, _) = listener.accept().unwrap();
+        // Force a socket write failure after enqueue. Oversized frames are
+        // rejected synchronously and cannot test the asynchronous witness.
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
         let outbox = PublishOutbox::spawn(stream);
-        // Deterministic write_frame failure, independent of RST timing and OS.
-        outbox.publish_with_recovery(Json::str("x".repeat(myrmeon_platform::ipc::MAX_FRAME_BYTES)), Some(RecoveryPublication {
+        outbox.publish_with_recovery(Json::str("valid-sized frame"), Some(RecoveryPublication {
             incident: "failed-write".into(), generation: 2, market_cuts: 1,
             context: context.clone(), observer: Arc::clone(&observer),
         })).unwrap();

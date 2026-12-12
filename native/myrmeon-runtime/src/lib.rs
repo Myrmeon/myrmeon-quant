@@ -22,6 +22,8 @@ mod market_publication;
 pub mod jsonutil;
 pub mod polymarket;
 mod native_http;
+mod reconciliation;
+mod lag_sample;
 mod exchange_network;
 mod product_env;
 pub mod protocol;

@@ -35,11 +35,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc,
+        Arc,
     },
-    thread,
     time::Duration,
 };
+
+#[cfg(test)]
+use std::{sync::mpsc, thread};
 
 const OWNER: &str = "00000000-0000-0000-0000-000000000000";
 type Sink = Arc<dyn Fn(VenueAdapterEvent) -> bool + Send + Sync>;
@@ -87,7 +89,13 @@ struct Client {
     capacity: usize,
     poll: Duration,
 }
+struct Permit(Arc<Client>);
+impl Drop for Permit {
+    fn drop(&mut self) { self.0.active.fetch_sub(1, Ordering::AcqRel); }
+}
+
 pub(crate) struct Transport {
+    scheduler: crate::reconciliation::Scheduler,
     client: Arc<Client>,
     addr: String,
     capability: String,
@@ -347,6 +355,7 @@ impl Transport {
         getrandom::fill(&mut nonce).map_err(|_| invalid("writer randomness"))?;
         let capability = format!("polymarket-local-{}", myrmeon_core::sha256::hex(&nonce));
         Ok(Arc::new(Self {
+            scheduler: crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))?,
             client: Arc::new(Client {
                 live,
             credential,
@@ -364,7 +373,7 @@ impl Transport {
                 sink,
                 stopping: AtomicBool::new(false),
                 active: AtomicUsize::new(0),
-                capacity: service.limits.max_open_orders,
+                capacity: crate::reconciliation::capacity(),
                 poll,
             }),
             addr,
@@ -502,62 +511,24 @@ impl Transport {
             let side = entry.side;
             let price = entry.price;
             let claim = claim.clone();
-            let client = self.client.clone();
-            // Restart is read-only. Without the saved hash, only finalized exchange
-            // metadata can independently identify an earlier signed order.
-            thread::Builder::new()
-                .name("polymarket-recovered-order".into())
-                .spawn(move || {
-                    let mut txs = BTreeSet::new();
-                    let order = match native {
-                        Some(hash) => hash,
-                        None => {
-                            let mut last_error = String::new();
-                            loop {
-                                if client.stopping.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                match client.find_signed_order(&claim, metadata) {
-                                    Ok(Some((order, tx))) => {
-                                        txs.insert(tx);
-                                        break order;
-                                    }
-                                    Err(e) if last_error != e.to_string() => {
-                                        last_error = e.to_string();
-                                        (client.sink)(VenueAdapterEvent::Error {
-                                            code: "POLYMARKET_RECOVERY_PENDING".into(),
-                                            detail: last_error.clone(),
-                                        });
-                                    }
-                                    _ => {}
-                                }
-                                thread::sleep(client.poll.max(Duration::from_secs(1)));
-                            }
-                        }
-                    };
-                    client.follow(
-                        Tracked {
-                            client_id,
-                            order,
-                            metadata,
-                            claim,
-                            side,
-                            price,
-                            requested: qty,
-                            maker_units,
-                            terms,
-                        },
-                        txs,
-                        accepted,
-                    );
-                })
-                .map_err(|e| invalid(&format!("start read-only reconciliation: {e}")))?;
+            let permit = self.client.reserve().map_err(|_| invalid("CLOB recovery capacity exhausted"))?;
+            Client::schedule(&self.scheduler, permit, Tracked {
+                client_id, order: native.unwrap_or(B256::ZERO), metadata, claim, side, price,
+                requested: qty, maker_units, terms,
+            }, None, true, accepted);
         }
         Ok(())
     }
 }
 
 impl Client {
+    fn reserve(self: &Arc<Self>) -> io::Result<Permit> {
+        self.active.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < self.capacity).then(|| n + 1)
+        }).map_err(|_| crate::reconciliation::exhausted())?;
+        Ok(Permit(self.clone()))
+    }
+
     fn identity_path(&self, metadata: B256) -> PathBuf {
         self.order_identities.join(format!("{metadata:x}.json"))
     }
@@ -634,8 +605,13 @@ impl Client {
     fn read_rpc(&self, method: &str, params: Vec<Json>) -> Result<Json> {
         Polygon { agent: &self.rpc, url: &self.rpc_url }.request(method, params)
     }
-    fn witness(&self, tx: B256) -> Result<Option<Json>> {
-        let chain = self.read_rpc("eth_chainId", vec![])?;
+    fn witness(&self, tx: B256, snapshot: &mut Option<(Json, Json)>) -> Result<Option<Json>> {
+        // Coalesce only within one scan for one RPC binding. A newer receipt
+        // beyond this finalized head remains pending until the next scan.
+        let chain = match snapshot.as_ref() {
+            Some((chain, _)) => chain.clone(),
+            None => self.read_rpc("eth_chainId", vec![])?,
+        };
         let r = self.read_rpc(
             "eth_getTransactionReceipt",
             vec![Json::str(format!("{tx:#x}"))],
@@ -643,10 +619,14 @@ impl Client {
         if r == Json::Null {
             return Ok(None);
         }
-        let head = self.read_rpc(
-            "eth_getBlockByNumber",
-            vec![Json::str("finalized"), Json::Bool(false)],
-        )?;
+        let head = match snapshot.as_ref() {
+            Some((_, head)) => head.clone(),
+            None => {
+                let head = self.read_rpc("eth_getBlockByNumber", vec![Json::str("finalized"), Json::Bool(false)])?;
+                *snapshot = Some((chain.clone(), head.clone()));
+                head
+            }
+        };
         let block = self.read_rpc(
             "eth_getBlockByNumber",
             vec![Json::str(r.str_field("blockNumber")?), Json::Bool(false)],
@@ -658,8 +638,8 @@ impl Client {
             .set("finalized", head);
         Ok(Some(w))
     }
-    fn finalized(&self, t: &Tracked, tx: B256) -> Result<(bool, Vec<VenueReport>)> {
-        let Some(w) = self.witness(tx)? else {
+    fn finalized(&self, t: &Tracked, tx: B256, snapshot: &mut Option<(Json, Json)>) -> Result<(bool, Vec<VenueReport>)> {
+        let Some(w) = self.witness(tx, snapshot)? else {
             return Ok((false, Vec::new()));
         };
         let obs = receipt::observe(&t.claim, self.wallet.funder, t.order, tx, &w)?;
@@ -781,7 +761,7 @@ impl Client {
             if !inspected.insert(tx) {
                 return Ok(());
             }
-            let Some(w) = self.witness(tx)? else {
+            let Some(w) = self.witness(tx, &mut None)? else {
                 return Ok(());
             };
             if let Some(order) =
@@ -876,11 +856,12 @@ impl Client {
         } else {
             Ok(())
         };
+        let mut snapshot = None;
         for tx in txs.iter().copied() {
             if confirmed.contains(&tx) {
                 continue;
             }
-            let (is_final, reports) = self.finalized(t, tx)?;
+            let (is_final, reports) = self.finalized(t, tx, &mut snapshot)?;
             for r in reports {
                 let key = r.native_trade_id.clone().expect("finalized fill has id");
                 if let Some(old) = seen.get(&key) {
@@ -926,59 +907,85 @@ impl Client {
         (self.sink)(VenueAdapterEvent::Reports(vec![end]));
         Ok(true)
     }
-    fn monitor(&self, t: Tracked, pending: Option<Pending>) {
-        let response = pending.and_then(|p| p.read().ok());
-        let kind = response.as_ref().map_or(K::Unknown, |r| placement_kind(&t, r.status, &r.body));
-        if let Ok(r) = self.report(&t, kind, jsonutil::now_ns()) {
-            (self.sink)(VenueAdapterEvent::Reports(vec![r]));
-        }
-        if kind == K::Rejected {
-            return;
-        }
+    fn schedule(pool: &crate::reconciliation::Scheduler, permit: Permit, mut t: Tracked,
+        mut pending: Option<Pending>, restored: bool, mut accepted: bool) {
+        let mut initial = !restored;
         let mut txs = BTreeSet::new();
-        if kind == K::Accepted {
-            if let Some(hashes) = response
-                .as_ref()
-                .and_then(|r| r.body.get("transactionsHashes"))
-                .and_then(Json::as_array)
-            {
-                for h in hashes {
-                    if let Some(tx) = h.as_str().and_then(|s| s.parse().ok()) {
-                        txs.insert(tx);
-                    }
-                }
-            }
-        }
-        self.follow(t, txs, kind == K::Accepted);
-    }
-    fn follow(&self, t: Tracked, mut txs: BTreeSet<B256>, mut accepted: bool) {
         let mut last_error = String::new();
         let mut seen = BTreeMap::new();
         let mut confirmed = BTreeSet::new();
         let mut last_scan = None;
-        while !self.stopping.load(Ordering::Acquire) {
+        pool.submit(restored, move || {
+            let client = &permit.0;
+            if client.stopping.load(Ordering::Acquire) { return None; }
+            if std::mem::take(&mut initial) {
+                let response = pending.take().and_then(|p| p.read().ok());
+                let kind = response.as_ref().map_or(K::Unknown, |r| placement_kind(&t, r.status, &r.body));
+                if let Ok(r) = client.report(&t, kind, jsonutil::now_ns()) {
+                    (client.sink)(VenueAdapterEvent::Reports(vec![r]));
+                }
+                if kind == K::Rejected {
+                    return None;
+                }
+                if kind == K::Accepted {
+                    if let Some(hashes) = response
+                        .as_ref()
+                        .and_then(|r| r.body.get("transactionsHashes"))
+                        .and_then(Json::as_array)
+                    {
+                        for h in hashes {
+                            if let Some(tx) = h.as_str().and_then(|s| s.parse().ok()) {
+                                txs.insert(tx);
+                            }
+                        }
+                    }
+                }
+                accepted = kind == K::Accepted;
+                return Some(Duration::ZERO);
+            }
+            // Restart never submits. Recover a missing hash only from final evidence.
+            if t.order == B256::ZERO {
+                match client.find_signed_order(&t.claim, t.metadata) {
+                    Ok(Some((order, tx))) => {
+                        t.order = order;
+                        txs.insert(tx);
+                    }
+                    result => {
+                        if let Err(e) = result {
+                            if last_error != e.to_string() {
+                                last_error = e.to_string();
+                                (client.sink)(VenueAdapterEvent::Error {
+                                    code: "POLYMARKET_RECOVERY_PENDING".into(),
+                                    detail: last_error.clone(),
+                                });
+                            }
+                        }
+                        return Some(client.poll.max(Duration::from_secs(1)));
+                    }
+                }
+            }
             // Prefer transaction hints. Re-scan the paginated history periodically to pick
             // up later matches or replacement transactions even if one hint never settles.
             let scan = last_scan.is_none_or(|at: std::time::Instant| {
-                at.elapsed() >= self.poll.max(Duration::from_secs(5))
+                at.elapsed() >= client.poll.max(Duration::from_secs(5))
             });
             if scan {
                 last_scan = Some(std::time::Instant::now());
             }
-            match self.reconcile(&t, &mut txs, &mut confirmed, &mut seen, scan, &mut accepted) {
-                Ok(true) => break,
+            match client.reconcile(&t, &mut txs, &mut confirmed, &mut seen, scan, &mut accepted) {
+                Ok(true) => return None,
                 Ok(false) => {}
                 Err(e) if e.to_string() != last_error => {
                     last_error = e.to_string();
-                    (self.sink)(VenueAdapterEvent::Error {
+                    (client.sink)(VenueAdapterEvent::Error {
                         code: "POLYMARKET_RECONCILIATION_PENDING".into(),
                         detail: last_error.clone(),
                     });
                 }
                 Err(_) => {}
             }
-            thread::sleep(self.poll);
-        }
+            Some(client.poll)
+        });
     }
 }
 impl VenueTransport for Transport {
@@ -1031,6 +1038,7 @@ impl VenueTransport for Transport {
         if !self.credentials_allow_writes() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let permit = self.client.reserve()?;
         let prepare = || -> Result<_> {
             if m.str_field("type")? != protocol::VENUE_ORDER
                 || Product::parse(m.str_field("product")?)? != Product::PredictionClaim
@@ -1050,9 +1058,6 @@ impl VenueTransport for Transport {
             if let Some(native) = &native {
                 native.validate(&self.client.venue, Product::PredictionClaim, side, budget.is_some(), false)?;
             }
-            if let Some(native) = &native {
-                native.validate(&self.client.venue, Product::PredictionClaim, side, budget.is_some(), false)?;
-            }
             let terms = order_terms(native.as_ref())?;
             let target = order_target(terms, side, quantity, budget)?;
             let price = Price::parse(m.str_field("price")?)?;
@@ -1061,6 +1066,18 @@ impl VenueTransport for Transport {
             let attempt = Digest::parse_hex(m.str_field("attempt_id")?)?;
             let salt =
                 u64::from_be_bytes(attempt.as_bytes()[..8].try_into().expect("eight bytes")) >> 11;
+            if self.client.live {
+                let required = match budget {
+                    Some(budget) => u128::try_from(budget.total.raw() / 100).map_err(|_| invalid("invalid collateral budget"))?,
+                    None if side == Side::Buy => {
+                        let principal = price.mul_qty_ceil(quantity)?;
+                        let reserve = principal.checked_add(principal.fee_ceil(self.client.fee_bps)?)?;
+                        u128::try_from(reserve.raw()).map_err(|_| invalid("invalid collateral reserve"))?.div_ceil(100)
+                    }
+                    None => wire_amounts(order_target(terms, side, quantity, budget)?, price, *tick)?.1,
+                };
+                self.client.verify_order_allowance(claim, side, required)?;
+            }
             let when = now_ms()?;
             if terms.kind == OrderKind::Gtd && terms.expiration_s < when / 1000 + 180 {
                 return Err(invalid("GTD expiration must be at least three minutes in the future"));
@@ -1082,18 +1099,6 @@ impl VenueTransport for Transport {
                 .str_field("makerAmount")?
                 .parse::<u128>()
                 .map_err(|_| invalid("maker amount"))?;
-            if self.client.live {
-                let required = match budget {
-                    Some(budget) => u128::try_from(budget.total.raw() / 100).map_err(|_| invalid("invalid collateral budget"))?,
-                    None if side == Side::Buy => {
-                        let principal = price.mul_qty_ceil(quantity)?;
-                        let reserve = principal.checked_add(principal.fee_ceil(self.client.fee_bps)?)?;
-                        u128::try_from(reserve.raw()).map_err(|_| invalid("invalid collateral reserve"))?.div_ceil(100)
-                    }
-                    None => maker_units,
-                };
-                self.client.verify_order_allowance(claim, side, required)?;
-            }
             let tracked = Tracked {
                 client_id: m.str_field("client_order_id")?.into(),
                 order: signed
@@ -1112,49 +1117,21 @@ impl VenueTransport for Transport {
         };
         let (t, msg, when, explicit_native) = prepare().map_err(io::Error::other)?;
         let client = self.client.clone();
-        client
-            .active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < client.capacity).then(|| n + 1)
-            })
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
-        // For an explicit native order, make its exact hash recoverable before
-        // sending any application bytes. A live unfilled order has no chain log.
-        if explicit_native {
-            if let Err(e) = client.save_identity(&t) {
-                client.active.fetch_sub(1, Ordering::AcqRel);
-                return Err(io::Error::other(e));
-            }
-        }
-        let (tx, rx) = mpsc::channel();
-        let worker = client.clone();
-        if let Err(e) = thread::Builder::new()
-            .name("polymarket-order-observer".into())
-            .spawn(move || {
-                if let Ok(p) = rx.recv() {
-                    worker.monitor(t, p);
-                }
-                worker.active.fetch_sub(1, Ordering::AcqRel);
-            })
-        {
-            client.active.fetch_sub(1, Ordering::AcqRel);
-            return Err(e);
-        }
+        // Explicit native intents must survive restart even if the reply is lost.
+        if explicit_native { client.save_identity(&t).map_err(io::Error::other)?; }
         let mut wrote = false;
         let outcome = client.clob.submit(&msg, when / 1000, &mut |syscall| {
             let n = first(syscall)?;
             wrote |= n > 0;
             Ok(n)
         });
-        match outcome {
-            Ok(p) => tx.send(Some(p)).map_err(io::Error::other),
-            Err(e) => {
-                if wrote {
-                    let _ = tx.send(None);
-                }
-                Err(e)
-            }
-        }
+        let (pending, result) = match outcome {
+            Ok(p) => (Some(p), Ok(())),
+            Err(e) if wrote => (None, Err(e)),
+            Err(e) => return Err(e),
+        };
+        Client::schedule(&self.scheduler, permit, t, pending, false, false);
+        result
     }
 }
 impl Drop for Transport {

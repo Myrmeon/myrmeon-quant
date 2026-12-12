@@ -287,7 +287,7 @@ async def case(args, version, name):
             fill = fills[0]["payload"]
             principal_value = Decimal("3") if name=="partial-lost-response" else Decimal("5")
             qty = Decimal("12") if name=="partial-lost-response" else Decimal("20") if native else Decimal("10")
-            fee = Decimal(".12") if name=="partial-lost-response" else Decimal(".2") if native else Decimal(".5")
+            fee = Decimal(".12") if name=="partial-lost-response" else Decimal(".2") if native else Decimal(".25")
             assert Decimal(fill["qty"]) == qty and Decimal(fill["report"]["gross_quote"]) == principal_value and Decimal(fill["fee"]) == fee, fill
             result = {"case":name, "mode":mode, "market_id":info["id"], "protocol":version, "instrument":scope["instrument"],
                       "manifest":digest, "qty":str(qty), "principal_pusd":str(principal_value), "fee_pusd":str(fee),

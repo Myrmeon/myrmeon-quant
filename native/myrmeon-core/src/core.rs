@@ -772,7 +772,37 @@ enum AppliedFillSettlement {
     Perp(PerpSettlement),
 }
 
+/// Service disposition. Pending evidence keeps the kernel's settlement fence
+/// and reservations intact. It is never a completed fill.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportOutcome {
+    Applied,
+    AwaitingSpotQuote,
+}
+
 impl EconomicCore {
+    /// Only downgrade the *specific* missing consideration result after the
+    /// verified observation was journaled under this exact trade and owner.
+    pub fn report_outcome(&self, report: &VenueReport, result: Result<()>) -> Result<ReportOutcome> {
+        match result {
+            Ok(()) => Ok(ReportOutcome::Applied),
+            Err(EconError::NotFound { what: "finalized native consideration" })
+                if self.config.descriptor.mode == Mode::Live
+                    && report.provenance == "binance:spot-full:order-transact-time"
+                    && report.gross_quote.is_none()
+                    && Self::fill_key(report).is_ok_and(|key| {
+                        !self.account_observations.disputed_fill(key)
+                            && self.pending_fills.get(&key).is_some_and(|(owner, stored, _)| {
+                                self.order(owner).is_some_and(|order| order.product == Product::Spot)
+                                    && stored.same_fill_economics(report)
+                                    && stored.gross_quote.is_none()
+                                    && stored.client_order_id == report.client_order_id
+                            })
+                    }) => Ok(ReportOutcome::AwaitingSpotQuote),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn new(config: EconomicCoreConfig, timeline: TimelineId) -> Result<EconomicCore> {
         let d = &config.descriptor;
         validate_instrument_assets(d.venue.as_str(), d.product, d.instrument.as_str(), config.base.as_str(), config.quote.as_str())?;

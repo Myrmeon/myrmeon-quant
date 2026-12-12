@@ -775,7 +775,7 @@ impl BackgroundWriter {
 // ---------------------------------------------------------------------------------------
 
 struct TraceWriter {
-    tx: Option<SyncSender<String>>,
+    tx: Option<SyncSender<Json>>,
     handle: Option<std::thread::JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
     written: Arc<AtomicU64>,
@@ -795,7 +795,7 @@ impl TraceWriter {
                 open_error = Some(format!("trace dir: {err}"));
             }
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(TRACE_QUEUE);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Json>(TRACE_QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let written = Arc::new(AtomicU64::new(0));
         let thread_written = written.clone();
@@ -809,7 +809,7 @@ impl TraceWriter {
                 .ok();
             while let Ok(line) = rx.recv() {
                 if let Some(file) = file.as_mut() {
-                    if writeln!(file, "{line}").is_ok() {
+                    if writeln!(file, "{}", line.canonical_string()).is_ok() {
                         thread_written.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -825,9 +825,9 @@ impl TraceWriter {
         })
     }
 
-    fn record(&self, value: &Json) {
+    fn record(&self, value: Json) {
         if let Some(tx) = self.tx.as_ref() {
-            if tx.try_send(value.canonical_string()).is_err() {
+            if tx.try_send(value).is_err() {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -2512,6 +2512,7 @@ struct WorkerRuntime {
     quality: WorkerQuality,
     background: BackgroundWriter,
     trace: Option<TraceWriter>,
+    lag_sample: Option<crate::lag_sample::Sampler>,
     trace_enabled: bool,
     /// Retained write half of the service connection (proposals only; market reads live on
     /// the independent consumer thread).
@@ -2942,6 +2943,7 @@ impl WorkerRuntime {
     }
 
     fn handle_cut(&mut self, message: &Json) -> Result<()> {
+        if let Some(sampler) = &mut self.lag_sample { sampler.observe(message); }
         if self.trace.is_some() {
             self.last_cut_published_utc_ns = message.int_field("published_utc_ns").ok();
             self.last_cut_handled_wall_ns = Some(jsonutil::now_ns());
@@ -3051,6 +3053,7 @@ impl WorkerRuntime {
     }
 
     fn handle_typed(&mut self, message: &Json) -> Result<()> {
+        if let Some(sampler) = &mut self.lag_sample { sampler.observe(message); }
         if self.trace.is_some() {
             self.last_cut_published_utc_ns = message.int_field("published_utc_ns").ok();
             self.last_cut_handled_wall_ns = Some(jsonutil::now_ns());
@@ -3347,7 +3350,7 @@ impl WorkerRuntime {
             );
             if let Some(trace) = self.trace.as_ref() {
                 trace.record(
-                    &Json::object()
+                    Json::object()
                         .set("schema", Json::str("myrmeon-worker-trace/1"))
                         .set("kind", Json::str("DECISION_GATED"))
                         .set("ordinal", Json::int(ordinal as i64))
@@ -3374,13 +3377,13 @@ impl WorkerRuntime {
                 .set("suppressed_actions", Json::int(draft_actions.len() as i64))
                 .set("state_after", Json::str(state_after.hex()));
             self.background.log(&evidence);
-            if let Some(trace) = &self.trace { trace.record(&evidence); }
+            if let Some(trace) = &self.trace { trace.record(evidence); }
             return Ok(());
         }
         if let Some(actions) = trace_intent {
             if let Some(trace) = self.trace.as_ref() {
                 trace.record(
-                    &Json::object()
+                    Json::object()
                         .set("schema", Json::str("myrmeon-worker-trace/1"))
                         .set("kind", Json::str("INTENT"))
                         .set("ordinal", Json::int(ordinal as i64))
@@ -3532,7 +3535,7 @@ impl WorkerRuntime {
             }
             _ => record,
         };
-        trace.record(&record);
+        trace.record(record);
     }
 
     fn send_proposal(
@@ -3636,7 +3639,7 @@ impl WorkerRuntime {
             .or_insert(0) += 1;
         if let Some(trace) = self.trace.as_ref() {
             trace.record(
-                &Json::object()
+                Json::object()
                     .set("schema", Json::str("myrmeon-worker-trace/1"))
                     .set("kind", Json::str("RECEIPT"))
                     .set("run", Json::str(self.run_id.clone()))
@@ -4189,6 +4192,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         quality,
         background,
         trace,
+        lag_sample: crate::lag_sample::Sampler::open(),
         trace_enabled,
         stream,
         frame_sender: WorkerFrameSender::default(),
@@ -4698,7 +4702,7 @@ mod tests {
         (WorkerRuntime {
             config, engine, state: WorkerState::default(), clock: CutClock::new(), bindings,
             required_depth, source_cuts: BTreeMap::new(), last_account: AccountView::default(),
-            dedup: OccurrenceDedup::new(64), quality, background, trace: None, trace_enabled: false,
+            dedup: OccurrenceDedup::new(64), quality, background, trace: None, lag_sample: None, trace_enabled: false,
             stream, frame_sender: WorkerFrameSender::default(), auth_generation: 1,
             capital_dispatch_generation: false, installed_manifest_digest,
             core_accepted_cursor: 0, recovery_scope: "unit".into(), paper_recovery_policy: "unit", adoption_protocol: ManagedAdoptionProtocol::Legacy,

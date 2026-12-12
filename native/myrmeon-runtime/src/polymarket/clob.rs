@@ -248,6 +248,7 @@ impl Clob {
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
         let http = Http {
+            standby: Default::default(),
             target: crate::native_http::Target::Controlled(endpoint),
             tls: Arc::new(tls),
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -425,6 +426,12 @@ impl Clob {
         timestamp: u64,
         gate: Option<&mut FirstWrite<'_>>,
     ) -> io::Result<Pending> {
+        let session = if gate.is_some() { self.http.connect_order()? } else { self.connect()? };
+        // Bind the live L2 authorization after network waits. Controlled
+        // signatures use their fixed fixture clock.
+        let timestamp = if matches!(self.http.target, crate::native_http::Target::Production(_)) {
+            u64::try_from(crate::jsonutil::now_ns() / 1_000_000_000).map_err(io::Error::other)?
+        } else { timestamp };
         let signature = Zeroizing::new(
             l2_signature(
                 &self.secret,
@@ -445,7 +452,7 @@ impl Clob {
             ("POLY_PASSPHRASE", self.passphrase.as_str()),
         ];
         self.http
-            .send_application(self.connect()?, method, path, &headers, body, gate)
+            .send_application(session, method, path, &headers, body, gate)
     }
 }
 

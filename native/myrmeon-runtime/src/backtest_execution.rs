@@ -5,7 +5,7 @@ use myrmeon_core::error::{EconError, Result};
 use myrmeon_core::event::{
     ApprovedOrderRef, DecisionReceipt, SpotFeePolicy, VenueReport, VenueReportKind,
 };
-use myrmeon_core::fixed::{Bps, Cash, Price, Qty, SCALE};
+use myrmeon_core::fixed::{Cash, Price, Qty};
 use myrmeon_core::ids::{AccountId, AssetId, Digest, Product, Side};
 use myrmeon_core::json::Json;
 use myrmeon_core::perp::PerpLedger;
@@ -18,32 +18,7 @@ const EXPIRY: &str = "ORDER_VALIDITY_EXPIRED";
 const VISIBLE: &str = "VENUE_REPORT_VISIBLE";
 pub(super) const MODEL: &str = "SIMULATED_ARRIVAL_IOC";
 
-fn prediction_taker_fee(qty: Qty, price: Price, rate: Bps) -> Result<Cash> {
-    let price = i128::from(price.raw());
-    if !(0..=SCALE).contains(&price) {
-        return Err(EconError::InvalidInput("invalid prediction execution price".into()));
-    }
-    // shares * rate * price * (1 - price), rounded once to five decimal places.
-    let quantum = SCALE / 100_000;
-    let divisor = SCALE * SCALE * 10_000 * quantum;
-    let numerator = i128::from(qty.raw())
-        .checked_mul(price * (SCALE - price) * i128::from(rate.raw()))
-        .and_then(|value| value.checked_add(divisor / 2))
-        .ok_or_else(|| EconError::InvalidInput("prediction fee overflow".into()))?;
-    Ok(Cash::from_raw(numerator / divisor * quantum))
-}
-
-#[cfg(test)]
-#[test]
-fn prediction_taker_fee_rounds_once_and_is_symmetric() {
-    let qty = Qty::parse("5").unwrap();
-    let rate = Bps::new(500).unwrap();
-    for price in ["0.49", "0.51"] {
-        assert_eq!(prediction_taker_fee(qty, Price::parse(price).unwrap(), rate).unwrap(),
-            Cash::parse("0.06248").unwrap());
-    }
-    assert_eq!(prediction_taker_fee(qty, Price::parse("1").unwrap(), rate).unwrap(), Cash::ZERO);
-}
+use myrmeon_core::simulation::prediction_taker_fee;
 
 fn time(ns: Option<i64>) -> Json {
     ns.map(Json::int).unwrap_or(Json::Null)

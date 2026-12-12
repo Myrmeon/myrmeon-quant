@@ -257,6 +257,7 @@ fn native_client_with_scope(address: SocketAddr, scope: Scope, sink: Sink) -> Ar
             .with_root_certificates(roots)
             .with_no_client_auth();
     let http = Http {
+        standby: Default::default(),
         target: wire::Target::Controlled(address),
         tls: Arc::new(tls),
         timeout: Duration::from_secs(3),
@@ -268,6 +269,7 @@ fn native_client_with_scope(address: SocketAddr, scope: Scope, sink: Sink) -> Ar
             .unwrap(),
     };
     Arc::new(BinanceTransport {
+        scheduler: crate::reconciliation::Scheduler::new().unwrap(),
         capability: "fixture-session".into(),
         client: Arc::new(Client {
             portfolio_http: None,
@@ -1017,8 +1019,8 @@ fn spot_fixed_quantity_market_buy_carries_quote_cap_and_accounts_partial_expiry(
 }
 
 
-const ABOVE_CLIENT: &str = "ol3ddb15e95cc1c71fba9c2a78d9158b";
-const BELOW_CLIENT: &str = "ol54c97db4a72a80b3717be2cf44e995";
+const ABOVE_CLIENT: &str = "oleab2143f69fa0f4c4510f468278a5c";
+const BELOW_CLIENT: &str = "ol2744bf9d5715fdaabac77de52c184b";
 
 fn approved_sell_oco() -> ApprovedOrderRef {
     use myrmeon_core::native_order::{NativeOrder as Terms, OcoLeg};
@@ -1061,7 +1063,7 @@ fn spot_oco_cancels_the_list_through_the_existing_write_fence() {
     let frame = protocol::approved_venue_order(&approved_sell_oco(), "attempt");
     let mut tracked = Tracker::new(NativeOrder::parse(&frame, &scope(Product::Spot)).unwrap());
     tracked.restore_identity("oco:42").unwrap();
-    let alias = "cxb7973ad45822078b6562d241cf3cc6";
+    let alias = "cx17069af7a7ed24a301457d8a45523e";
     let (addr, thread) = scripted_order_peer(vec![
         ("DELETE", order_list::LIST_PATH, vec![("symbol", "BTCUSDT"), ("listClientOrderId", "fixture-1"), ("orderListId", "42"), ("newClientOrderId", alias)], format!(r#"{{"symbol":"BTCUSDT","orderListId":42,"listClientOrderId":"{alias}","contingencyType":"OCO","listOrderStatus":"ALL_DONE","transactionTime":2000}}"#)),
     ]);
@@ -1168,8 +1170,8 @@ fn usd_m_price_match_reduce_only_child_is_a_limit_with_venue_selected_price() {
 #[test]
 fn spot_oto_remains_open_after_working_fill_until_pending_fill_settles() {
     use myrmeon_core::native_order::{NativeOrder as Terms, OcoLeg};
-    const WORKING: &str = "ol04778c3ab5398faefa85476e2d0ad5";
-    const PENDING: &str = "ol0722047909ff5dd9f7f0588476b77c";
+    const WORKING: &str = "ol7e03f6250f928a6e2350d869e13f71";
+    const PENDING: &str = "ol8eb84840dbb0d540edf8815531aa68";
     let mut order = approved(Product::Spot);
     order.side = Side::Sell;
     order.qty = Qty::parse("2").unwrap();
@@ -1198,9 +1200,9 @@ fn spot_oto_remains_open_after_working_fill_until_pending_fill_settles() {
 #[test]
 fn spot_otoco_uses_native_oto_contingency_and_shared_quantity_for_pending_pair() {
     use myrmeon_core::native_order::OcoLeg;
-    const WORKING: &str = "old2a08d1a30e9d993f0cde120aee999";
-    const ABOVE: &str = "olefe23a0874b8e53cdafd0b0dc2dfb9";
-    const BELOW: &str = "ol7905657e0822502eb188d8e5bf5ddb";
+    const WORKING: &str = "ol13d9cdc613e7f14eb0e67769f368a1";
+    const ABOVE: &str = "ol2a14a01419aec69f0edb0f500fedd5";
+    const BELOW: &str = "ol4a3408f192f5888c43eae9ef6fde2b";
     let mut order = approved_sell_oco();
     order.qty = Qty::parse("2").unwrap();
     let terms = order.native_order.as_mut().unwrap();

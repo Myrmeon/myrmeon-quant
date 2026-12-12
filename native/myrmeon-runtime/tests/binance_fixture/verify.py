@@ -55,6 +55,16 @@ def stop(process):
         process.wait(8)
 
 
+def durable_rows(pg, domain):
+    # The journal now persists to PostgreSQL. Read the isolated stream
+    # directly instead of assuming a legacy JSONL mirror exists.
+    with pg8000.dbapi.connect(**pg) as db:
+        cursor = db.cursor()
+        cursor.execute("SELECT payload FROM myrmeon_journal.journal_events WHERE stream_id=%s ORDER BY epoch,sequence",
+                       ("domain:" + domain,))
+        return [row[0] for row in cursor.fetchall()]
+
+
 def run(args, product, cancel=False, protective=None):
     usd_m_close = protective == "USD_M_CLOSE"
     usd_m_price_match = protective == "USD_M_PRICE_MATCH"
@@ -239,8 +249,7 @@ def run(args, product, cancel=False, protective=None):
                 return status if status["fills"] == 2 and not status["open_orders"] and status["seq"] == status["journal_durable"] else None
 
             status = until(settled_close, "whole-side trigger fill did not settle through the recovered Service")
-            log = next((sandbox / "journal").glob("journal-domain_*.jsonl"))
-            events = [json.loads(line)["payload"] for line in log.read_text("utf-8").splitlines()]
+            events = durable_rows(pg, domain)
             close = next(event["payload"] for event in events if event["type"] == "ORDER_INSTALLED"
                          and event["payload"].get("close_authority_ref"))
             assert close["qty"] == "2" and close["native_order"]["close_position"]
@@ -257,8 +266,7 @@ def run(args, product, cancel=False, protective=None):
                 status = read(sandbox / "status.json")
                 if status["fills"] != 1 or status["open_orders"] != 1 or status["seq"] != status["journal_durable"]:
                     return None
-                log = next((sandbox / "journal").glob("journal-domain_*.jsonl"))
-                events = [json.loads(line)["payload"] for line in log.read_text("utf-8").splitlines()]
+                events = durable_rows(pg, domain)
                 for event in events:
                     if event["type"] == "ORDER_ACKNOWLEDGED" and event["payload"]["report"]["price"] == "1.03":
                         return events
@@ -279,8 +287,7 @@ def run(args, product, cancel=False, protective=None):
                 return status if status["fills"] == 2 and not status["open_orders"] and status["seq"] == status["journal_durable"] else None
 
             status = until(settled_price_match, "late price-match remainder was not settled")
-            log = next((sandbox / "journal").glob("journal-domain_*.jsonl"))
-            events = [json.loads(line)["payload"] for line in log.read_text("utf-8").splitlines()]
+            events = durable_rows(pg, domain)
             fills = [event["payload"]["report"] for event in events if event["type"] == "FILL_APPLIED"]
             assert [report["qty"] for report in fills] == ["0.5", "1.5"]
             assert len([event for event in peer.tape if event["method"] == "POST"]) == 1
@@ -298,8 +305,7 @@ def run(args, product, cancel=False, protective=None):
                 return status if status["fills"] == 1 and not status["open_orders"] and status["seq"] == status["journal_durable"] else None
 
             status = until(settled, "estimated USD-M market opening did not settle")
-            log = next((sandbox / "journal").glob("journal-domain_*.jsonl"))
-            events = [json.loads(line)["payload"] for line in log.read_text("utf-8").splitlines()]
+            events = durable_rows(pg, domain)
             order = next(event["payload"] for event in events if event["type"] == "ORDER_INSTALLED")
             fills = [event["payload"]["report"] for event in events if event["type"] == "FILL_APPLIED"]
             assert len(fills) == 1 and fills[0]["native_trade_id"] == "12346"
@@ -336,8 +342,7 @@ def run(args, product, cancel=False, protective=None):
                 return status if status["fills"] == 1 and not status["open_orders"] and status["seq"] == status["journal_durable"] else None
 
             status = until(settled, "exchange-side protective fill did not settle with the Worker stopped")
-            journal = next((sandbox / "journal").glob("journal-domain_*.jsonl"))
-            events = [json.loads(line)["payload"] for line in journal.read_text("utf-8").splitlines()]
+            events = durable_rows(pg, domain)
             installs = [event["payload"] for event in events if event["type"] == "ORDER_INSTALLED"]
             assert len(installs) == 1 and installs[0]["native_order"] == terms
             fills = [event["payload"]["report"] for event in events if event["type"] == "FILL_APPLIED"]
@@ -371,7 +376,7 @@ def run(args, product, cancel=False, protective=None):
                 until(lambda: read(sandbox / "journal-ready.json")["pid"] == journal_restarted.pid,
                       "replacement Journal READY")
                 return interruption
-            result = verify_cancel(sandbox, peer, product, stop_lane,
+            result = verify_cancel(sandbox, peer, product, stop_lane, pg, domain,
                                    (lose_journal, reopen_journal) if args.fault_log else None)
             return finish(service, operator, revoke, sandbox, result, credentials, pg, domain)
 
@@ -389,8 +394,7 @@ def run(args, product, cancel=False, protective=None):
 
         status = until(completed, "native reports, Gateway and durable Journal did not converge: " + str(sandbox))
         assert status["venue_market"]["writer"] == "external-native-market"
-        log = next((sandbox / "journal").glob("journal-domain_*.jsonl"))
-        events = [json.loads(line)["payload"] for line in log.read_text("utf-8").splitlines()]
+        events = durable_rows(pg, domain)
         assert len(events) == status["journal_durable"]
         facts = [event["payload"]["report"] for event in events if event["type"] == "FILL_APPLIED"]
         seen = {(f["client_order_id"], int(f["venue_order_id"]), int(f["native_trade_id"]),f["time"]["ticks_ns"],
@@ -441,10 +445,9 @@ def finish(service, operator, revoke, sandbox, result, credentials, pg, domain):
     return result
 
 
-def verify_cancel(sandbox, peer, product, stop_lane, outage=None):
+def verify_cancel(sandbox, peer, product, stop_lane, pg, domain, outage=None):
     def journal():
-        files = list((sandbox / "journal").glob("journal-domain_*.jsonl"))
-        return [json.loads(line)["payload"] for line in files[0].read_text("utf-8").splitlines()] if files else []
+        return durable_rows(pg, domain)
 
     assert peer.cancelled.wait(10)
     phase = "CANCEL_HANDED_OFF" if product == "SPOT" else "CANCEL_POSSIBLY_SENT"

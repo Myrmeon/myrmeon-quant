@@ -524,7 +524,7 @@ pub fn run(config_path: &Path) -> Result<()> {
                     } else {
                         config.controlled_unknown_after_first_fill
                     };
-                    match venue.submit_funded(&client, side, price, qty, budget, logical) {
+                    match venue.submit_for_product(config.product, &client, side, price, qty, budget, logical) {
                         Ok(reports) => {
                             let mut cumulative = Qty::ZERO;
                             for trade in &venue.trades[trades_before..] {

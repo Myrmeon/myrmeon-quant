@@ -828,6 +828,8 @@ pub struct GatewayWriterConfig {
     /// Start with the lane gate closed (durable STOP on disk / restart without restore).
     pub initial_stopped: bool,
     pub queue_capacity: usize,
+    /// Bounded concurrent instruments. Each instrument remains FIFO.
+    pub send_workers: usize,
     /// Epoch-qualified logical session of the trusted service that owns this writer.
     /// Empty value defaults to `writer_id` (which the Service already qualifies with the
     /// process epoch). Part of the STOP authority scope.
@@ -898,6 +900,7 @@ impl GatewayWriterConfig {
             initial_auth_generation: 1,
             initial_stopped: false,
             queue_capacity: 256,
+            send_workers: 1,
             logical_session: writer_id,
             writer_capability: String::new(),
             fact_log_path: None,
@@ -1417,7 +1420,7 @@ impl LaneGate {
 /// the non-blocking `submit`; none of them ever waits for a network write.
 pub struct GatewayWriter {
     account: String,
-    tx: Option<mpsc::SyncSender<GatewayOrder>>,
+    tx: Option<Arc<dispatch::Dispatch>>,
     gate: Arc<Mutex<LaneGate>>,
     auth_generation: Arc<AtomicU64>,
     sent: Arc<AtomicU64>,
@@ -1435,7 +1438,7 @@ pub struct GatewayWriter {
 }
 
 impl GatewayWriter {
-    /// Spawn the single actual-writer thread and its dedicated background logger thread.
+    /// Spawn the bounded writer group and its dedicated background logger thread.
     ///
     /// `sink` receives every `GatewayEvent` (normally forwarded into the Service event
     /// loop). `clock` is the Service authority clock: all transport fact timestamps come
@@ -1470,7 +1473,8 @@ impl GatewayWriter {
             });
         }
         let gate = Arc::new(Mutex::new(gate));
-        let (sender, receiver) = mpsc::sync_channel::<GatewayOrder>(config.queue_capacity.max(1));
+        let sender = Arc::new(dispatch::Dispatch::new(config.queue_capacity.max(1)));
+        let receiver = sender.clone();
         let auth_generation = Arc::new(AtomicU64::new(config.initial_auth_generation));
         let sent = Arc::new(AtomicU64::new(0));
         let send_started = Arc::new(AtomicU64::new(0));
@@ -2166,7 +2170,7 @@ impl GatewayWriter {
     /// Close the queue, drain the writer thread, then drain and join the background logger.
     /// Idempotent.
     pub fn shutdown(&mut self) {
-        self.tx.take();
+        if let Some(tx) = self.tx.take() { tx.close(); }
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -2185,6 +2189,9 @@ impl Drop for GatewayWriter {
 // ---------------------------------------------------------------------------------------
 // Writer thread
 // ---------------------------------------------------------------------------------------
+
+#[path = "gateway_dispatch.rs"]
+mod dispatch;
 
 struct FactEmitter {
     writer_id: String,
@@ -2276,7 +2283,7 @@ fn writer_loop(
     sent: Arc<AtomicU64>,
     send_started: Arc<AtomicU64>,
     log: AsyncLogClient,
-    receiver: mpsc::Receiver<GatewayOrder>,
+    receiver: Arc<dispatch::Dispatch>,
 ) {
     let lane = LaneIdentity {
         logical_session: config.logical_session.clone(),
@@ -2286,215 +2293,238 @@ fn writer_loop(
     let market_session = config
         .require_simulated_market
         .then(|| transport.capability());
-    let mut facts = FactEmitter::new(&config, log);
-    while let Ok(queued) = receiver.recv() {
-        let GatewayOrder {
-            cancel,
-            market,
-            grant,
-            capital_lease,
-            order,
-            queued_mono_ns,
-        } = queued;
-        if let Some(barrier) = &barrier {
-            barrier.reached(WriterBarrierPoint::ClaimBefore, &order);
-        }
-        let now = clock.now();
-        // ---- short lane-gate critical section: decision only, no I/O of any kind ----
-        let admission = {
-            let mut gate = match gate.lock() {
-                Ok(gate) => gate,
-                Err(_) => {
-                    sink(GatewayEvent::TransportError(
-                        "gateway gate mutex poisoned".into(),
-                    ));
-                    break;
-                }
-            };
-            let current_generation = auth_generation.load(Ordering::Acquire);
-            gate.decide(
-                &order,
-                cancel.as_ref().map(CancelIntent::attempt),
-                &config,
-                &lane,
-                current_generation,
+    // All workers share one gate, rate budget, attempt registry and fact stream.
+    // Network waits hold neither the dispatch lock nor the sequencer lock.
+    let facts = Mutex::new(FactEmitter::new(&config, log));
+    let output = Mutex::new(sink);
+    let sink = |event| (output.lock().unwrap())(event);
+    let worker = || {
+        while let Some((queued, _active)) = receiver.next() {
+            let GatewayOrder {
+                cancel,
+                market,
                 grant,
                 capital_lease,
-                now,
-            )
-        };
-        match admission {
-            Admission::Skip => continue,
-            Admission::DuplicateClaim => continue,
-            Admission::NotSent { reason, clock } => {
-                facts.emit(
-                    &order,
-                    cancel.as_ref(),
-                    TransportKind::ProvenNotSent,
-                    reason.wire_digest(),
-                    clock,
-                    &sink,
-                );
-                continue;
+                order,
+                queued_mono_ns,
+            } = queued;
+            if let Some(barrier) = &barrier {
+                barrier.reached(WriterBarrierPoint::ClaimBefore, &order);
             }
-            Admission::Send { .. } => {
-                // Verification hook: the one-shot claim ran, but no irrevocable local send
-                // state exists yet (no WRITER_STARTED). A STOP recorded from here on is
-                // still caught by the final pre-send fence below.
-                if let Some(barrier) = &barrier {
-                    barrier.reached(WriterBarrierPoint::ClaimAfterSendBefore, &order);
-                }
-                let attempt =
-                    SendAttemptId::derive(order.logical_order_id, order.auth_generation, 0);
-                let mut message = protocol::approved_venue_order(&order, &attempt.hex());
-                if let (Some(session), None) = (&market_session, &cancel) {
-                    let published = market
-                        .as_ref()
-                        .ok_or(NotSentReason::MarketNotWritten)
-                        .and_then(|ticket| {
-                            ticket.wait(session, &order.instrument, || {
-                                gate.lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .authority_blocker(
-                                        &order,
-                                        &lane,
-                                        auth_generation.load(Ordering::Acquire),
-                                        grant,
-                                        capital_lease,
-                                        false,
-                                        &clock.now(),
-                                    )
-                            })?;
-                            Ok(ticket.reference())
-                        });
-                    match published {
-                        Ok(reference) => {
-                            message =
-                                message.set("execution_market_ref", Json::str(reference.hex()));
-                        }
-                        Err(reason) => {
-                            gate.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .finish_unsent(reason);
-                            facts.emit(
-                                &order,
-                                cancel.as_ref(),
-                                TransportKind::ProvenNotSent,
-                                reason.wire_digest(),
-                                clock.now(),
-                                &sink,
-                            );
-                            continue;
-                        }
+            let now = clock.now();
+            // ---- short lane-gate critical section: decision only, no I/O of any kind ----
+            let admission = {
+                let mut gate = match gate.lock() {
+                    Ok(gate) => gate,
+                    Err(_) => {
+                        sink(GatewayEvent::TransportError(
+                            "gateway gate mutex poisoned".into(),
+                        ));
+                        break;
                     }
-                }
-                let mut denied = None;
-                let mut started = false;
-                let mut first = |try_write: &mut dyn FnMut() -> std::io::Result<usize>| {
-                    if !started {
-                        if let Some(barrier) = &barrier {
-                            barrier.reached(WriterBarrierPoint::BeforeFirstWrite, &order);
-                        }
-                    }
-                    let state = gate
-                        .lock()
-                        .map_err(|_| std::io::Error::other("poisoned writer gate"))?;
-                    let now = clock.now();
-                    if let Some(reason) = state.authority_blocker(
-                        &order,
-                        &lane,
-                        auth_generation.load(Ordering::Acquire),
-                        grant,
-                        capital_lease,
-                        cancel.is_some(),
-                        &now,
-                    ) {
-                        denied = Some(reason);
-                        return Err(std::io::ErrorKind::PermissionDenied.into());
-                    }
-                    // Only the nonblocking syscall is under the lane lock. STOP and a
-                    // positive prefix have an unambiguous order, including on retry.
-                    let n = try_write()?;
-                    drop(state);
-                    if n == 0 {
-                        return Err(std::io::ErrorKind::WriteZero.into());
-                    }
-                    if started { return Ok(n); }
-                    started = true;
-                    if cancel.is_none() {
-                        send_started.fetch_add(1, Ordering::Relaxed);
-                    }
-                    facts.emit(
-                        &order,
-                        cancel.as_ref(),
-                        TransportKind::WriterStarted,
-                        Digest::of(b"writer-start"),
-                        now,
-                        &sink,
-                    );
-                    if let Some(barrier) = &barrier {
-                        barrier.reached(WriterBarrierPoint::Sending, &order);
-                    }
-                    Ok(n)
                 };
-                let write_result = match &cancel {
-                    Some(intent) => transport.send_cancel(intent, &mut first),
-                    None => transport.send_order(&message, &mut first),
-                };
-                let write_done = clock.now();
-                {
-                    let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
-                    if started && write_result.is_err() && !state.capital_leases.is_empty() {
-                        state.capital_unobserved_attempts.insert(cancel.as_ref().map_or(attempt, CancelIntent::attempt));
-                    }
-                    match (started, denied) {
-                        (false, Some(reason)) => state.finish_unsent(reason),
-                        _ => state.finish_write(),
-                    }
-                }
-                if !started {
-                    let digest = denied
-                        .map(|reason| reason.wire_digest())
-                        .unwrap_or_else(|| Digest::of(b"transport-zero-prefix"));
-                    facts.emit(
+                let current_generation = auth_generation.load(Ordering::Acquire);
+                gate.decide(
+                    &order,
+                    cancel.as_ref().map(CancelIntent::attempt),
+                    &config,
+                    &lane,
+                    current_generation,
+                    grant,
+                    capital_lease,
+                    now,
+                )
+            };
+            match admission {
+                Admission::Skip => continue,
+                Admission::DuplicateClaim => continue,
+                Admission::NotSent { reason, clock } => {
+                    facts.lock().unwrap().emit(
                         &order,
                         cancel.as_ref(),
                         TransportKind::ProvenNotSent,
-                        digest,
-                        write_done,
+                        reason.wire_digest(),
+                        clock,
                         &sink,
                     );
                     continue;
                 }
-                let kind = if write_result.is_ok() {
-                    if cancel.is_none() {
-                        sent.fetch_add(1, Ordering::Relaxed);
+                Admission::Send { .. } => {
+                    // Verification hook: the one-shot claim ran, but no irrevocable local send
+                    // state exists yet (no WRITER_STARTED). A STOP recorded from here on is
+                    // still caught by the final pre-send fence below.
+                    if let Some(barrier) = &barrier {
+                        barrier.reached(WriterBarrierPoint::ClaimAfterSendBefore, &order);
                     }
-                    TransportKind::HandedOff
-                } else {
-                    TransportKind::PossiblySent
-                };
-                if cancel.is_none() {
-                    facts.latency(&order, queued_mono_ns, &write_done, kind, attempt);
-                }
-                let outcome_digest = cancel
-                    .as_ref()
-                    .map(|intent| intent.attempt().0)
-                    .unwrap_or_else(|| Digest::of(message.canonical_string().as_bytes()));
-                facts.emit(
-                    &order,
-                    cancel.as_ref(),
-                    kind,
-                    outcome_digest,
-                    write_done,
-                    &sink,
-                );
-                if let Some(barrier) = &barrier {
-                    barrier.reached(WriterBarrierPoint::HandoffAfter, &order);
+                    let attempt =
+                        SendAttemptId::derive(order.logical_order_id, order.auth_generation, 0);
+                    let mut message = protocol::approved_venue_order(&order, &attempt.hex());
+                    if let (Some(session), None) = (&market_session, &cancel) {
+                        let published = market
+                            .as_ref()
+                            .ok_or(NotSentReason::MarketNotWritten)
+                            .and_then(|ticket| {
+                                ticket.wait(session, &order.instrument, || {
+                                    gate.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .authority_blocker(
+                                            &order,
+                                            &lane,
+                                            auth_generation.load(Ordering::Acquire),
+                                            grant,
+                                            capital_lease,
+                                            false,
+                                            &clock.now(),
+                                        )
+                                })?;
+                                Ok(ticket.reference())
+                            });
+                        match published {
+                            Ok(reference) => {
+                                message =
+                                    message.set("execution_market_ref", Json::str(reference.hex()));
+                            }
+                            Err(reason) => {
+                                gate.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .finish_unsent(reason);
+                                facts.lock().unwrap().emit(
+                                    &order,
+                                    cancel.as_ref(),
+                                    TransportKind::ProvenNotSent,
+                                    reason.wire_digest(),
+                                    clock.now(),
+                                    &sink,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let mut denied = None;
+                    let mut started = false;
+                    let mut first = |try_write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                        if !started {
+                            if let Some(barrier) = &barrier {
+                                barrier.reached(WriterBarrierPoint::BeforeFirstWrite, &order);
+                            }
+                        }
+                        let state = gate
+                            .lock()
+                            .map_err(|_| std::io::Error::other("poisoned writer gate"))?;
+                        let now = clock.now();
+                        if let Some(reason) = state.authority_blocker(
+                            &order,
+                            &lane,
+                            auth_generation.load(Ordering::Acquire),
+                            grant,
+                            capital_lease,
+                            cancel.is_some(),
+                            &now,
+                        ) {
+                            denied = Some(reason);
+                            return Err(std::io::ErrorKind::PermissionDenied.into());
+                        }
+                        // Only the nonblocking syscall is under the lane lock. STOP and a
+                        // positive prefix have an unambiguous order, including on retry.
+                        let n = try_write()?;
+                        drop(state);
+                        if n == 0 {
+                            return Err(std::io::ErrorKind::WriteZero.into());
+                        }
+                        if started { return Ok(n); }
+                        started = true;
+                        if cancel.is_none() {
+                            send_started.fetch_add(1, Ordering::Relaxed);
+                        }
+                        facts.lock().unwrap().emit(
+                            &order,
+                            cancel.as_ref(),
+                            TransportKind::WriterStarted,
+                            Digest::of(b"writer-start"),
+                            now,
+                            &sink,
+                        );
+                        if let Some(barrier) = &barrier {
+                            barrier.reached(WriterBarrierPoint::Sending, &order);
+                        }
+                        Ok(n)
+                    };
+                    let write_result = match &cancel {
+                        Some(intent) => transport.send_cancel(intent, &mut first),
+                        None => transport.send_order(&message, &mut first),
+                    };
+                    let write_done = clock.now();
+                    {
+                        let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
+                        if started && write_result.is_err() && !state.capital_leases.is_empty() {
+                            state.capital_unobserved_attempts.insert(cancel.as_ref().map_or(attempt, CancelIntent::attempt));
+                        }
+                        match (started, denied) {
+                            (false, Some(reason)) => state.finish_unsent(reason),
+                            _ => state.finish_write(),
+                        }
+                    }
+                    if !started {
+                        let digest = denied
+                            .map(|reason| reason.wire_digest())
+                            .unwrap_or_else(|| {
+                                let cause = write_result.as_ref().err();
+                                let label: &[u8] = match cause {
+                                    Some(e) if e.get_ref().is_some_and(|inner| inner.is::<crate::reconciliation::Exhausted>()) =>
+                                        b"reconciliation-capacity-exhausted",
+                                    Some(e) if e.kind() == std::io::ErrorKind::TimedOut => b"transport-timeout-before-prefix",
+                                    Some(e) if e.kind() == std::io::ErrorKind::PermissionDenied => b"transport-permission-before-prefix",
+                                    Some(e) if e.kind() == std::io::ErrorKind::InvalidInput => b"transport-validation-before-prefix",
+                                    _ => b"transport-zero-prefix",
+                                };
+                                Digest::of(label)
+                            });
+                        facts.lock().unwrap().emit(
+                            &order,
+                            cancel.as_ref(),
+                            TransportKind::ProvenNotSent,
+                            digest,
+                            write_done,
+                            &sink,
+                        );
+                        continue;
+                    }
+                    let kind = if write_result.is_ok() {
+                        if cancel.is_none() {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        TransportKind::HandedOff
+                    } else {
+                        TransportKind::PossiblySent
+                    };
+                    if cancel.is_none() {
+                        facts.lock().unwrap().latency(&order, queued_mono_ns, &write_done, kind, attempt);
+                    }
+                    let outcome_digest = cancel
+                        .as_ref()
+                        .map(|intent| intent.attempt().0)
+                        .unwrap_or_else(|| Digest::of(message.canonical_string().as_bytes()));
+                    facts.lock().unwrap().emit(
+                        &order,
+                        cancel.as_ref(),
+                        kind,
+                        outcome_digest,
+                        write_done,
+                        &sink,
+                    );
+                    if let Some(barrier) = &barrier {
+                        barrier.reached(WriterBarrierPoint::HandoffAfter, &order);
+                    }
                 }
             }
         }
-    }
+    };
+    thread::scope(|scope| {
+        for _ in 1..config.send_workers.clamp(1, 16) {
+            scope.spawn(worker);
+        }
+        worker();
+    });
     // When the Service drops the sender we exit after draining the queue; any order we
     // never dequeued was never claimed and never written.
 }

@@ -520,12 +520,7 @@ impl Client {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < self.monitor_capacity).then(|| active + 1)
             })
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "native reconciliation capacity occupied",
-                )
-            })?;
+            .map_err(|_| crate::reconciliation::exhausted())?;
         Ok(MonitorPermit(Arc::clone(self)))
     }
 
@@ -537,7 +532,8 @@ impl Client {
         if self.paused() {
             return Err(io::Error::other("Binance retry-after in effect"));
         }
-        let session = http.connect()?;
+        let session = if first.is_some() { http.connect_order()? } else { http.connect()? };
+        if self.paused() { return Err(io::Error::other("Binance retry-after in effect")); }
         let timestamp = jsonutil::now_ns() / 1_000_000;
         let query =
             Zeroizing::new(spec.signed_query(self.secret.as_bytes(), timestamp, self.recv_window));
@@ -744,55 +740,65 @@ impl Client {
         Ok(())
     }
 
-    fn monitor(&self, mut tracked: Tracker, pending: Option<Pending>, restored: bool) {
-        let mut reports = Vec::new();
-        let mut uncertain = !restored;
-        if let Some(Ok(response)) = pending.map(Pending::read) {
-            self.rate_response(&response);
-            if (200..300).contains(&response.status) {
-                uncertain = tracked
-                    .order_response(&self.scope, &response.body, &mut reports)
-                    .is_err();
-            } else if (400..500).contains(&response.status) {
-                let code = response.body.int_field("code").unwrap_or(0);
-                // Duplicate client ID, timeout, generic engine errors and rate limits
-                // cannot prove execution did not happen. Query them by the original ID.
-                if matches!(
-                    code,
-                    -1013
-                        | -1021
-                        | -1022
-                        | -1100
-                        | -1102
-                        | -1111
-                        | -1116
-                        | -1121
-                        | -2014
-                        | -2015
-                        | -2019
-                        | -2021
-                        | -2022
-                        | -4061
-                        | -4062
-                        | -4120
-                ) {
-                    reports.push(tracked.report(
-                        &self.scope,
-                        Kind::Rejected,
-                        jsonutil::now_ns(),
-                        &format!("binance:reject:{code}"),
-                    ));
-                    (self.sink)(VenueAdapterEvent::Reports(reports));
-                    return;
-                }
-            }
-        }
+    fn schedule(pool: &crate::reconciliation::Scheduler, permit: MonitorPermit,
+        mut tracked: Tracker, mut pending: Option<Pending>, restored: bool) {
+        let mut first = !restored;
         let mut delay = Duration::from_millis(150);
-        loop {
-            tracked.flush_confirmed_reports(&self.scope, &mut reports);
+        pool.submit(restored, move || {
+            let client = &permit.0;
+            if client.stopping.load(Ordering::Acquire) { return None; }
+            let mut reports = Vec::new();
+            let mut uncertain = true;
+            let initial = std::mem::take(&mut first);
+            if initial {
+                if let Some(Ok(response)) = pending.take().map(Pending::read) {
+                    client.rate_response(&response);
+                    if (200..300).contains(&response.status) {
+                        uncertain = tracked
+                            .order_response(&client.scope, &response.body, &mut reports)
+                            .is_err();
+                    } else if (400..500).contains(&response.status) {
+                        let code = response.body.int_field("code").unwrap_or(0);
+                        // Duplicate client ID, timeout, generic engine errors and rate limits
+                        // cannot prove execution did not happen. Query them by the original ID.
+                        if matches!(
+                            code,
+                            -1013
+                                | -1021
+                                | -1022
+                                | -1100
+                                | -1102
+                                | -1111
+                                | -1116
+                                | -1121
+                                | -2014
+                                | -2015
+                                | -2019
+                                | -2021
+                                | -2022
+                                | -4061
+                                | -4062
+                                | -4120
+                        ) {
+                            reports.push(tracked.report(
+                                &client.scope,
+                                Kind::Rejected,
+                                jsonutil::now_ns(),
+                                &format!("binance:reject:{code}"),
+                            ));
+                            (client.sink)(VenueAdapterEvent::Reports(reports));
+                            return None;
+                        }
+                    }
+                }
+            } else {
+                if client.paused() { return Some(delay); }
+                uncertain = client.poll(&mut tracked, &mut reports).is_err();
+            }
+            tracked.flush_confirmed_reports(&client.scope, &mut reports);
             if uncertain && !tracked.unknown_reported && !tracked.terminal {
                 reports.push(tracked.report(
-                    &self.scope,
+                    &client.scope,
                     Kind::Unknown,
                     jsonutil::now_ns(),
                     "binance:execution-unknown",
@@ -800,24 +806,26 @@ impl Client {
                 tracked.unknown_reported = true;
             }
             if !reports.is_empty()
-                && !(self.sink)(VenueAdapterEvent::Reports(std::mem::take(&mut reports)))
+                && !(client.sink)(VenueAdapterEvent::Reports(std::mem::take(&mut reports)))
             {
-                return;
+                return None;
             }
-            if tracked.complete() || self.stopping.load(Ordering::Acquire) {
-                return;
+            if tracked.complete() || client.stopping.load(Ordering::Acquire) {
+                return None;
             }
-            std::thread::sleep(delay);
-            if self.stopping.load(Ordering::Acquire) {
-                return;
+            // Fetch missing trades immediately once. No placement retry.
+            if initial && tracked.needs_trade_page() && !client.paused() {
+                return Some(Duration::ZERO);
             }
-            uncertain = self.poll(&mut tracked, &mut reports).is_err();
+            let wait = delay;
             delay = (delay * 2).min(Duration::from_secs(10));
-        }
+            Some(wait)
+        });
     }
 }
 
 pub struct BinanceTransport {
+    scheduler: crate::reconciliation::Scheduler,
     client: Arc<Client>,
     capability: String,
 }
@@ -887,6 +895,7 @@ impl BinanceTransport {
                     .build()
                     .map_err(|_| invalid("native socket readiness runtime"))?;
                 Http {
+                    standby: Default::default(),
                     target: wire::Target::Controlled(*address),
                     timeout: native.timing.timeout,
                     tls: Arc::new(tls),
@@ -915,7 +924,7 @@ impl BinanceTransport {
                 key,
                 secret,
                 recv_window: native.timing.recv_window_ms,
-                monitor_capacity: config.limits.max_open_orders,
+                monitor_capacity: crate::reconciliation::capacity(),
                 active_monitors: AtomicUsize::new(0),
                 stopping: AtomicBool::new(false),
                 pause_until: Mutex::new(Instant::now()),
@@ -934,7 +943,8 @@ impl BinanceTransport {
                 }
             }
         }
-        Ok(Arc::new(Self {client: Arc::new(client), capability}))
+        Ok(Arc::new(Self {client: Arc::new(client), capability,
+            scheduler: crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))? }))
     }
 
     fn load_trading_rules(client: &mut Client, config: &ServiceConfig) -> Result<()> {
@@ -1061,10 +1071,8 @@ impl BinanceTransport {
                 tracked.restore_identity(id)?;
             }
             tracked.unknown_reported = true;
-            let client = Arc::clone(&self.client);
-            std::thread::Builder::new().name("binance-recovery-observer".into())
-                .spawn(move || client.monitor(tracked, None, true))
-                .map_err(|_| invalid("cannot start read-only Binance recovery observation"))?;
+            let permit = self.client.reserve_monitor().map_err(|_| invalid("Binance recovery capacity exhausted"))?;
+            Client::schedule(&self.scheduler, permit, tracked, None, true);
         }
         Ok(())
     }
@@ -1159,20 +1167,12 @@ impl VenueTransport for BinanceTransport {
         if order.terms.close_position() {
             self.client.verify_close_anchor(&order).map_err(io::Error::other)?;
         }
-        let (start_monitor, pending_response) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("binance-order-reports".into())
-            .spawn(move || {
-                if let Ok(pending) = pending_response.recv() {
-                    permit.0.monitor(Tracker::new(order), pending, false);
-                }
-            })?;
         let mut started = false;
         let result = self.client.start(
             &spec,
             Some(&mut |syscall| {
                 let n = first(syscall)?;
-                started = n > 0;
+                started |= n > 0;
                 Ok(n)
             }),
         );
@@ -1181,9 +1181,7 @@ impl VenueTransport for BinanceTransport {
             Err(err) if started => (None, Err(err)),
             Err(err) => return Err(err),
         };
-        start_monitor
-            .send(pending)
-            .map_err(|_| io::Error::other("native reconciliation worker exited"))?;
+        Client::schedule(&self.scheduler, permit, Tracker::new(order), pending, false);
         write_outcome
     }
     fn capability(&self) -> String {

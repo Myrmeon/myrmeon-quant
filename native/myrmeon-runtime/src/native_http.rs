@@ -152,7 +152,48 @@ impl ProductionVenue {
     }
 }
 
+/// One unused TLS connection per controlled endpoint. No order, signature,
+/// account, credential or application data enters the handshake worker.
+pub(crate) struct Standby {
+    refill: std::sync::mpsc::SyncSender<()>,
+    ready: Arc<std::sync::Mutex<Option<Session>>>,
+}
+impl Standby {
+    fn start(http: &Http) -> Option<Self> {
+        if !matches!(http.target, Target::Controlled(_))
+            || std::env::var("MYRMEON_LOOPBACK_PRECONNECT").as_deref() != Ok("1") {
+            return None;
+        }
+        let (refill, rx) = std::sync::mpsc::sync_channel(1);
+        let ready = Arc::new(std::sync::Mutex::new(None));
+        let slot = ready.clone();
+        let (target, tls, timeout) = (http.target, http.tls.clone(), http.timeout);
+        std::thread::Builder::new().name("loopback-preconnect".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                if slot.lock().unwrap().is_some() { continue; }
+                if let Ok(session) = Http::handshake(target, tls.clone(), timeout) {
+                    *slot.lock().unwrap() = Some(session);
+                }
+            }
+        }).ok()?;
+        Some(Self { refill, ready })
+    }
+    fn take(&self) -> Option<Session> {
+        let session = self.ready.lock().unwrap().take();
+        let _ = self.refill.try_send(());
+        let s = session?;
+        s.socket.remaining().ok()?;
+        // Discard FIN, errors and unsolicited bytes. A later error after
+        // checkout never causes an automatic retry.
+        s.socket.stream.set_nonblocking(true).ok()?;
+        let peek = s.socket.stream.peek(&mut [0u8; 1]);
+        s.socket.stream.set_nonblocking(false).ok()?;
+        if matches!(peek, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock) { Some(s) } else { None }
+    }
+}
+
 pub(crate) struct Http {
+    pub standby: std::sync::OnceLock<Option<Standby>>,
     pub target: Target,
     pub tls: Arc<ClientConfig>,
     pub runtime: tokio::runtime::Runtime,
@@ -227,25 +268,34 @@ impl Http {
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
-            target, tls: Arc::new(tls),
+            standby: Default::default(), target, tls: Arc::new(tls),
             runtime: tokio::runtime::Builder::new_multi_thread().worker_threads(1)
                 .enable_all().build()?,
             timeout,
         })
     }
 
-    pub fn connect(&self) -> io::Result<Session> {
-        let deadline = Instant::now() + self.timeout;
-        let (stream, name) = self.target.connect(self.timeout)?;
+    fn handshake(target: Target, tls_config: Arc<ClientConfig>, timeout: Duration) -> io::Result<Session> {
+        let deadline = Instant::now() + timeout;
+        let (stream, name) = target.connect(timeout)?;
         stream.set_nodelay(true)?;
         let mut socket = TimedSocket { stream, deadline };
         let mut tls =
-            ClientConnection::new(self.tls.clone(), ServerName::try_from(name).map_err(io::Error::other)?)
+            ClientConnection::new(tls_config, ServerName::try_from(name).map_err(io::Error::other)?)
                 .map_err(io::Error::other)?;
         while tls.is_handshaking() || tls.wants_write() {
             tls.complete_io(&mut socket)?;
         }
         Ok(Session { tls, socket })
+    }
+
+    pub fn connect(&self) -> io::Result<Session> {
+        Self::handshake(self.target, self.tls.clone(), self.timeout)
+    }
+    pub(crate) fn connect_order(&self) -> io::Result<Session> {
+        if let Some(session) = self.standby.get_or_init(|| Standby::start(self))
+            .as_ref().and_then(Standby::take) { return Ok(session); }
+        self.connect()
     }
 
     pub fn send(
@@ -322,7 +372,8 @@ impl Http {
         if ciphertext.is_empty() {
             return Err(invalid("no TLS application record"));
         }
-        let deadline = Instant::now() + self.timeout;
+        let deadline = session.socket.deadline;
+        session.socket.remaining()?;
         session.socket.stream.set_nonblocking(true)?;
         let io = {
             let _enter = self.runtime.enter();

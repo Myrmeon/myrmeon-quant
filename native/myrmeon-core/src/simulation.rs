@@ -6,13 +6,41 @@
 
 use crate::error::{EconError, Result};
 use crate::event::{Level, SpotFeePolicy, VenueReport, VenueReportKind};
-use crate::fixed::{Bps, Cash, Price, Qty};
+use crate::fixed::{Bps, Cash, Price, Qty, SCALE};
 use crate::ids::{
     AccountId, AssetId, ClientOrderId, InstrumentId, LogicalOrderId, Product, Side, StrategyId,
     VenueId,
 };
 use crate::ledger::{AssetLedger, DomainLedger};
 use crate::time::LogicalTime;
+
+/// Shared simulation model. Native fills always retain their reported fees.
+pub fn prediction_taker_fee(qty: Qty, price: Price, rate: Bps) -> Result<Cash> {
+    let price = i128::from(price.raw());
+    if !(0..=SCALE).contains(&price) {
+        return Err(EconError::InvalidInput("invalid prediction execution price".into()));
+    }
+    // shares * rate * price * (1 - price), rounded once to five decimal places.
+    let quantum = SCALE / 100_000;
+    let divisor = SCALE * SCALE * 10_000 * quantum;
+    let numerator = i128::from(qty.raw())
+        .checked_mul(price * (SCALE - price) * i128::from(rate.raw()))
+        .and_then(|value| value.checked_add(divisor / 2))
+        .ok_or_else(|| EconError::InvalidInput("prediction fee overflow".into()))?;
+    Ok(Cash::from_raw(numerator / divisor * quantum))
+}
+
+#[cfg(test)]
+#[test]
+fn prediction_taker_fee_rounds_once_and_is_symmetric() {
+    let qty = Qty::parse("5").unwrap();
+    let rate = Bps::new(500).unwrap();
+    for price in ["0.49", "0.51"] {
+        assert_eq!(prediction_taker_fee(qty, Price::parse(price).unwrap(), rate).unwrap(),
+            Cash::parse("0.06248").unwrap());
+    }
+    assert_eq!(prediction_taker_fee(qty, Price::parse("1").unwrap(), rate).unwrap(), Cash::ZERO);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeeSchedule {
@@ -436,6 +464,12 @@ impl SimVenueState {
 
     pub fn submit_funded(&mut self,client_order_id:&ClientOrderId,side:Side,limit:Price,qty:Qty,
         budget:Option<crate::event::BuyBudget>,at:LogicalTime)->Result<Vec<VenueReport>> {
+        self.submit_for_product(Product::Spot, client_order_id, side, limit, qty, budget, at)
+    }
+
+    pub fn submit_for_product(&mut self, product: Product, client_order_id: &ClientOrderId,
+        side: Side, limit: Price, qty: Qty, budget: Option<crate::event::BuyBudget>,
+        at: LogicalTime) -> Result<Vec<VenueReport>> {
         if self.seen_client_orders.contains_key(client_order_id.as_str()) {
             return Err(EconError::DuplicateConflict {
                 key: format!("client order {}", client_order_id.as_str()),
@@ -443,6 +477,8 @@ impl SimVenueState {
         }
         let book=self.markets.entry(self.instrument.clone()).or_default();
         let mut outcome=match budget {
+            Some(b) if side == Side::Buy && qty.is_zero() && product == Product::PredictionClaim =>
+                book.quote_budget_inner(limit, b, &self.fees, Some(prediction_taker_fee))?,
             Some(b) if side==Side::Buy && qty.is_zero()=>book.quote_budget(limit,b,&self.fees)?,
             Some(_)=>return Err(EconError::InvalidInput("invalid cash order terms".into())),
             None=>book.quote_ioc(side,limit,qty,&self.fees)?,
@@ -456,7 +492,11 @@ impl SimVenueState {
         let mut quote_balance = self.ledger.unallocated(&self.quote);
         let mut executable = 0;
         for fill in &mut outcome.fills {
-            fill.fee = fill.fee_in(&self.fee_policy, self.fees.taker_bps)?;
+            fill.fee = if product == Product::PredictionClaim {
+                prediction_taker_fee(fill.qty, fill.price, self.fees.taker_bps)?
+            } else {
+                fill.fee_in(&self.fee_policy, self.fees.taker_bps)?
+            };
             match self.balances_after_fill(&self.base, side, fill, &fee_asset, base_balance, quote_balance) {
                 Ok((base, quote)) => {
                     base_balance = base;

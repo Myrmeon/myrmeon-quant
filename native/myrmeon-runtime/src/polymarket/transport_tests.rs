@@ -408,6 +408,7 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
 
     let (reports, observed) = mpsc::channel();
     let new_transport = || Transport {
+        scheduler: crate::reconciliation::Scheduler::new().unwrap(),
         addr: clob_addr.to_string(),
         capability: "loopback".into(),
         client: Arc::new(Client {

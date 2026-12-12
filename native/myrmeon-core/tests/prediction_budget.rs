@@ -284,8 +284,28 @@ fn live_spot_defers_full_until_native_quote_and_replays_exact_balance() {
     f.core.install_transport_fact(&started, &f.logical, &f.mono).unwrap();
     let mut full = fill_report(&f, &order, K::Filled, "1", "99", "0.01", "5", "BTCUSDT");
     full.provenance = "binance:spot-full:order-transact-time".into();
-    assert!(f.core.apply_report(&full, &f.logical, &f.mono).is_err());
+    use myrmeon_core::core::ReportOutcome;
+    for _ in 0..2 {
+        let result = f.core.apply_report(&full, &f.logical, &f.mono);
+        assert!(result.is_err());
+        assert_eq!(f.core.report_outcome(&full, result).unwrap(), ReportOutcome::AwaitingSpotQuote);
+    }
+    let mut invalid = full.clone();
+    invalid.account = myrmeon_core::ids::AccountId::new("wrong-account").unwrap();
+    let result = f.core.apply_report(&invalid, &f.logical, &f.mono);
+    assert!(f.core.report_outcome(&invalid, result).is_err());
+    assert_eq!(f.core.order(&order.logical_order_id).unwrap().fills.len(), 0);
     assert!(f.core.has_unresolved_settlement());
+    let next = |slot| {
+        let mut p = make_proposal(&f, &f.strategy, slot, Side::Buy, "100", "0.1", Product::Spot, "BTCUSDT");
+        p.trigger_key.mode = Mode::Live;
+        p.decision_key.trigger_digest = p.trigger_key.digest();
+        p
+    };
+    let (during, after) = (next(1), next(2));
+    let blocked = f.core.admit_decision(&during, &f.logical, &f.mono, None).unwrap();
+    assert_eq!(blocked.disposition().to_json().str_field("code").unwrap(), "FILL_RECONCILIATION_REQUIRED");
+    assert!(blocked.submission_refs().is_empty());
     let mut trade = full.clone();
     trade.gross_quote = Some(cash("98.99999999"));
     trade.provenance = "binance:myTrades:trade-time".into();
@@ -296,8 +316,11 @@ fn live_spot_defers_full_until_native_quote_and_replays_exact_balance() {
     let record = f.core.order(&order.logical_order_id).unwrap();
     assert_eq!(record.fills.len(), 1);
     assert_eq!(record.fills[0].trade_occurrence_ns, Some(trade.time.ticks_ns));
+    assert!(!f.core.has_unresolved_settlement());
     assert_eq!(record.fees, cash("0.01"));
     assert_eq!(f.core.ledger().strategy(&f.strategy).unwrap().assets.balance(&asset("USDT")).free, cash("20.99000001"));
+    let admitted = f.core.admit_decision(&after, &f.logical, &f.mono, None).unwrap();
+    assert_eq!(admitted.submission_refs().len(), 1, "{:?}", admitted.disposition());
     let mut restored = EconomicCore::from_state_json(&opening).unwrap();
     restored.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(restored.semantic_digest(), f.core.semantic_digest());

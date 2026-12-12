@@ -99,6 +99,18 @@ impl EconomicCore {
     pub fn pending_fill_count(&self) -> usize {
         self.pending_fills.len()
     }
+    /// Only the in-memory correction batch produced after durable replay.
+    pub fn correction_owners(&self) -> impl Iterator<Item = Option<&StrategyId>> {
+        self.outbox
+            .iter()
+            .filter(|e| e.event_type == DomainEventType::FillApplied)
+            .map(|e| {
+                e.order_ref
+                    .as_ref()
+                    .and_then(|id| self.order(id))
+                    .map(|o| &o.strategy)
+            })
+    }
     pub fn pnl_cut(&self) -> u64 {
         self.risk_records.as_ref().map_or(0, |r| r.pnl_cut)
     }

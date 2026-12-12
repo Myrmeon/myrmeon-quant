@@ -2,7 +2,7 @@
 //! Chain reads and transaction submission run outside the Service event loop.
 use super::*;
 use crate::polymarket::{
-    market_outcomes, redemption_tx::{Approval, Delivery, GasPolicy, Recovery, Sender},
+    market_outcomes, redemption_tx::{Approval, BroadcastError, Delivery, GasPolicy, Recovery, Sender},
     transport::Transport, MarketVersion, OutcomeAsset,
 };
 use alloy_primitives::{Address, B256};
@@ -34,6 +34,7 @@ impl Plan {
 enum Observation {
     Resolution(Json),
     Delivery(Delivery),
+    ProvenUnsent(u64,u64),
     Receipt(Json),
     Waiting,
 }
@@ -192,6 +193,13 @@ impl ManagedRedemption {
                         self.local_receipt = Some(observed);
                     }
                 }
+                Observation::ProvenUnsent(end, generation) => {
+                    // Never refresh the original authority. A stale generation
+                    // cannot acquire the replacement contract's send right.
+                    self.ready_to_send = Some((end, generation));
+                    runtime.protection.unbroadcast = Some(self.plan.id());
+                    return Ok(());
+                }
                 Observation::Delivery(delivery) => {
                     let state = match delivery {
                         Delivery::Acknowledged(_) => "POLYGON_HASH_ACKNOWLEDGED",
@@ -222,8 +230,12 @@ impl ManagedRedemption {
             let deadline = runtime.authority.now().ticks_ns.saturating_add(10_000_000_000);
             let mut first = runtime.gateway.redemption_write_fence(&self.owners, generation, deadline)
                 .map_err(|_| invalid_redemption("sending authority is closed"))?;
-            self.launch(move || plan.sender.as_ref().expect("controlled sender")
-                .broadcast(&plan.approval(), &mut first).map(Observation::Delivery))?;
+            self.launch(move || match plan.sender.as_ref().expect("controlled sender")
+                .broadcast(&plan.approval(), &mut first) {
+                Ok(result) => Ok(Observation::Delivery(result)),
+                Err(BroadcastError::ProvenUnsent) => Ok(Observation::ProvenUnsent(end,generation)),
+                Err(BroadcastError::Unverified(error)) => Err(error),
+            })?;
             self.ready_to_send = None;
             runtime.protection.unbroadcast = None;
         } else if runtime.core().pending_prediction_redemption(plan.id()) {

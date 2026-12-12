@@ -234,7 +234,7 @@ fn controlled_polygon_submission_is_fenced_and_recovers_exact_bytes_once() {
     chain.wrong_chain.store(false, Ordering::SeqCst);
     let mut denied =
         |_: &mut dyn FnMut() -> io::Result<usize>| Err(io::ErrorKind::PermissionDenied.into());
-    assert!(first_session.broadcast(&approval, &mut denied).is_err());
+    assert_eq!(first_session.broadcast(&approval, &mut denied), Err(super::BroadcastError::ProvenUnsent));
     assert_eq!(
         first_session.recover(&approval),
         Ok(Recovery::NoPreparedIdentity)

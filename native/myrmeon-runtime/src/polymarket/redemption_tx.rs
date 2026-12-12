@@ -89,6 +89,16 @@ pub(crate) enum Delivery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BroadcastError {
+    // Available only under the nonce lock after preparation rollback succeeded.
+    ProvenUnsent,
+    Unverified(myrmeon_core::error::EconError),
+}
+impl From<myrmeon_core::error::EconError> for BroadcastError {
+    fn from(error: myrmeon_core::error::EconError) -> Self { Self::Unverified(error) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Recovery {
     NoPreparedIdentity,
     Unobserved(Identity),
@@ -163,7 +173,7 @@ impl Sender {
         &self,
         approval: &Approval<'_>,
         first: &mut FirstWrite<'_>,
-    ) -> Result<Delivery> {
+    ) -> std::result::Result<Delivery, BroadcastError> {
         let binding = self.binding(approval)?;
         let intent = approval.intent.hex();
         let _lease = self.lock()?;
@@ -184,7 +194,7 @@ impl Sender {
             if identity(row)?.nonce >= nonce {
                 return Err(invalid(
                     "an earlier prepared redemption still owns this wallet nonce",
-                ));
+                ).into());
             }
         }
         let raw = sign(&self.signer, nonce, &call, approval.gas)?;
@@ -213,9 +223,7 @@ impl Sender {
         if !wrote {
             // The lock still covers this nonce, and the native writer observed zero bytes.
             self.save(&records)?;
-            return Err(invalid(
-                "redemption write was stopped before the first byte",
-            ));
+            return Err(BroadcastError::ProvenUnsent);
         }
         let reply = delivery.ok().and_then(|pending| rpc_result(pending).ok());
         if reply

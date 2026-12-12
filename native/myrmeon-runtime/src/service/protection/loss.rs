@@ -101,50 +101,37 @@ struct Reading {
     breach: Option<&'static str>,
 }
 impl State {
-    fn movements(&mut self, rt: &Runtime, cache: &Inventory, ttl: i64) -> Result<Cash> {
+    fn movements(&mut self, rt: &Runtime) -> Result<Cash> {
         let mut flow = Cash::ZERO;
         for (asset, &(qty, count, at)) in rt.core().transfer_cuts() {
-            if asset == &rt.core().config().quote {
-                continue;
-            }
-            let (prior, n, last, mut net) = self.movements.get(asset).copied().unwrap_or_default();
-            if n != count {
+            let (prior, n, last, net) = self.movements.get(asset).copied().unwrap_or_default();
+            if (qty, count, at) != (prior, n, last) {
+                // A witness may include several old flows. A current bid and
+                // a cumulative amount cannot prove the NAV at any of them.
                 if self.basis.is_some() {
-                    if n.checked_add(1) != Some(count) || at <= last {
-                        return Err(invalid());
-                    }
-                    let book = cache
-                        .symbols
-                        .get(asset)
-                        .and_then(|id| rt.execution_books.get(id))
-                        .ok_or_else(invalid)?;
-                    let cut = &book.cut_ref;
-                    if !protocol::execution_cut_visible_at(
-                        cut,
-                        &LogicalTime::new(rt.timeline.clone(), at),
-                    ) || at.saturating_sub(cut.available_at_ns) > ttl
-                    {
-                        return Err(invalid());
-                    }
-                    let price = book
-                        .bids
-                        .first()
-                        .filter(|b| b.price.is_positive())
-                        .ok_or_else(invalid)?
-                        .price;
-                    let delta = qty.checked_sub(prior)?;
-                    let value = price.mul_qty_floor(delta.abs()?.to_qty()?)?;
-                    net = if delta.is_negative() {
-                        net.checked_sub(value)?
-                    } else {
-                        net.checked_add(value)?
-                    };
+                    return Err(invalid());
                 }
-                Arc::make_mut(&mut self.movements).insert(asset.clone(), (qty, count, at, net));
+                Arc::make_mut(&mut self.movements)
+                    .insert(asset.clone(), (qty, count, at, Cash::ZERO));
             }
             flow = flow.checked_add(net)?;
         }
         Ok(flow)
+    }
+    fn attest_units(&mut self, req: &Json, flow: Cash) -> Result<()> {
+        let b = self.basis.as_mut().ok_or_else(invalid)?;
+        let units = cash(req, "adjusted_units")?;
+        let peak = cash(req, "high_water")?;
+        if !units.is_positive() || peak < b.peak {
+            return Err(invalid());
+        }
+        if req.get("day_open").is_none() {
+            b.day_open = b.day_open.checked_add(flow.checked_sub(b.flow)?)?;
+        }
+        b.flow = flow;
+        b.units = units;
+        b.peak = peak;
+        Ok(())
     }
     // The operator supplies a reconciliation of the unpriced movement delta.
     // Bind it to the exact cumulative cut, never replace the historical total.
@@ -436,8 +423,6 @@ impl Exposure {
                 self.cash = self.cash.checked_add(a.retained_profit)?;
                 self.flow = a.principal;
             }
-        } else {
-            self.flow = core.external_transfers(quote);
         }
         for (asset, q) in all {
             if asset == quote || q.is_zero() {
@@ -624,6 +609,7 @@ pub(super) struct Limits {
     ttl: i64,
     next: i64,
     dirty: bool,
+    marks_changed: Vec<(Option<StrategyId>, bool, Option<i64>)>,
     last_durable: u64,
     on_symbol: BTreeMap<InstrumentId, BTreeSet<String>>,
 }
@@ -695,7 +681,7 @@ impl Limits {
                 .is_ok();
             if b.owner.is_none() {
                 let previous = b.state.movements.clone();
-                if let Ok(flow) = b.state.movements(rt, &self.cache, self.ttl) {
+                if let Ok(flow) = b.state.movements(rt) {
                     b.exposure.flow = b.exposure.flow.checked_add(flow)?;
                     b.movement_changed |= previous != b.state.movements;
                 } else {
@@ -860,10 +846,34 @@ pub(super) fn init(rt: &mut Runtime, p: &mut Protection) -> Result<()> {
         .map(|v| v.as_str().map(str::to_owned))
         .collect::<Option<BTreeSet<_>>>()
         .ok_or_else(invalid)?;
+    let mut corrections = BTreeSet::new();
+    let mut unscoped = false;
+    let mut count = 0;
+    for strategy in rt.core().correction_owners() {
+        count += 1;
+        corrections.insert(GLOBAL.to_owned());
+        if let Some(s) = strategy {
+            corrections.insert(format!("strategy:{}", s.as_str()));
+        } else {
+            unscoped = true;
+        }
+    }
+    if rt
+        .restore
+        .diagnostics
+        .as_ref()
+        .and_then(|v| v.int_field("installed_fills").ok())
+        .unwrap_or(0)
+        > count
+    {
+        unscoped = true;
+    }
     let assessed = revision(rt, "valuation-complete");
     for (scope, b) in &mut limits.books {
         if b.recover_missing_cut(cut, assessed)
-            || b.require_mark_review(uncovered.contains(scope.as_str()))
+            || b.require_mark_review(
+                unscoped || corrections.contains(scope) || uncovered.contains(scope.as_str()),
+            )
         {
             b.sequence = post(
                 rt,
@@ -1011,6 +1021,7 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
     if let Some(id) = affected {
         let durable = rt.journal.durable_prefix();
         let now = rt.authority.now().ticks_ns;
+        l.marks_changed.clear();
         for k in l.on_symbol.get(id).into_iter().flatten() {
             let b = &l.books[k];
             let owner = b.owner.as_ref();
@@ -1024,9 +1035,10 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
             };
             if prior != (hold, until) {
                 p.fence.set_mark(owner, hold, until, now);
-                rt.gateway.set_mark_fence(owner, hold, until);
+                l.marks_changed.push((owner.cloned(), hold, until));
             }
         }
+        rt.gateway.set_mark_fences(&l.marks_changed);
     } else {
         l.apply(&mut p.fence, rt);
     }
@@ -1188,7 +1200,6 @@ fn control(
                     Json::array(
                         rt.core()
                             .transfer_cuts()
-                            .filter(|(id, _)| *id != &rt.core().config().quote)
                             .map(|(id, (qty, n, t))| {
                                 Json::object()
                                     .set("asset", Json::str(id.as_str()))
@@ -1346,15 +1357,20 @@ fn control(
                         }
                         for row in rows {
                             let id = AssetId::new(row.str_field("asset")?)?;
-                            if id == rt.core().config().quote {
-                                return Err(invalid());
-                            }
                             let actual = rt
                                 .core()
                                 .transfer_cuts()
                                 .find(|(a, _)| *a == &id)
                                 .ok_or_else(invalid)?
                                 .1;
+                            if id == rt.core().config().quote
+                                && cash(row, "value_delta")?
+                                    != actual.0.checked_sub(
+                                        state.movements.get(&id).copied().unwrap_or_default().0,
+                                    )?
+                            {
+                                return Err(invalid());
+                            }
                             state.attest_flow(row, *actual)?;
                             changed = true;
                         }
@@ -1421,16 +1437,19 @@ fn control(
                 b.exposure.reprice(&id, now, p.limits.ttl, rt)?;
             }
             if b.owner.is_none() {
-                b.exposure.flow =
-                    b.exposure
-                        .flow
-                        .checked_add(b.state.movements(rt, &cache, p.limits.ttl)?)?;
+                b.exposure.flow = b.exposure.flow.checked_add(b.state.movements(rt)?)?;
             }
             if let Some(prior) = p.limits.books.get(scope) {
                 b.latest = prior.latest;
                 b.last_seen = prior.last_seen;
             }
-            if action == "RISK_VERIFY_BASIS" && req.get("day_open").is_some() {
+            if action == "RISK_VERIFY_BASIS"
+                && req
+                    .config_array("transfers")?
+                    .is_some_and(|v| !v.is_empty())
+            {
+                b.state.attest_units(req, b.exposure.flow)?;
+            } else if action == "RISK_VERIFY_BASIS" && req.get("day_open").is_some() {
                 let base = b.state.basis.as_mut().ok_or_else(invalid)?;
                 // day_open is today's flow-adjusted opening value. observe()
                 // will still adjust total units for all intervening flows.
@@ -1624,6 +1643,28 @@ mod second_review {
             Some("INCOMPLETE_RISK_PREFIX")
         );
         assert!(book.blocked(999));
+    }
+    #[test]
+    fn delayed_withdrawal_needs_historical_units_before_repricing() {
+        let mut state = State::default();
+        state.policy.set("drawdown_bps", "1500", false).unwrap();
+        let n = |v| Cash::parse(v).unwrap();
+        state.observe(n("10000"), Cash::ZERO, 1).unwrap();
+        let req = Json::object().set("adjusted_units", Json::str("5000"));
+        assert!(state.attest_units(&req, n("-5000")).is_err());
+        assert!(state
+            .attest_units(
+                &req.clone().set("high_water", Json::str("0.95")),
+                n("-5000")
+            )
+            .is_err());
+        state
+            .attest_units(&req.set("high_water", Json::str("1")), n("-5000"))
+            .unwrap();
+        let view = state.observe(n("4000"), n("-5000"), 2).unwrap();
+        assert_eq!(view.daily, n("1000"));
+        assert_eq!(view.drawdown, 2000);
+        assert_eq!(state.latched.as_deref(), Some("DRAWDOWN"));
     }
     #[test]
     fn mark_updates_are_scoped_and_cannot_revive_expired_requests() {

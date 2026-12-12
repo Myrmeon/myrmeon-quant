@@ -1779,14 +1779,19 @@ impl GatewayWriter {
     }
 
     // Price-only changes update the affected gate without cloning the lane.
-    pub(crate) fn set_mark_fence(&self, owner:Option<&StrategyId>,hold:bool,until:Option<i64>){
+    pub(crate) fn set_mark_fences(&self, changes:&[(Option<StrategyId>,bool,Option<i64>)]){
+        if changes.is_empty(){return;}
+        // One price cut must be indivisible at the write fence, even if
+        // several independently authorized strategies hold the instrument.
         let mut state=self.lock_gate();
         let now=self.clock.now().ticks_ns;
-        if state.risk.get_or_insert_with(Default::default).set_mark(owner,hold,until,now) {
-            if let Some(id)=owner {
-                let epoch=state.risk_strategy_epoch.entry(id.clone()).or_default();
-                *epoch=epoch.saturating_add(1);
-            } else {state.risk_epoch=state.risk_epoch.saturating_add(1);}
+        for (owner,hold,until) in changes {
+            if state.risk.get_or_insert_with(Default::default).set_mark(owner.as_ref(),*hold,*until,now) {
+                if let Some(id)=owner {
+                    let epoch=state.risk_strategy_epoch.entry(id.clone()).or_default();
+                    *epoch=epoch.saturating_add(1);
+                } else {state.risk_epoch=state.risk_epoch.saturating_add(1);}
+            }
         }
     }
 

@@ -1782,7 +1782,15 @@ impl GatewayWriter {
     pub(crate) fn set_risk_fence(&self,next:crate::account_watch::Fence){
         let mut state=self.lock_gate();
         let old=state.risk.take().unwrap_or_default();
-        if old.loss!=next.loss || old.conflict!=next.conflict ||
+        let now=self.clock.now().ticks_ns;
+        for (id,expiry) in &old.strategy_expiry{
+            if now>=*expiry && next.strategy_expiry.get(id)!=Some(expiry){
+                let epoch=state.risk_strategy_epoch.entry(id.clone()).or_default();
+                *epoch=epoch.saturating_add(1);
+            }
+        }
+        if old.mark_until.is_some_and(|deadline|now>=deadline) && next.mark_until!=old.mark_until ||
+          old.loss!=next.loss || old.conflict!=next.conflict ||
           old.valid_until.is_some_and(|deadline|self.clock.now().ticks_ns>=deadline) && next.valid_until!=old.valid_until {
             state.risk_epoch=state.risk_epoch.saturating_add(1);
         }

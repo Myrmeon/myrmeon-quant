@@ -72,7 +72,11 @@ def capital_activation(kind):
     return schema(properties, properties)
 
 
-CAPITAL_ACTIONS = {"capital_allocate": "ALLOCATE", "capital_split": "SPLIT", "capital_top_up": "ADD_PRINCIPAL",
+RISK_TARGET = {**CAPITAL_GRANT, "strategy_id": ID}
+RISK_SELECT = {**RISK_TARGET, "command_id": ID, "reason":{"type":"string","minLength":1,"maxLength":512},
+               "expected_revision": INT, "delegation_revision": POSITIVE_INT,
+               "metric":{"enum":["daily_loss","drawdown_bps"]}, "value":CAPITAL_AMOUNT}
+CAPITAL_ACTIONS = {"risk_select":"RISK_SELECT", "risk_status":"RISK_STATUS", "capital_allocate": "ALLOCATE", "capital_split": "SPLIT", "capital_top_up": "ADD_PRINCIPAL",
                    "capital_set_profit_policy": "SET_PROFIT_POLICY",
                    "capital_settle_profit": "SETTLE_PROFIT", "capital_activate_contract": "ACTIVATE_CONTRACT",
                    "capital_preflight_contract": "PREFLIGHT", "capital_status": "STATUS"}
@@ -92,6 +96,8 @@ SCHEMAS = {
         "start_ns": INT, "end_ns": INT, "lookback_ns": {**INT, "minimum":1}, "after_raw_seq": INT,
         "limit": LIMIT, "max_bytes": {"type":"integer", "minimum":1, "maximum":8388608}}, ("key",)),
     "submit_single_contract": {"type": "object", "oneOf": [schema(PREPARED_SINGLE, PREPARED_SINGLE), capital_activation("SINGLE_EXECUTION")]},
+    "risk_select":schema(RISK_SELECT,RISK_SELECT),
+    "risk_status":schema(RISK_TARGET,RISK_TARGET),
     "capital_status": schema({**CAPITAL_GRANT, "execution_id": ID}, CAPITAL_GRANT),
     "capital_allocate": schema({**CAPITAL_COMMAND, **CAPITAL_SPLIT_ITEM, "task_id": ID},
                                (*CAPITAL_COMMAND, *CAPITAL_SPLIT_ITEM, "task_id")),
@@ -130,6 +136,7 @@ SCOPES = {
     "list_datasets": ("data",), "get_dataset_quality": ("data",), "read_market_history": ("data",), "get_market_snapshot": ("data",),
     "list_market_captures": ("data",), "read_market_capture": ("data",), "read_recent_market": ("data",),
     "submit_single_contract": ("execute_once",),
+    "risk_select":("risk_select",), "risk_status":("risk_select",),
     "capital_status": ("capital_use",), "capital_allocate": ("capital_manage",), "capital_split": ("capital_manage",),
     "capital_top_up": ("capital_manage",), "capital_settle_profit": ("capital_manage",), "capital_set_profit_policy": ("capital_manage",),
     "capital_preflight_contract": ("capital_use",), "capital_activate_contract": ("capital_use",),
@@ -150,6 +157,8 @@ DESCRIPTIONS = {
     "read_market_capture": "Read a bounded preview from a finalized, verified Reader archive. Filter by channel and inclusive venue occurrence times. For a running capture this does not supply recent history.",
     "read_recent_market": "Read a bounded live Raw window by local event availability time for a capture found with list_market_captures. Inspect freshness, actual time coverage, feed gaps and truncation. Use a fixed window and next_after_raw_seq for paging.",
     "submit_single_contract": "Submit a native single-execution contract. For a capital-managed contract, pass the exact arguments returned by capital_preflight_contract and use your capital_use scope. For a prepared standalone contract, pass the execution ID and two exact digests with execute_once scope. Reuse the same inputs on retry. Verify venue outcomes separately.",
+    "risk_select":"[OPERATIONS] Select or tighten a delegated strategy threshold. Use the current revisions from risk_status. Requires independent risk_select authority. Cannot disable or unlock.",
+    "risk_status":"[OPERATIONS] Read only the authorized strategy protection, valuation and revisions. Requires risk_select.",
     "capital_status": "Read the authorized task, allocation and account-liability status. Supply execution_id for a scoped single execution and receipt. Requires capital_use or capital_manage.",
     "capital_allocate": "Assign unspent authorized principal to a named, independent task and strategy allocation. Requires capital_manage.",
     "capital_split": "Divide an eligible existing allocation into strategy allocations for the same task. The native Service checks each limit. Requires capital_manage.",

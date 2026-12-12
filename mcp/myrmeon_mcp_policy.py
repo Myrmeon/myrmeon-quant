@@ -30,8 +30,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCOPES = ("research", "data", "deploy", "capital", "control", "execute_once", "capital_use", "capital_manage")
-CAPITAL_SCOPES = frozenset({"capital_use", "capital_manage"})
+SCOPES = ("research", "data", "deploy", "capital", "control", "execute_once", "capital_use", "capital_manage", "risk_select")
+CAPITAL_SCOPES = frozenset({"capital_use", "capital_manage", "risk_select"})
 
 GRANT_SCHEMA = "myrmeon-mcp-grants/1"
 APPROVAL_SCHEMA = "myrmeon-mcp-approvals/1"

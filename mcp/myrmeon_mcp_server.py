@@ -2670,6 +2670,8 @@ def _capital_tool(instance, name, arguments):
         capability = read_json(capability_path) if capability_path else None
         if capability is None or capability["schema"] != "myrmeon-capital-capability/1" or capability["principal"] != PRINCIPAL:
             raise ValueError("missing scoped capital capability")
+        if name in {"risk_status", "risk_select"} and capability.get("risk_select") is not True:
+            raise BridgeError("RISK_AUTHORITY_REQUIRED", "Use an operator-issued risk_select capability")
         lane, task = capability["timeline"], capability["task_id"]
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise BridgeError("CAPITAL_CAPABILITY_REQUIRED", "Connect the private operator-issued task capability") from error
@@ -2684,6 +2686,8 @@ def _capital_tool(instance, name, arguments):
         instance.grants.authorize(("capital_manage",), capital_grant=trusted_context)
     action = "ACTIVATE_CONTRACT" if name == "submit_single_contract" else product.CAPITAL_ACTIONS[name]
     request = {**arguments, "action": action}
+    if name in {"risk_select", "risk_status"}:
+        request["scope"] = "strategy:" + request.pop("strategy_id")
     activation = None
     if action == "PREFLIGHT":
         kind = arguments["kind"]
@@ -2793,7 +2797,7 @@ def _dispatch(instance, name, arguments):
         capital_grants = []
         try:
             grant = instance._authorize(name)
-            if {"capital_use", "capital_manage"}.intersection(grant["granted_scopes"]):
+            if {"capital_use", "capital_manage", "risk_select"}.intersection(grant["granted_scopes"]):
                 capital_grants = instance.grants.capital_grants()
         except PolicyError as error:
             if not instance.local_workbench or error.code not in ("PERMISSION_DENIED", "GRANTS_STORE_MISSING"):

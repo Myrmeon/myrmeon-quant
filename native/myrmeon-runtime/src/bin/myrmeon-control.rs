@@ -63,6 +63,13 @@ fn run() -> Result<Json> {
     let scope = ScopeId::new(&config.scope)?;
     let message = match action {
         "status" => return control_client::status(&config, &boot),
+        "risk" => {
+            let path=Path::new(get("--request").ok_or(EconError::Unsupported("missing risk --request"))?);
+            if std::fs::metadata(path).map_err(|e|EconError::InvalidInput(e.to_string()))?.len()>8192{return Err(EconError::Unsupported("risk command too large"));}
+            let request=jsonutil::load(path)?;
+            if !request.str_field("action")?.starts_with("RISK_"){return Err(EconError::Unsupported("risk operation required"));}
+            return control_client::capital(&config,&boot,"local-operator",&request);
+        }
         "capital" => {
             let principal = get("--principal").ok_or(EconError::Unsupported("missing --principal"))?;
             let request = get("--request").ok_or(EconError::Unsupported("missing --request"))?;

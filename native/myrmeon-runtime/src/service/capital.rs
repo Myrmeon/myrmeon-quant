@@ -329,10 +329,6 @@ fn verified_binding(
 }
 
 pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
-    if rt.capital_owner.is_none() {
-        send_error(rt, sid, invalid("CAPITAL_MANAGEMENT_UNAVAILABLE"));
-        return true;
-    }
     let capability = rt
         .sessions
         .get(&sid)
@@ -369,6 +365,18 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         return true;
     };
     let action = raw.str_field("action");
+    if action.as_ref().is_ok_and(|s|s.starts_with("RISK_")){
+        let reply=super::protection::loss::command(rt,principal,capability.as_ref(),raw)
+            .unwrap_or_else(|err|result("BLOCKED").set("code",Json::str("RISK_CONTROL_REFUSED")).set("reason",Json::str(err.to_string())));
+        return send_to_id(&rt.sessions,sid,&reply);
+    }
+    if capability.as_ref().is_some_and(|cap|!cap.use_contracts&&!cap.manage){
+        send_error(rt,sid,invalid("RISK_ONLY_CAPABILITY"));return true;
+    }
+    if rt.capital_owner.is_none() {
+        send_error(rt, sid, invalid("CAPITAL_MANAGEMENT_UNAVAILABLE"));
+        return true;
+    }
     if action == Ok("STATUS") {
         let reply = query(rt, principal, raw, capability.as_ref());
         return send_to_id(&rt.sessions, sid, &reply);
@@ -554,7 +562,7 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
     Ok(())
 }
 
-fn scoped_allocation(rt: &Runtime, cap: &Capability, id: &str) -> bool {
+pub(super) fn scoped_allocation(rt: &Runtime, cap: &Capability, id: &str) -> bool {
     cap.permits_allocation(id)
         && rt.core().capital().allocation(id).is_some_and(|book| {
             book.task_id == cap.task_id

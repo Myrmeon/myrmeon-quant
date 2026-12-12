@@ -4836,6 +4836,7 @@ fn flush_core_events(runtime: &mut Runtime) {
     // unsupported: multi-stream JournalOutbox wiring is explicitly out of scope here.
     for batch in runtime.domains.drain_events() {
         if batch.risk_domain == runtime.risk_domain {
+            protection::loss::financial(runtime,&batch.events);
             sync_journal(runtime, batch.events);
         } else {
             runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
@@ -4846,6 +4847,12 @@ fn flush_core_events(runtime: &mut Runtime) {
                     .set("events", Json::int(batch.events.len() as i64)),
             );
             runtime.journal_deferred.push(batch.events);
+        }
+    }
+    if runtime.core().pending_event_count()>0 {
+        for batch in runtime.domains.drain_events(){
+            assert_eq!(batch.risk_domain,runtime.risk_domain);
+            sync_journal(runtime,batch.events);
         }
     }
 }
@@ -7095,11 +7102,13 @@ fn handle_market_event(runtime: &mut Runtime, session_id: u64, message: &Json) -
     if let Some(gap_event) = gap {
         runtime.market_stats.gap_events += 1;
         if runtime.config.binance.is_some() {
+            let product=runtime.config.product;
             let data_venue = crate::binance::public_execution_source(runtime.config.product, &runtime.config.venue_name);
             for event in events.iter().filter(|event| event.continuity.status == QualityStatus::Gap
                 && matches!(event.binding.channel, ChannelKind::BookSnapshot | ChannelKind::BookDelta)
-                && event.binding.product == runtime.config.product && data_venue == Some(event.binding.venue.as_str())) {
+                && event.binding.product == product && data_venue == Some(event.binding.venue.as_str())) {
                 runtime.execution_books.remove(&event.binding.instrument);
+                protection::loss::price(runtime,&event.binding.instrument);
                 runtime.execution_book_sources.remove(&event.binding.instrument);
                 runtime.execution_prices.invalidate_instrument(&event.binding.instrument);
             }
@@ -7229,6 +7238,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
         && runtime.core().instrument_base(&cut.instrument).is_some();
     if is_execution_lane {
         runtime.execution_books.insert(cut.instrument.clone(),cut.clone());
+        protection::loss::price(runtime,&cut.instrument);
         if runtime.restore.current_writer.is_some() && runtime.restore.epoch > 1 {
             let cut_window = cut.cut_ref.original_deadline_ns.saturating_sub(cut.cut_ref.available_at_ns.max(cut.cut_ref.logical_time.ticks_ns));
             let delivery_age = message.get("published_utc_ns").and_then(Json::as_i64)
@@ -9393,6 +9403,7 @@ fn run_lane(
                     .map(|(instrument, _)| instrument.clone()).collect();
                 for instrument in instruments {
                     runtime.execution_books.remove(&instrument);
+                    protection::loss::price(&mut runtime,&instrument);
                     runtime.execution_book_sources.remove(&instrument);
                     runtime.execution_prices.invalidate_instrument(&instrument);
                 }

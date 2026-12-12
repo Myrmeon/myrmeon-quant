@@ -12,6 +12,32 @@ from myrmeon_mcp_schema import SchemaViolation, validate
 
 
 class CapitalToolTests(unittest.TestCase):
+    def test_risk_selection_requires_separate_authority_and_never_targets_the_account(self):
+        request = dict(grant_id="pool", grant_generation=3, strategy_id="book", command_id="loss-one",
+                       reason="initial limit", expected_revision=0, delegation_revision=9,
+                       metric="daily_loss", value="300")
+        validate(server.SCHEMAS["risk_select"], request)
+        for extra in [{"scope":"account"}, {"action":"RISK_RESUME"}, {"value":"-1"}]:
+            with self.assertRaises(SchemaViolation):
+                validate(server.SCHEMAS["risk_select"], {**request, **extra})
+        token = dict(schema="myrmeon-capital-capability/1", principal=server.PRINCIPAL,
+                     timeline="lane", task_id="test", manage=True, use_contracts=True)
+        with TemporaryDirectory() as tmp, patch.object(server,"read_json",return_value=token), \
+                patch.object(server,"_env_opt_path",return_value=Path("capability.json")),patch.object(server,"_audit"):
+            instance = Mock(principal_state=Path(tmp))
+            with self.assertRaises(server.BridgeError):
+                server._capital_tool(instance,"risk_select",request)
+            instance.bridge.control.assert_not_called()
+            token["risk_select"]=True
+            def control(*args, request_path, **kwargs):
+                raw=json.loads(request_path.read_text(encoding="utf8"))
+                self.assertEqual((raw["action"],raw["scope"]),("RISK_SELECT","strategy:book"))
+                return {"reply":{"status":"DURABLE"}}
+            instance.bridge.control.side_effect=control
+            server._capital_tool(instance,"risk_select",request)
+            instance.grants.authorize.assert_called_once_with(("risk_select",),capital_grant={
+                "lane":"lane","task_id":"test","grant_id":"pool","grant_generation":3})
+
     def test_operator_grant_cli_requires_explicit_timezone(self):
         cli = runpy.run_path(str(Path(__file__).resolve().parents[2] / "release/runtime/Myrmeon.py"))
         capital = cli["capital_command"]

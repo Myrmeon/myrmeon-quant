@@ -1,0 +1,1186 @@
+//! Settlement-asset controls. NAV units are issued or retired at pre-flow NAV.
+//! No changes to principal, orders, strategy state or financial_revision.
+use super::*;
+use myrmeon_core::fixed::scale_ratio;
+const ONE: i128 = 100_000_000;
+const DAY: i64 = 86_400_000_000_000;
+const OFFSET: i64 = 28_800_000_000_000;
+fn day(t: i64) -> i64 {
+    t.saturating_add(OFFSET).div_euclid(DAY)
+}
+fn invalid() -> EconError {
+    EconError::InvalidInput("RISK_POLICY_OR_VALUATION_INVALID".into())
+}
+fn amount(v: Cash) -> Json {
+    Json::str(v.to_canonical())
+}
+fn cash(row: &Json, k: &str) -> Result<Cash> {
+    Cash::parse(row.str_field(k)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Policy {
+    daily: Option<Cash>,
+    drawdown: Option<i64>,
+}
+impl Policy {
+    fn checked(&self) -> bool {
+        self.daily.is_none_or(Cash::is_positive)
+            && self.drawdown.is_none_or(|n| (1..=10000).contains(&n))
+    }
+    fn enabled(&self) -> bool {
+        self.daily.is_some() || self.drawdown.is_some()
+    }
+    fn set(&mut self, metric: &str, value: &str, agent: bool) -> Result<()> {
+        match metric {
+            "daily_loss" => {
+                let v = Cash::parse(value)?;
+                if !v.is_positive() || agent && self.daily.is_some_and(|d| v > d) {
+                    return Err(invalid());
+                }
+                self.daily = Some(v);
+            }
+            "drawdown_bps" => {
+                let v = value.parse::<i64>().map_err(|_| invalid())?;
+                if !(1..=10000).contains(&v) || agent && self.drawdown.is_some_and(|d| v > d) {
+                    return Err(invalid());
+                }
+                self.drawdown = Some(v);
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    }
+    fn from(r: &Json) -> Result<Self> {
+        let p = Self {
+            daily: r.config_str("daily_loss")?.map(Cash::parse).transpose()?,
+            drawdown: r.config_integer_in("drawdown_bps", 1, 10000)?,
+        };
+        if !p.checked() {
+            return Err(invalid());
+        }
+        Ok(p)
+    }
+    fn json(&self) -> Json {
+        let mut r = Json::object();
+        if let Some(v) = self.daily {
+            r = r.set("daily_loss", amount(v));
+        }
+        if let Some(v) = self.drawdown {
+            r = r.set("drawdown_bps", Json::int(v));
+        }
+        r
+    }
+}
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Basis {
+    start: i64,
+    last: i64,
+    day_open: Cash,
+    flow: Cash,
+    units: Cash,
+    peak: Cash,
+}
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+struct State {
+    policy: Policy,
+    basis: Option<Basis>,
+    latched: Option<String>,
+}
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    equity: Cash,
+    daily: Cash,
+    nav: Cash,
+    drawdown: i64,
+    at: i64,
+    breach: Option<&'static str>,
+}
+impl State {
+    fn json(&self) -> Json {
+        let mut r = self.policy.json();
+        if let Some(b) = &self.basis {
+            r = r
+                .set("start_ns", Json::int(b.start))
+                .set("time_ns", Json::int(b.last))
+                .set("day_open", amount(b.day_open))
+                .set("flow", amount(b.flow))
+                .set("units", amount(b.units))
+                .set("high_water", amount(b.peak));
+        }
+        if let Some(s) = &self.latched {
+            r = r.set("trigger", Json::str(s));
+        }
+        r
+    }
+    fn from(r: &Json) -> Result<Self> {
+        let basis = if let Some(start) = r.config_int("start_ns")? {
+            let b = Basis {
+                start,
+                last: r.int_field("time_ns")?,
+                day_open: cash(r, "day_open")?,
+                flow: cash(r, "flow")?,
+                units: cash(r, "units")?,
+                peak: cash(r, "high_water")?,
+            };
+            if b.last < b.start || !b.units.is_positive() || !b.peak.is_positive() {
+                return Err(invalid());
+            }
+            Some(b)
+        } else {
+            None
+        };
+        Ok(Self {
+            policy: Policy::from(r)?,
+            basis,
+            latched: r.config_str("trigger")?.map(str::to_owned),
+        })
+    }
+    fn observe(&mut self, equity: Cash, flow: Cash, at: i64) -> Result<Reading> {
+        if self.basis.is_none() && !equity.is_positive() {
+            return Err(invalid());
+        }
+        let b = self.basis.get_or_insert(Basis {
+            start: at,
+            last: at,
+            day_open: equity,
+            flow,
+            units: equity,
+            peak: Cash::from_raw(ONE),
+        });
+        if at < b.last {
+            return Err(invalid());
+        }
+        let delta = flow.checked_sub(b.flow)?;
+        let before = equity.checked_sub(delta)?;
+        if day(at) > day(b.last) {
+            b.day_open = before;
+            b.last = at;
+        }
+        if !delta.is_zero() {
+            if !before.is_positive() || !equity.is_positive() {
+                return Err(invalid());
+            }
+            let units = scale_ratio(b.units, equity.raw(), before.raw(), true)?;
+            if !units.is_positive() {
+                return Err(invalid());
+            }
+            b.units = units;
+            b.day_open = b.day_open.checked_add(delta)?;
+            b.flow = flow;
+            b.last = at;
+        }
+        let daily = b.day_open.checked_sub(equity)?.max(Cash::ZERO);
+        let nav = scale_ratio(equity, ONE, b.units.raw(), false)?;
+        if nav > b.peak {
+            b.peak = nav;
+            b.last = at;
+        }
+        let diff = b.peak.checked_sub(nav)?;
+        let drawdown = i64::try_from(scale_ratio(diff, 10000, b.peak.raw(), false)?.raw())
+            .map_err(|_| invalid())?;
+        let breach = if self.policy.daily.is_some_and(|d| daily >= d) {
+            Some("DAILY_LOSS")
+        } else if self.policy.drawdown.is_some_and(|d| drawdown >= d) {
+            Some("DRAWDOWN")
+        } else {
+            None
+        };
+        if self.latched.is_none() && breach.is_some() {
+            self.latched = breach.map(str::to_owned);
+            b.last = at;
+        }
+        Ok(Reading {
+            equity,
+            daily,
+            nav,
+            drawdown,
+            at,
+            breach,
+        })
+    }
+}
+impl Reading {
+    fn json(self) -> Json {
+        Json::object()
+            .set("equity", amount(self.equity))
+            .set("net_daily_loss", amount(self.daily))
+            .set("unit_nav", amount(self.nav))
+            .set("drawdown_bps", Json::int(self.drawdown))
+            .set("at_ns", Json::int(self.at))
+            .set("currently_over", Json::Bool(self.breach.is_some()))
+    }
+}
+
+const PREFIX: &str = "loss/";
+const GLOBAL: &str = "account";
+#[derive(Default)]
+struct Inventory {
+    owners: BTreeMap<StrategyId, BTreeMap<AssetId, Cash>>,
+    account: BTreeMap<AssetId, Cash>,
+    symbols: BTreeMap<AssetId, InstrumentId>,
+}
+impl Inventory {
+    // Rebuilt at management boundaries only. A fill refreshes just its owner's
+    // base, fee and settlement amounts, without walking sibling books.
+    fn reset(&mut self, rt: &Runtime) -> Result<()> {
+        let core = rt.core();
+        self.account.clear();
+        self.owners.clear();
+        self.symbols.clear();
+        for (owner, book) in core.ledger().strategies() {
+            let balances = book.assets.total_map()?;
+            self.owners.insert(owner.clone(), balances);
+        }
+        for asset in core.ledger().accounted_assets() {
+            self.account
+                .insert(asset.clone(), core.ledger().total(&asset)?);
+        }
+        let cfg = core.config();
+        self.symbols
+            .insert(cfg.base.clone(), cfg.descriptor.instrument.clone());
+        for name in rt.config.spot_instruments.keys() {
+            let id = InstrumentId::new(name)?;
+            let a = core.instrument_base(&id).ok_or_else(invalid)?;
+            if self
+                .symbols
+                .insert(a.clone(), id.clone())
+                .is_some_and(|prev| prev != id)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+    fn fill(&mut self, rt: &Runtime, owner: &StrategyId, instrument: &InstrumentId) -> Result<()> {
+        use myrmeon_core::event::SpotFeePolicy;
+        let c = rt.core();
+        let cfg = c.config();
+        let totals = self.owners.get_mut(owner).ok_or_else(invalid)?;
+        let book = c.ledger().strategy(owner).ok_or_else(invalid)?;
+        let fee = match &cfg.descriptor.spot_fees {
+            SpotFeePolicy::Third { asset, .. } => Some(asset),
+            _ => None,
+        };
+        for a in [Some(&cfg.quote), c.instrument_base(instrument), fee]
+            .into_iter()
+            .flatten()
+        {
+            let new = book.assets.total(a)?;
+            let prior = totals.insert(a.clone(), new).unwrap_or_default();
+            let sum = self.account.entry(a.clone()).or_default();
+            *sum = sum.checked_add(new.checked_sub(prior)?)?;
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Exposure {
+    amounts: BTreeMap<InstrumentId, Cash>,
+    marks: BTreeMap<InstrumentId, (Cash, i64)>,
+    expirations: BTreeSet<(i64, InstrumentId)>,
+    priced: Cash,
+    cash: Cash,
+    flow: Cash,
+    perp_deadline: Option<i64>,
+}
+impl Exposure {
+    fn book(
+        &mut self,
+        rt: &Runtime,
+        p: &Inventory,
+        owner: Option<&StrategyId>,
+        watch: Option<&Watch>,
+        now: Cut,
+    ) -> Result<()> {
+        *self = Exposure::default();
+        let core = rt.core();
+        let cfg = core.config();
+        let quote = &cfg.quote;
+        let all = match owner {
+            Some(s) => p.owners.get(s).ok_or_else(invalid)?,
+            None => &p.account,
+        };
+        self.cash = all.get(quote).copied().unwrap_or_default();
+        if let Some(s) = owner {
+            if let Some(a) = core.capital().allocation_for_strategy(s) {
+                self.cash = self.cash.checked_add(a.retained_profit)?;
+                self.flow = a.principal;
+            }
+        } else {
+            self.flow = core.external_transfers(quote);
+        }
+        for (asset, q) in all {
+            if asset == quote || q.is_zero() {
+                continue;
+            }
+            if q.is_negative() || cfg.descriptor.product == Product::Perpetual {
+                return Err(invalid());
+            }
+            let id = p.symbols.get(asset).ok_or_else(invalid)?;
+            self.amounts.insert(id.clone(), *q);
+        }
+        if cfg.descriptor.product == Product::Perpetual {
+            for (o, pos) in core
+                .perp()
+                .open_positions()
+                .filter(|(s, _)| owner.is_none_or(|id| id == *s))
+            {
+                let _ = o;
+                let w = watch.ok_or_else(invalid)?;
+                let evidence = w.verified.ok_or_else(invalid)?;
+                let until = evidence.start.saturating_add(w.ttl);
+                if until <= now.start || pos.instrument != cfg.descriptor.instrument {
+                    return Err(invalid());
+                }
+                let mark = Price::from_raw(
+                    i64::try_from(w.mark.ok_or_else(invalid)?.raw()).map_err(|_| invalid())?,
+                );
+                self.cash = self
+                    .cash
+                    .checked_add(pos.margin)?
+                    .checked_add(pos.unrealized_pnl(mark)?)?;
+                self.perp_deadline = Some(until);
+            }
+        }
+        Ok(())
+    }
+    fn reprice(&mut self, id: &InstrumentId, now: Cut, ttl: i64, rt: &Runtime) -> Result<()> {
+        let Some(q) = self.amounts.get(id) else {
+            return Ok(());
+        };
+        if let Some((value, expiry)) = self.marks.remove(id) {
+            self.priced = self.priced.checked_sub(value)?;
+            self.expirations.remove(&(expiry, id.clone()));
+        }
+        let Some(cut) = rt.execution_books.get(id) else {
+            return Ok(());
+        };
+        let Some(bid) = cut.bids.first().filter(|v| v.price.is_positive()) else {
+            return Ok(());
+        };
+        let t = &cut.cut_ref;
+        let logical = LogicalTime::new(
+            rt.timeline.clone(),
+            rt.logical_horizon.max(
+                rt.start_wall
+                    .saturating_add(now.start.saturating_sub(rt.start_mono)),
+            ),
+        );
+        if !protocol::execution_cut_visible_at(t, &logical) {
+            return Ok(());
+        }
+        let until = now.start.saturating_add(
+            t.original_deadline_ns
+                .min(t.available_at_ns.saturating_add(ttl))
+                .saturating_sub(logical.ticks_ns),
+        );
+        if until <= now.start {
+            return Ok(());
+        }
+        let value = bid.price.mul_qty_floor(q.to_qty()?)?;
+        self.priced = self.priced.checked_add(value)?;
+        self.marks.insert(id.clone(), (value, until));
+        self.expirations.insert((until, id.clone()));
+        Ok(())
+    }
+    fn value(&self, now: i64) -> Result<(Cash, i64)> {
+        let expiry = self
+            .expirations
+            .first()
+            .map(|r| r.0)
+            .or(self.perp_deadline)
+            .unwrap_or(i64::MAX);
+        if self.marks.len() != self.amounts.len() || expiry <= now {
+            return Err(invalid());
+        }
+        Ok((self.cash.checked_add(self.priced)?, expiry))
+    }
+}
+#[derive(Default)]
+struct Book {
+    owner: Option<StrategyId>,
+    state: State,
+    sequence: u64,
+    exposure: Exposure,
+    valid: bool,
+    latest: Option<Reading>,
+    armed_at: u64,
+    last_seen: i64,
+}
+impl Book {
+    fn blocked(&self, durable: u64) -> bool {
+        self.state.latched.is_some()
+            || self.armed_at > durable
+            || self.state.policy.enabled() && self.latest.is_none()
+    }
+    fn observe(&mut self, at: Cut) -> Result<bool> {
+        self.latest = None;
+        if !self.valid || at.wall < self.last_seen {
+            return Err(invalid());
+        }
+        let (equity, _) = self.exposure.value(at.start)?;
+        let mut next = self.state.clone();
+        let reading = next.observe(equity, self.exposure.flow, at.wall)?;
+        let changed = next != self.state;
+        if changed {
+            self.state = next
+        }
+        self.latest = Some(reading);
+        self.last_seen = at.wall;
+        Ok(changed)
+    }
+    fn view(&self, durable: u64) -> Json {
+        Json::object()
+            .set("state", self.state.json())
+            .set(
+                "valuation",
+                self.latest.map(Reading::json).unwrap_or(Json::Null),
+            )
+            .set("restricted", Json::Bool(self.blocked(durable)))
+            .set("revision", Json::int(self.sequence as i64))
+            .set("durable", Json::Bool(self.sequence <= durable))
+    }
+}
+#[derive(Default)]
+pub(super) struct Limits {
+    books: BTreeMap<String, Book>,
+    cache: Inventory,
+    ttl: i64,
+    next: i64,
+    dirty: bool,
+    last_durable: u64,
+    on_symbol: BTreeMap<InstrumentId, BTreeSet<String>>,
+}
+fn owner(name: &str) -> Result<Option<StrategyId>> {
+    if name == GLOBAL {
+        return Ok(None);
+    }
+    let s = name.strip_prefix("strategy:").ok_or_else(invalid)?;
+    Ok(Some(StrategyId::new(s)?))
+}
+fn revision(rt: &Runtime, key: &str) -> u64 {
+    rt.core()
+        .risk_record(key)
+        .and_then(|v| v.uint_field("sequence").ok())
+        .unwrap_or(0)
+}
+fn post(
+    rt: &mut Runtime,
+    key: &str,
+    expected: u64,
+    by: &str,
+    reason: &str,
+    cmd: Option<(&str, Digest)>,
+    state: Json,
+) -> Result<u64> {
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    rt.core_mut()
+        .change_risk(key, expected, by, reason, cmd, state, &logical, &mono)
+}
+
+impl Limits {
+    pub(super) fn active(&self) -> bool {
+        !self.books.is_empty()
+    }
+    pub(super) fn view(&self, rt: &Runtime) -> Json {
+        Json::Object(
+            self.books
+                .iter()
+                .map(|(k, b)| (k.clone(), b.view(rt.journal.durable_prefix())))
+                .collect(),
+        )
+    }
+    fn rebuild(
+        &mut self,
+        rt: &Runtime,
+        watch: Option<&Watch>,
+        changed: Option<&StrategyId>,
+        at: Cut,
+    ) -> Result<()> {
+        if changed.is_none() {
+            self.cache.reset(rt)?;
+            self.on_symbol.clear();
+        }
+        for (key, b) in &mut self.books {
+            if changed.is_some() && b.owner.is_some() && changed != b.owner.as_ref() {
+                continue;
+            }
+            if changed.is_some() {
+                for id in b.exposure.amounts.keys() {
+                    if let Some(names) = self.on_symbol.get_mut(id) {
+                        names.remove(key);
+                    }
+                }
+            }
+            b.valid = b
+                .exposure
+                .book(rt, &self.cache, b.owner.as_ref(), watch, at)
+                .is_ok();
+            for id in b.exposure.amounts.keys().cloned().collect::<Vec<_>>() {
+                self.on_symbol
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(key.clone());
+                if b.exposure.reprice(&id, at, self.ttl, rt).is_err() {
+                    b.valid = false;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn observe(
+        &mut self,
+        rt: &mut Runtime,
+        at: Cut,
+        affected: Option<&InstrumentId>,
+    ) -> Result<()> {
+        let mut sample = |k: &str, b: &mut Book| -> Result<()> {
+            let previous = b.state.latched.is_some();
+            if b.observe(at).unwrap_or(false) {
+                let reason = if !previous && b.state.latched.is_some() {
+                    "threshold reached"
+                } else {
+                    "valuation boundary"
+                };
+                let mut state = b.state.json();
+                if let Some(r) = b.latest {
+                    state = state.set("reading", r.json());
+                }
+                b.sequence = post(
+                    rt,
+                    &format!("{PREFIX}{k}"),
+                    b.sequence,
+                    "economic-owner",
+                    reason,
+                    None,
+                    state,
+                )?;
+                self.dirty = true;
+            }
+            Ok(())
+        };
+        if let Some(id) = affected {
+            if let Some(keys) = self.on_symbol.get(id) {
+                for k in keys {
+                    let b = self.books.get_mut(k).unwrap();
+                    sample(k, b)?;
+                }
+            }
+        } else {
+            for (k, b) in &mut self.books {
+                sample(k, b)?;
+            }
+        }
+        Ok(())
+    }
+    fn apply(&mut self, f: &mut Fence, rt: &Runtime) {
+        let durable = rt.journal.durable_prefix();
+        self.last_durable = durable;
+        f.strategies.clear();
+        f.strategy_expiry.clear();
+        f.loss = false;
+        f.mark_until = None;
+        for b in self.books.values() {
+            let hold = b.blocked(durable);
+            let expiry = b
+                .state
+                .policy
+                .enabled()
+                .then(|| {
+                    b.exposure
+                        .value(rt.authority.now().ticks_ns)
+                        .ok()
+                        .map(|v| v.1)
+                })
+                .flatten()
+                .filter(|t| *t != i64::MAX);
+            if let Some(s) = &b.owner {
+                if hold {
+                    f.strategies.insert(s.clone());
+                }
+                if let Some(t) = expiry {
+                    f.strategy_expiry.insert(s.clone(), t);
+                }
+            } else {
+                f.loss = hold;
+                f.mark_until = expiry;
+            }
+        }
+    }
+}
+pub(super) fn init(rt: &mut Runtime, p: &mut Protection) -> Result<()> {
+    let cfg = rt
+        .config
+        .execution_risk
+        .clone()
+        .unwrap_or_else(Json::object);
+    let limits = &mut p.limits;
+    limits.ttl = cfg
+        .config_integer_in("max_quote_age_ms", 1, 300_000)?
+        .unwrap_or(5000)
+        * 1_000_000;
+    for (key, row) in rt.core().risk_states() {
+        if let Some(scope) = key.strip_prefix(PREFIX) {
+            let state = State::from(row.get("value").ok_or_else(invalid)?)?;
+            limits.books.insert(
+                scope.to_owned(),
+                Book {
+                    owner: owner(scope)?,
+                    sequence: row.uint_field("sequence")?,
+                    state,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let mut seen = BTreeSet::new();
+    if let Some(items) = cfg.config_array("policies")? {
+        if items.len() > 256 {
+            return Err(invalid());
+        }
+        for rule in items {
+            rule.config_fields("risk.policy", &["scope", "daily_loss", "drawdown_bps"])?;
+            let scope = rule.str_field("scope")?;
+            if !seen.insert(scope) {
+                return Err(invalid());
+            }
+            let policy = Policy::from(rule)?;
+            if !policy.enabled() {
+                return Err(invalid());
+            }
+            // Configuration seeds only unconfigured scopes. Committed operator
+            // changes and a surviving latch always take precedence on restart.
+            if !limits.books.contains_key(scope) {
+                let state = State {
+                    policy,
+                    ..Default::default()
+                };
+                let seq = post(
+                    rt,
+                    &format!("{PREFIX}{scope}"),
+                    0,
+                    "lane-operator",
+                    "initial policy",
+                    None,
+                    state.json(),
+                )?;
+                limits.books.insert(
+                    scope.to_string(),
+                    Book {
+                        owner: owner(scope)?,
+                        state,
+                        sequence: seq,
+                        armed_at: seq,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+    if cfg.config_bool("statistics")?.unwrap_or(false) {
+        limits.books.entry(GLOBAL.into()).or_default();
+    }
+    if !limits.active() {
+        return Ok(());
+    }
+    let at = Cut::here(rt);
+    limits.rebuild(rt, p.watch.as_ref(), None, at)?;
+    limits.observe(rt, at, None)?;
+    limits.apply(&mut p.fence, rt);
+    Ok(())
+}
+
+enum Refresh<'a> {
+    Events(&'a [DomainEvent]),
+    Book(&'a InstrumentId),
+    Timer(bool),
+}
+fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
+    let l = &mut p.limits;
+    let at = Cut::here(rt);
+    let mut affected = None;
+    match change {
+        Refresh::Events(rows) => {
+            use myrmeon_core::event::DomainEventType::*;
+            let mut changed = None;
+            let mut full = false;
+            for e in rows {
+                match e.event_type {
+                    FillApplied => {
+                        let o = e
+                            .order_ref
+                            .as_ref()
+                            .and_then(|id| rt.core().order(id))
+                            .ok_or_else(invalid)?;
+                        if changed.is_some_and(|s| s != &o.strategy) {
+                            full = true;
+                            break;
+                        }
+                        l.cache.fill(rt, &o.strategy, &o.instrument)?;
+                        changed = Some(&o.strategy);
+                    }
+                    CapitalManagementInstalled
+                    | RecoveryObserved
+                    | ReconciliationInstalled
+                    | ConflictObserved => {
+                        full = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !full && changed.is_none() {
+                return Ok(());
+            }
+            l.rebuild(rt, p.watch.as_ref(), if full { None } else { changed }, at)?;
+        }
+        Refresh::Book(id) => {
+            let Some(keys) = l.on_symbol.get(id) else {
+                return Ok(());
+            };
+            for k in keys {
+                let b = l.books.get_mut(k).unwrap();
+                b.exposure.reprice(id, at, l.ttl, rt)?;
+            }
+            affected = Some(id);
+        }
+        Refresh::Timer(mark) => {
+            if mark && rt.config.product == Product::Perpetual {
+                l.rebuild(rt, p.watch.as_ref(), None, at)?;
+            } else if at.start < l.next && l.last_durable == rt.journal.durable_prefix() {
+                return Ok(());
+            }
+            l.next = at.start.saturating_add(250_000_000);
+        }
+    }
+    l.observe(rt, at, affected)?;
+    l.apply(&mut p.fence, rt);
+    Ok(())
+}
+fn run(rt: &mut Runtime, change: Refresh, flush: bool) {
+    let mut p = std::mem::take(&mut rt.protection);
+    let before = p.fence.clone();
+    if update(rt, &mut p, change).is_err() {
+        p.blocked = true;
+        p.fence.conflict = true;
+    }
+    if p.fence != before {
+        rt.gateway.set_risk_fence(p.fence.clone());
+    }
+    let dirty = std::mem::take(&mut p.limits.dirty);
+    rt.protection = p;
+    if flush && dirty {
+        flush_core_events(rt);
+    }
+}
+pub(in crate::service) fn price(rt: &mut Runtime, id: &InstrumentId) {
+    if rt.protection.limits.on_symbol.contains_key(id) {
+        run(rt, Refresh::Book(id), true);
+    }
+}
+pub(in crate::service) fn financial(rt: &mut Runtime, rows: &[DomainEvent]) {
+    if rt.protection.limits.active()
+        && rows.iter().any(|e| {
+            matches!(
+                e.event_type,
+                myrmeon_core::event::DomainEventType::FillApplied
+                    | myrmeon_core::event::DomainEventType::CapitalManagementInstalled
+                    | myrmeon_core::event::DomainEventType::RecoveryObserved
+                    | myrmeon_core::event::DomainEventType::ReconciliationInstalled
+                    | myrmeon_core::event::DomainEventType::ConflictObserved
+            )
+        })
+    {
+        run(rt, Refresh::Events(rows), false);
+    }
+}
+pub(super) fn maintain(rt: &mut Runtime, mark: bool) {
+    if rt.protection.limits.active() {
+        run(rt, Refresh::Timer(mark), true);
+    }
+}
+
+use crate::credentials::capital_access::Capability;
+fn response(status: &str) -> Json {
+    protocol::message("CAPITAL_RESULT").set("status", Json::str(status))
+}
+fn receipt(rt: &Runtime, id: &str, digest: Digest) -> Result<Option<Json>> {
+    let Some(row) = rt.core().risk_receipt(id) else {
+        return Ok(None);
+    };
+    if row.str_field("request")? != digest.hex() {
+        return Err(EconError::Conflict {
+            what: "risk command changed",
+        });
+    }
+    let ack = row.uint_field::<u64>("sequence")? <= rt.journal.durable_prefix();
+    Ok(Some(
+        response(if ack { "DURABLE" } else { "AWAITING_JOURNAL" })
+            .set("command_id", Json::str(id))
+            .set("receipt", row.clone()),
+    ))
+}
+fn bounded(metric: &str, v: &str) -> Result<i128> {
+    let mut p = Policy::default();
+    p.set(metric, v, false)?;
+    Ok(p.daily
+        .map(|c| c.raw())
+        .unwrap_or_else(|| p.drawdown.unwrap() as i128))
+}
+fn check_bounds(grant: &Json, metric: &str, value: &str) -> Result<()> {
+    let n = bounded(metric, value)?;
+    if grant.str_field("metric")? != metric
+        || n < bounded(metric, grant.str_field("min")?)?
+        || n > bounded(metric, grant.str_field("max")?)?
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+fn control(
+    rt: &mut Runtime,
+    p: &mut Protection,
+    principal: &str,
+    cap: Option<&Capability>,
+    req: &Json,
+) -> Result<Json> {
+    let action = req.str_field("action")?;
+    let scope = req.str_field("scope")?;
+    let target = owner(scope)?;
+    let now = Cut::here(rt);
+    let key = format!("{PREFIX}{scope}");
+    let grant_key = format!("risk-select/{scope}");
+    let at_ms = u64::try_from(now.wall / 1_000_000).map_err(|_| invalid())?;
+    let denied = || EconError::Unsupported("RISK_AUTHORITY_OR_SCOPE");
+    if let Some(cap) = cap {
+        let strategy = target.as_ref().ok_or_else(denied)?;
+        let book = rt
+            .core()
+            .capital()
+            .allocation_for_strategy(strategy)
+            .ok_or_else(denied)?;
+        let grant = rt.core().capital().grant().ok_or_else(denied)?;
+        if !cap.risk_select
+            || !cap.covers(grant)
+            || grant.revoked
+            || at_ms >= grant.expires_at_ms
+            || req.str_field("grant_id")? != cap.grant.grant_id
+            || req.uint_field::<u64>("grant_generation")? != cap.grant.generation
+            || !capital::scoped_allocation(rt, cap, &book.allocation_id)
+            || !matches!(action, "RISK_STATUS" | "RISK_SELECT")
+        {
+            return Err(denied());
+        }
+    }
+    let durable = rt.journal.durable_prefix();
+    if action == "RISK_STATUS" {
+        let mut out = response("OK")
+            .set("scope", Json::str(scope))
+            .set(
+                "policy",
+                p.limits
+                    .books
+                    .get(scope)
+                    .map(|b| b.view(durable))
+                    .unwrap_or(Json::Null),
+            )
+            .set("revision", Json::int(revision(rt, &key) as i64))
+            .set(
+                "delegation_revision",
+                Json::int(revision(rt, &grant_key) as i64),
+            )
+            .set(
+                "account_restricted",
+                Json::Bool(
+                    p.fence.conflict
+                        || p.fence.loss
+                        || p.fence.valid_until.is_some_and(|e| now.start >= e),
+                ),
+            );
+        if cap.is_none() {
+            out = out.set("observer", p.status(rt));
+        }
+        return Ok(out);
+    }
+    let id = req.str_field("command_id")?;
+    let why = req.str_field("reason")?;
+    if id.is_empty()
+        || id.len() > 128
+        || why.trim().is_empty()
+        || why.len() > 512
+        || req.canonical_bytes().len() > 8192
+    {
+        return Err(invalid());
+    }
+    let digest = Digest::of_json(
+        &Json::object()
+            .set("actor", Json::str(principal))
+            .set("operator", Json::Bool(cap.is_none()))
+            .set("request", req.clone()),
+    );
+    if let Some(existing) = receipt(rt, id, digest)? {
+        return Ok(existing);
+    }
+    let expected = req.uint_field::<u64>("expected_revision")?;
+    if expected > durable || journal_admission_blocked(rt) || p.blocked {
+        return Err(EconError::Unsupported("RISK_AWAITING_DURABILITY"));
+    }
+    let cmd = Some((id, digest));
+    match action {
+        "RISK_DELEGATE" | "RISK_REVOKE" if cap.is_none() => {
+            let strategy = target.as_ref().ok_or_else(denied)?;
+            let mut after = Json::object().set("active", Json::Bool(action == "RISK_DELEGATE"));
+            if action == "RISK_DELEGATE" {
+                let allocation = rt
+                    .core()
+                    .capital()
+                    .allocation_for_strategy(strategy)
+                    .ok_or_else(denied)?;
+                let grant = rt.core().capital().grant().ok_or_else(denied)?;
+                let expires = req.uint_field::<u64>("expires_at_ms")?;
+                if grant.revoked
+                    || expires <= at_ms
+                    || expires > grant.expires_at_ms
+                    || req.str_field("task_id")? != allocation.task_id
+                    || req.str_field("principal")? != grant.principal
+                    || req.str_field("grant_id")? != grant.grant.grant_id
+                    || req.uint_field::<u64>("grant_generation")? != grant.grant.generation
+                {
+                    return Err(denied());
+                }
+                check_bounds(req, req.str_field("metric")?, req.str_field("min")?)?;
+                for f in [
+                    "principal",
+                    "task_id",
+                    "grant_id",
+                    "grant_generation",
+                    "expires_at_ms",
+                    "metric",
+                    "min",
+                    "max",
+                ] {
+                    after = after.set(f, req.get(f).ok_or_else(invalid)?.clone());
+                }
+            }
+            post(rt, &grant_key, expected, principal, why, cmd, after)?;
+        }
+        "RISK_CLEAR_CONFLICT" if cap.is_none() && scope == GLOBAL => {
+            let w = p.watch.as_ref().ok_or_else(denied)?;
+            if !p.fence.conflict
+                || w.outcome != "MATCHED"
+                || !w.verified.is_some_and(|cut| cut.matches(now, w.ttl))
+                || durable < rt.core().evidence_sequence()
+                || rt.core().has_unresolved_settlement()
+            {
+                return Err(denied());
+            }
+            let seq = post(
+                rt,
+                ACCOUNT,
+                expected,
+                principal,
+                why,
+                cmd,
+                Json::object()
+                    .set("latched", Json::Bool(false))
+                    .set("cut", Json::int(now.sequence as i64)),
+            )?;
+            p.release = Some(seq);
+        }
+        "RISK_SET" | "RISK_SELECT" | "RISK_DISABLE" | "RISK_RESUME" => {
+            if action == "RISK_SELECT" {
+                let cap = cap.ok_or_else(denied)?;
+                let row = rt.core().risk_record(&grant_key).ok_or_else(denied)?;
+                let d = row.get("value").ok_or_else(denied)?;
+                if row.uint_field::<u64>("sequence")? > durable
+                    || row.uint_field::<u64>("sequence")?
+                        != req.uint_field::<u64>("delegation_revision")?
+                    || !d.bool_field("active")?
+                    || d.str_field("principal")? != principal
+                    || d.str_field("task_id")? != cap.task_id
+                    || d.str_field("grant_id")? != cap.grant.grant_id
+                    || d.uint_field::<u64>("grant_generation")? != cap.grant.generation
+                    || d.uint_field::<u64>("expires_at_ms")? <= at_ms
+                {
+                    return Err(denied());
+                }
+                check_bounds(d, req.str_field("metric")?, req.str_field("value")?)?;
+            }
+            if target
+                .as_ref()
+                .is_some_and(|s| rt.core().ledger().strategy(s).is_none())
+            {
+                return Err(denied());
+            }
+            let mut state = p
+                .limits
+                .books
+                .get(scope)
+                .map(|b| b.state.clone())
+                .unwrap_or_default();
+            match action {
+                "RISK_DISABLE" => match req.str_field("metric")? {
+                    "daily_loss" => state.policy.daily = None,
+                    "drawdown_bps" => state.policy.drawdown = None,
+                    _ => return Err(invalid()),
+                },
+                "RISK_RESUME" => {}
+                _ => state.policy.set(
+                    req.str_field("metric")?,
+                    req.str_field("value")?,
+                    cap.is_some(),
+                )?,
+            }
+            let mut b = Book {
+                state,
+                owner: target,
+                ..Default::default()
+            };
+            let mut cache = Inventory::default();
+            cache.reset(rt)?;
+            b.exposure
+                .book(rt, &cache, b.owner.as_ref(), p.watch.as_ref(), now)?;
+            for id in b.exposure.amounts.keys().cloned().collect::<Vec<_>>() {
+                b.exposure.reprice(&id, now, p.limits.ttl, rt)?;
+            }
+            b.valid = true;
+            b.observe(now)?;
+            if action == "RISK_RESUME" {
+                if b.state.latched.is_none()
+                    || b.latest.is_none_or(|r| r.breach.is_some())
+                    || p.fence.conflict
+                    || rt.core().has_unresolved_settlement()
+                    || rt.core().has_pending_prediction_redemptions()
+                    || durable < rt.core().evidence_sequence()
+                    || p.watch.as_ref().is_some_and(|w| {
+                        w.outcome != "MATCHED" || !w.verified.is_some_and(|c| c.matches(now, w.ttl))
+                    })
+                {
+                    return Err(denied());
+                }
+                b.state.latched = None;
+            }
+            let state = b
+                .state
+                .json()
+                .set("reading", b.latest.ok_or_else(invalid)?.json());
+            let seq = post(rt, &key, expected, principal, why, cmd, state)?;
+            b.sequence = seq;
+            b.armed_at = seq;
+            p.limits.books.insert(scope.into(), b);
+            if p.limits.rebuild(rt, p.watch.as_ref(), None, now).is_err() {
+                p.blocked = true;
+                p.fence.conflict = true;
+            }
+            p.limits.apply(&mut p.fence, rt);
+            rt.gateway.set_risk_fence(p.fence.clone());
+        }
+        _ => return Err(denied()),
+    }
+    receipt(rt, id, digest)?.ok_or_else(invalid)
+}
+pub(in crate::service) fn command(
+    rt: &mut Runtime,
+    principal: &str,
+    cap: Option<&Capability>,
+    req: &Json,
+) -> Result<Json> {
+    let mut p = std::mem::take(&mut rt.protection);
+    let reply = control(rt, &mut p, principal, cap, req);
+    rt.protection = p;
+    if rt.core().pending_event_count() > 0 {
+        flush_core_events(rt);
+    }
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(a: i64) -> Cash {
+        Cash::from_raw(a as i128 * ONE)
+    }
+    #[test]
+    fn daily_limit_survives_rebound_replay_disable_and_rollover() {
+        let mut s = State::default();
+        s.policy.set("daily_loss", "300", false).unwrap();
+        s.observe(n(10000), n(0), 11).unwrap();
+        assert_eq!(s.observe(n(9950), n(0), 12).unwrap().breach, None);
+        assert_eq!(
+            s.observe(n(9700), n(0), 13).unwrap().breach,
+            Some("DAILY_LOSS")
+        );
+        let mut s = State::from(&s.json()).unwrap();
+        s.policy = Policy::default();
+        assert!(s.observe(n(10300), n(0), 12).is_err());
+        assert_eq!(s.observe(n(10500), n(0), DAY - OFFSET).unwrap().daily, n(0));
+        assert_eq!(s.latched.as_deref(), Some("DAILY_LOSS"));
+    }
+    #[test]
+    fn deposits_withdrawals_margin_and_fee_marking() {
+        let mut s = State::default();
+        s.policy.set("drawdown_bps", "1000", false).unwrap();
+        s.observe(n(10000), n(0), 1).unwrap();
+        let deposit = s.observe(n(20000), n(10000), 2).unwrap();
+        assert_eq!((deposit.nav, deposit.daily), (n(1), n(0)));
+        let debit = s.observe(n(15000), n(5000), 3).unwrap();
+        assert_eq!((debit.drawdown, debit.daily), (0, n(0)));
+        let loss = s.observe(n(13500), n(5000), 4).unwrap();
+        assert_eq!(
+            (loss.drawdown, loss.daily, loss.breach),
+            (1000, n(1500), Some("DRAWDOWN"))
+        );
+        assert!(s.observe(n(20000), n(5000), 5).unwrap().breach.is_none());
+        assert_eq!(s.latched.as_deref(), Some("DRAWDOWN"));
+    }
+    #[test]
+    fn operator_and_scoped_selection() {
+        let mut s = State::default();
+        let g = Json::object()
+            .set("metric", Json::str("daily_loss"))
+            .set("min", Json::str("100"))
+            .set("max", Json::str("300"));
+        assert!(check_bounds(&g, "daily_loss", "300").is_ok());
+        for v in ["0", "-2", "99", "300.00000001"] {
+            assert!(check_bounds(&g, "daily_loss", v).is_err());
+        }
+        assert!(check_bounds(&g, "drawdown_bps", "250").is_err());
+        s.observe(n(10000), n(0), 1).unwrap();
+        s.policy.set("daily_loss", "300", true).unwrap();
+        assert!(s.observe(n(9750), n(0), 2).unwrap().breach.is_none());
+        s.policy.set("daily_loss", "250", true).unwrap();
+        assert!(s.policy.set("daily_loss", "300", true).is_err());
+        assert!(s.observe(n(9750), n(0), 2).unwrap().breach.is_some());
+        s.policy.set("daily_loss", "320", false).unwrap();
+        assert!(s.latched.is_some());
+    }
+    #[test]
+    fn missing_mark_is_unknown_and_scoped() {
+        let mut b = Book::default();
+        b.state.policy.set("daily_loss", "5", false).unwrap();
+        b.exposure.cash = n(100);
+        let id = InstrumentId::new("X").unwrap();
+        b.exposure.amounts.insert(id.clone(), n(1));
+        let t = Cut {
+            epoch: 1,
+            generation: 1,
+            sequence: 1,
+            start: 1,
+            wall: 1,
+        };
+        b.valid = true;
+        assert!(b.observe(t).is_err());
+        assert!(b.blocked(0));
+        assert!(b.latest.is_none());
+        b.exposure.marks.insert(id.clone(), (n(10), 5));
+        b.exposure.priced = n(10);
+        b.exposure.expirations.insert((5, id));
+        b.observe(t).unwrap();
+        assert_eq!(b.latest.unwrap().equity, n(110));
+        assert!(!b.blocked(0));
+        assert!(b.observe(Cut { start: 5, ..t }).is_err());
+        assert!(b.blocked(0));
+    }
+}

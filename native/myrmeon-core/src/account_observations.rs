@@ -15,6 +15,7 @@ pub(super) struct AccountObservations {
     conflicts: BTreeMap<Digest, Json>,
     pub(super) decision_conflicts: BTreeMap<Digest, Json>,
     settlements: BTreeMap<String, Json>,
+    transfers: BTreeMap<AssetId,Cash>,
     // Funding can arrive without a strategy field. Retain the actual cash recipient
     // separately from the unmodified venue witness, including across later allocations.
     funding_owners: BTreeMap<String, StrategyId>,
@@ -218,6 +219,7 @@ impl AccountObservations {
             conflicts: entries("conflicts")?,
             decision_conflicts: entries("decision_conflicts")?,
             settlements: map("settlements")?.clone(),
+            transfers:BTreeMap::new(),
             funding_owners: match value.get("funding_owners") {
                 None => BTreeMap::new(),
                 Some(_) => map("funding_owners")?.iter().map(|(key, owner)| {
@@ -261,6 +263,10 @@ impl AccountObservations {
         };
         for (key, row) in &state.settlements {
             let kind = row.str_field("kind")?;
+            if kind=="TRANSFER" {
+                let amount=state.transfers.entry(AssetId::new(row.str_field("asset")?)?).or_default();
+                *amount=amount.checked_add(Cash::parse(row.str_field("amount")?)?)?;
+            }
             if kind == "ACCOUNT_FEE" && !Cash::parse(row.str_field("amount")?)?.is_zero() {
                 state.unattributed_cost_count += 1;
             }
@@ -326,6 +332,9 @@ fn accumulated(map: &mut BTreeMap<AssetId, Cash>, asset: &AssetId, delta: Cash) 
 impl EconomicCore {
     /// Observation token for the managed USD-M account. Journal decisions keep their
     /// public financial revisions even when they made no economic change.
+    pub fn external_transfers(&self,asset:&AssetId)->Cash{
+        self.account_observations.transfers.get(asset).copied().unwrap_or_default()
+    }
     pub fn usdm_funding_economic_sequence(&self) -> u64 {
         self.account_observations.usdm_economic_sequence
     }
@@ -1419,8 +1428,12 @@ impl EconomicCore {
                     .suspense(&asset)
                     .checked_add(old_due)?
                     .checked_sub(due)?;
+                let net=if kind=="TRANSFER" {
+                    Some(self.external_transfers(&asset).checked_add(amount)?)
+                }else{None};
                 self.ledger
                     .install_unallocated(&asset, balance.max(Cash::ZERO))?;
+                if let Some(net)=net {self.account_observations.transfers.insert(asset.clone(),net);}
                 self.ledger
                     .commit_suspense(BTreeMap::from([(asset.clone(), suspense)]));
                 self.account_observations.unattributed_cost_count = cost_count;

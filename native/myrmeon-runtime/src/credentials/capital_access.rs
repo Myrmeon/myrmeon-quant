@@ -21,6 +21,7 @@ pub(crate) struct Capability {
     pub(crate) task_id: String,
     pub(crate) use_contracts: bool,
     pub(crate) manage: bool,
+    pub(crate) risk_select:bool,
     allocations: BTreeSet<String>,
     instruments: BTreeSet<String>,
     expires_at_ms: u64,
@@ -42,15 +43,16 @@ impl Capability {
         let expires_at_ms = row.uint_field("expires_at_ms")?;
         let use_contracts = row.bool_field("use_contracts")?;
         let manage = row.bool_field("manage")?;
+        let risk_select=row.config_bool("risk_select")?.unwrap_or(false);
         let allocations = id_set(row, "allocation_ids")?;
         let instruments = id_set(row, "instruments")?;
         if !identifier(principal) || !identifier(grant_id) || !identifier(task) || generation == 0
-            || !use_contracts && !manage || !live_time(expires_at_ms)
+            || !use_contracts && !manage && !risk_select || !live_time(expires_at_ms)
         {
             return Err(error("CAPITAL_CAPABILITY_INVALID_SCOPE"));
         }
         Ok(Self { principal: principal.into(), grant: CapitalGrantRef { grant_id: grant_id.into(), generation },
-            task_id: task.into(), use_contracts, manage, allocations, instruments, expires_at_ms,
+            task_id: task.into(), use_contracts, manage, risk_select, allocations, instruments, expires_at_ms,
             credential_binding: Digest::parse_hex(row.str_field("credential_binding")?)? })
     }
 
@@ -117,7 +119,7 @@ pub(crate) fn authenticate(config: &ServiceConfig, token: &str) -> Result<Capabi
 }
 
 pub(super) fn issue(store: &Store, lane: &ServiceConfig, binding: Digest, request: &Json) -> Result<Json> {
-    fields(request, &["principal", "grant_id", "grant_generation", "task_id", "allocation_ids", "instruments", "use_contracts", "manage", "expires_at_ms"])?;
+    fields(request, &["principal", "grant_id", "grant_generation", "task_id", "allocation_ids", "instruments", "use_contracts", "manage", "risk_select", "expires_at_ms"])?;
     let row = request.clone().set("timeline", Json::str(&lane.timeline)).set("credential_binding", Json::str(binding.hex()));
     let capability = Capability::parse(&row)?;
     if capability.instruments.iter().any(|instrument| instrument != &lane.instrument && !lane.spot_instruments.contains_key(instrument)) {

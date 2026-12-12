@@ -14,6 +14,8 @@ pub(crate) struct Fence {
     pub valid_until: Option<i64>,
     pub conflict: bool,
     pub loss: bool,
+    pub mark_until: Option<i64>,
+    pub strategy_expiry: BTreeMap<StrategyId, i64>,
     pub strategies: BTreeSet<StrategyId>,
 }
 impl Fence {
@@ -21,6 +23,11 @@ impl Fence {
         self.conflict
             || !reduction
                 && (self.loss
+                    || self.mark_until.is_some_and(|t| now >= t)
+                    || self
+                        .strategy_expiry
+                        .get(strategy)
+                        .is_some_and(|t| now >= *t)
                     || self.strategies.contains(strategy)
                     || self.valid_until.is_some_and(|t| now >= t))
     }

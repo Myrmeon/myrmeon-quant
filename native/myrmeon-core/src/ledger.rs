@@ -770,7 +770,7 @@ impl DomainLedger {
         self.suspense.iter().any(|(asset, delta)| delta.is_negative() && delta.raw().unsigned_abs()>self.unallocated(asset).raw() as u128)
     }
 
-    pub(crate) fn accounted_assets(&self) -> std::collections::BTreeSet<AssetId> {
+    pub fn accounted_assets(&self) -> std::collections::BTreeSet<AssetId> {
         self.unallocated.keys().chain(self.suspense.keys()).chain(self.retained_profit.keys()).cloned()
             .chain(self.strategies.values().flat_map(|book| book.assets.assets().map(|(asset, _)| asset.clone())))
             .collect()

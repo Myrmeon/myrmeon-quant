@@ -1,5 +1,6 @@
 //! One bounded observer per configured lane. No posting, no polling on the writer.
 use super::*;
+pub(super) mod loss;
 use crate::account_watch::{unavailable, Fence, Read, Snapshot};
 
 const ACCOUNT: &str = "account-watch";
@@ -145,9 +146,11 @@ impl Watch {
 }
 #[derive(Default)]
 pub(super) struct Protection {
+    limits: loss::Limits,
     fence: Fence,
     watch: Option<Watch>,
     blocked: bool,
+    release: Option<u64>,
 }
 pub(super) fn watching(config: &ServiceConfig) -> Result<bool> {
     let Some(v) = &config.execution_risk else {
@@ -191,19 +194,36 @@ pub(super) fn init(rt: &mut Runtime, read: Option<Read>) -> Result<()> {
         )?);
         p.fence.valid_until = Some(0);
     }
+    loss::init(rt, &mut p)?;
     if p.fence != Fence::default() {
         rt.gateway.set_risk_fence(p.fence.clone());
     }
     rt.protection = p;
+    if rt.core().pending_event_count() > 0 {
+        flush_core_events(rt);
+    }
     Ok(())
 }
 pub(super) fn tick(rt: &mut Runtime) {
     if rt.protection.watch.is_none() {
-        return;
+        return loss::maintain(rt, false);
     }
     let mut p = std::mem::take(&mut rt.protection);
     let old = p.fence.clone();
+    if p.release
+        .is_some_and(|seq| seq <= rt.journal.durable_prefix())
+    {
+        p.fence.conflict = false;
+        p.release = None;
+        // A temporary failure during the ACK window never grants a fresh lease.
+        if p.watch.as_ref().is_none_or(|w| {
+            w.outcome != "MATCHED" || !w.verified.is_some_and(|c| c.matches(Cut::here(rt), w.ttl))
+        }) {
+            p.fence.valid_until = Some(0);
+        }
+    }
     let change = p.watch.as_mut().unwrap().poll(rt, &mut p.fence);
+    let new_proof = old.valid_until != p.fence.valid_until;
     if p.fence != old {
         rt.gateway.set_risk_fence(p.fence.clone());
     }
@@ -235,6 +255,7 @@ pub(super) fn tick(rt: &mut Runtime) {
         }
     }
     rt.protection = p;
+    loss::maintain(rt, new_proof);
 }
 impl Protection {
     pub(super) fn deny(&self, proposal: &DecisionProposal, mono: &MonoTime) -> bool {
@@ -282,6 +303,7 @@ impl Protection {
             .unwrap_or(Json::Null);
         Json::object()
             .set("account_watch", watch)
+            .set("loss_limits", self.limits.view(rt))
             .set("conflict", Json::Bool(self.fence.conflict))
             .set("risk_event_error", Json::Bool(self.blocked))
             .set(

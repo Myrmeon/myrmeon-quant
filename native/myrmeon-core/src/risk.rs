@@ -65,6 +65,7 @@ pub struct RiskLimits {
     pub max_in_flight_notional: Cash,
     pub max_open_orders: usize,
     pub max_position_notional: Cash,
+    pub max_account_position_notional: Cash,
     pub price_band_bps: Bps,
 }
 
@@ -76,6 +77,7 @@ impl Default for RiskLimits {
             max_in_flight_notional: Cash::from_raw(10_000_000_000_000_000),
             max_open_orders: 1024,
             max_position_notional: Cash::ZERO,
+            max_account_position_notional: Cash::ZERO,
             price_band_bps: Bps::ONE_HUNDRED_PERCENT,
         }
     }
@@ -288,6 +290,7 @@ mod tests {
             max_in_flight_notional: Cash::parse("2000").unwrap(),
             max_open_orders: 2,
             max_position_notional: Cash::ZERO,
+            max_account_position_notional: Cash::ZERO,
             price_band_bps: Bps(100),
         };
         let price = Price::parse("100").unwrap();

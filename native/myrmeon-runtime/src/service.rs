@@ -561,6 +561,8 @@ impl ServiceConfig {
                 min_order_notional: Cash::parse(jsonutil::string(limits, "min_order_notional")?.as_str())?,
                 max_in_flight_notional: Cash::parse(jsonutil::string(limits, "max_in_flight_notional")?.as_str())?,
                 max_open_orders: usize::try_from(limits.int_field("max_open_orders")?).map_err(|_| EconError::InvalidInput("invalid max_open_orders".into()))?,
+                max_account_position_notional: limits.config_str("max_account_position_notional")?
+                    .map(Cash::parse).transpose()?.unwrap_or_default(),
                 max_position_notional: limits.config_str("max_position_notional")?
                     .map(|v| Cash::parse(&v))
                     .transpose()?
@@ -6683,7 +6685,19 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                     deadline = Some(tighter);
                 }
             }
-            reference.insert(instrument.clone(), basis.price);
+            // Preserve the exact trigger book for execution. Revalue existing
+            // inventory against the newest visible, trusted service price.
+            let mark = if runtime.config.product==Product::Spot &&
+                (runtime.config.limits.max_position_notional.is_positive() || runtime.config.limits.max_account_position_notional.is_positive())
+                && matches!(action,Action::PlaceIoc{side:myrmeon_core::ids::Side::Buy,..}|Action::PlaceNative{side:myrmeon_core::ids::Side::Buy,..}) {
+                let Some(price)=runtime.execution_books.get(instrument)
+                    .filter(|b|protocol::execution_cut_visible_at(&b.cut_ref,&visible_at))
+                    .and_then(|b|b.last_price.or_else(||b.bids.first().map(|l|l.price))) else {
+                        return refuse_proposal(runtime,session_id,&proposal,"POSITION_LIMIT_PRICE_REQUIRED");
+                    };
+                price
+            }else{basis.price};
+            reference.insert(instrument.clone(), mark);
             if let Some(book) = &basis.book { execution_books.insert(instrument.clone(), book.clone()); }
             if let Some(ticket) = &basis.market {
                 market_tickets.insert(instrument.clone(), ticket.clone());
@@ -10208,6 +10222,7 @@ mod i05_merge_tests {
                 max_in_flight_notional: Cash::parse("200000").unwrap(),
                 max_open_orders: 64,
                 max_position_notional: Cash::ZERO,
+                max_account_position_notional: Cash::ZERO,
                 price_band_bps: Bps::ONE_HUNDRED_PERCENT,
             },
             capital: CapitalAuthorization::fixed(Cash::parse("100000").unwrap()),

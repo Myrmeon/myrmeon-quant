@@ -249,6 +249,11 @@ pub(super) fn query(rt: &Runtime, req: &Json) -> Result<Json> {
                     Json::str(limits.max_position_notional.to_canonical()),
                 )
                 .set(
+                    "max_account_position_notional",
+                    Json::str(limits.max_account_position_notional.to_canonical()),
+                )
+                .set("risk_contract_version",Json::str(&rt.config.risk_contract_version))
+                .set(
                     "domain_cap",
                     Json::str(rt.config.capital.cap.to_canonical()),
                 )

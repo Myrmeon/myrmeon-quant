@@ -11,6 +11,9 @@ mod account_observations;
 mod compact_recovery_image;
 #[path = "core_capital.rs"]
 mod core_capital;
+#[path = "position_limit.rs"]
+mod position_limit;
+pub use position_limit::VERSION as POSITION_RISK_VERSION;
 #[path = "order_archive.rs"]
 mod order_archive;
 pub use order_archive::HistoricalOrderReader;
@@ -535,6 +538,7 @@ mod order_scan_index {
         estimates: BTreeSet<LogicalOrderId>,
         unknown_count: usize,
         buy_fees: BuyFees,
+        pub(super) exposure: Option<Box<super::position_limit::Outstanding>>,
         // Cache only order deltas, never settled balances or pending-fill decisions.
         projection: RefCell<BTreeMap<ProjectionKey, Option<Cash>>>,
     }
@@ -592,9 +596,11 @@ mod order_scan_index {
             sync_extra(&mut self.discrepancies, &mut self.estimates, id, &entry);
             if let Some(old) = self.all.get(&id) {
                 self.buy_fees.adjust(old, false);
+            if let Some(v)=self.exposure.as_mut(){v.adjust(old, false);}
                 self.unknown_count -= usize::from(old.state == OrderState::Unknown);
             }
             self.buy_fees.adjust(&entry, true);
+            if let Some(v)=self.exposure.as_mut(){v.adjust(&entry, true);}
             self.unknown_count += usize::from(entry.state == OrderState::Unknown);
             self.all.insert(id, entry)
         }
@@ -607,6 +613,7 @@ mod order_scan_index {
             self.estimates.remove(id);
             self.unknown_count -= usize::from(value.state == OrderState::Unknown);
             self.buy_fees.adjust(&value, false);
+            if let Some(v)=self.exposure.as_mut(){v.adjust(&value, false);}
             Some(value)
         }
         pub(super) fn clear(&mut self) {
@@ -616,14 +623,16 @@ mod order_scan_index {
             self.estimates.clear();
             self.unknown_count = 0;
             self.buy_fees = BuyFees::default();
+            if let Some(v)=self.exposure.as_mut(){**v=Default::default();}
             self.projection.get_mut().clear();
         }
         pub(super) fn get_mut(&mut self, id: &LogicalOrderId) -> Option<OrderEdit<'_>> {
             let entry = self.all.get_mut(id)?;
             self.projection.get_mut().clear();
             self.buy_fees.adjust(entry, false);
+            if let Some(v)=self.exposure.as_mut(){v.adjust(entry, false);}
             self.unknown_count -= usize::from(entry.state == OrderState::Unknown);
-            Some(OrderEdit { id: *id, entry, scan: &mut self.scan,
+            Some(OrderEdit { id: *id, entry, exposure:&mut self.exposure, scan: &mut self.scan,
                 discrepancies: &mut self.discrepancies, estimates: &mut self.estimates,
                 unknown_count: &mut self.unknown_count, buy_fees: &mut self.buy_fees })
         }
@@ -668,6 +677,7 @@ mod order_scan_index {
     // return/error. No state is serialized or independently authoritative.
     pub(super) struct OrderEdit<'a> {
         id: LogicalOrderId,
+        exposure: &'a mut Option<Box<super::position_limit::Outstanding>>,
         entry: &'a mut OrderEntry,
         scan: &'a mut BTreeSet<LogicalOrderId>,
         discrepancies: &'a mut BTreeSet<LogicalOrderId>,
@@ -688,6 +698,7 @@ mod order_scan_index {
             sync_extra(&mut *self.discrepancies, &mut *self.estimates, self.id, &*self.entry);
             *self.unknown_count += usize::from(self.entry.state == OrderState::Unknown);
             self.buy_fees.adjust(&*self.entry, true);
+            if let Some(v)=self.exposure.as_mut(){v.adjust(self.entry, true);}
         }
     }
 }
@@ -708,6 +719,7 @@ pub struct EconomicCore {
     perp_execution_policies: Vec<crate::perp_execution::PerpExecutionPolicy>,
     paper_margin_policy_recorded: bool,
     orders: OrderTable,
+    position_inventory: Option<Box<position_limit::Inventory>>,
     archived: order_archive::ArchivedOrders,
     client_index: std::collections::BTreeMap<String, LogicalOrderId>,
     venue_index: std::collections::BTreeMap<String, LogicalOrderId>,
@@ -810,7 +822,11 @@ impl EconomicCore {
             d.product != Product::Perpetual && !d.settlement_assets.contains(&config.base) {
             return Err(EconError::InvalidInput("execution assets outside the domain's approved settlement assets".into()));
         }
+        if config.limits.max_account_position_notional.is_positive() && config.risk_contract_version != POSITION_RISK_VERSION {
+            return Err(EconError::InvalidInput("account position limits require explicit myrmeon-risk/2 authorization".into()));
+        }
         if config.limits.max_position_notional.is_negative()
+            || config.limits.max_account_position_notional.is_negative()
             || config.capital.cap.is_negative()
             || config
                 .capital
@@ -846,7 +862,12 @@ impl EconomicCore {
         }
         config.limits.check_position(Cash::ZERO, Cash::ZERO)?;
         let next_client_ordinal = config.next_client_ordinal;
+        let enabled = config.risk_contract_version==POSITION_RISK_VERSION &&
+            (config.limits.max_account_position_notional.is_positive() || config.limits.max_position_notional.is_positive());
+        let mut orders=OrderTable::default();
+        if enabled {orders.exposure=Some(Default::default());}
         Ok(EconomicCore {
+            position_inventory:(enabled && config.descriptor.product!=Product::Perpetual).then(Default::default),
             additional_spot_bases: Default::default(),
             config,
             ledger: DomainLedger::new(),
@@ -856,7 +877,7 @@ impl EconomicCore {
             perp_hedge_mode: false,
             perp_execution_policies: Vec::new(),
             paper_margin_policy_recorded: false,
-            orders: Default::default(),
+            orders,
             archived: Default::default(),
             client_index: Default::default(),
             venue_index: Default::default(),
@@ -1028,6 +1049,8 @@ impl EconomicCore {
     }
 
     pub fn ledger_mut(&mut self) -> &mut DomainLedger {
+        // Direct administrative mutation invalidates the derived view.
+        if let Some(index)=self.position_inventory.as_mut(){index.invalid=true;}
         &mut self.ledger
     }
 
@@ -2100,6 +2123,9 @@ impl EconomicCore {
         if self.ledger.strategy(&proposal.strategy_instance).is_none() {
             self.ledger.ensure_strategy(&proposal.strategy_instance);
         }
+        if self.position_inventory.is_some() && self.config.descriptor.product==Product::PredictionClaim {
+            self.ledger.restore_managed_lot_basis(&proposal.strategy_instance)?;
+        }
         // Prepare phase: every check that can fail runs before the first mutation, and
         // reservation needs are accumulated per (strategy, asset) so multi-action
         // proposals are checked against the cumulative requirement, not per action.
@@ -2239,7 +2265,14 @@ impl EconomicCore {
             } else {
                 None
             };
-            if *product == Product::PredictionClaim && *side == Side::Buy && self.config.limits.max_position_notional.is_positive() {
+            if *side==Side::Buy && self.config.limits.max_position_notional.is_positive()
+                && self.config.risk_contract_version!=POSITION_RISK_VERSION && *product==Product::Spot
+                && self.config.descriptor.mode!=Mode::Backtest {
+                return Ok(self.reject(proposal,"POSITION_LIMIT_RECONFIRM_REQUIRED",
+                    "legacy Spot cap was unenforced; approve myrmeon-risk/2 at the current reference before new buys",logical,mono));
+            }
+            if *product == Product::PredictionClaim && *side == Side::Buy && self.config.limits.max_position_notional.is_positive()
+                && self.config.risk_contract_version!=POSITION_RISK_VERSION {
                 return Ok(self.reject(proposal,"PREDICTION_POSITION_LIMIT_UNDEFINED",
                     "configured position-notional cap needs an explicit outcome valuation basis",logical,mono));
             }
@@ -2525,7 +2558,9 @@ impl EconomicCore {
                         return Ok(self.reject(
                             proposal,
                             "POSITION_LIMIT",
-                            &err.to_string(),
+                            &format!("scope=strategy basis=gross_margin_notional instrument={} occupied={} pending={} increment={} limit={} reason={err}",
+                                instrument.as_str(),occupied.to_canonical(),same_notional.max(at_current_price).checked_add(other_hedge_notional)?.to_canonical(),
+                                price.mul_qty_ceil(*qty)?.to_canonical(),self.config.limits.max_position_notional.to_canonical()),
                             logical,
                             mono,
                         ));
@@ -2668,6 +2703,13 @@ impl EconomicCore {
                     .entry((entry.strategy.clone(), asset.clone()))
                     .or_insert((Cash::ZERO, "INSUFFICIENT_FEE_ASSET"));
                 total.0 = total.0.checked_add(*max_per_order)?;
+            }
+            if self.orders.exposure.is_some() {
+                match self.check_position_v2(&entry, reference, &pending) {
+                    Ok(None)=>(),
+                    Ok(Some((code,detail)))=>return Ok(self.reject(proposal,code,&detail,logical,mono)),
+                    Err(error)=>return Ok(self.reject(proposal,"POSITION_LIMIT_UNPROVEN",&error.to_string(),logical,mono)),
+                }
             }
             entry.opportunity_occurrence=opportunity.clone();
             let intent = BehaviorIntent {
@@ -4053,6 +4095,7 @@ impl EconomicCore {
             });
         }
         self.ledger.commit_fill(&order.strategy, ledger, lots);
+        self.refresh_position_inventory(&order.strategy, &base);
         if order.product == Product::Perpetual {
             self.perp.commit_position(&order.strategy, perp);
         }
@@ -4132,6 +4175,10 @@ impl EconomicCore {
             None=>match order.side {Side::Buy=>report.price.mul_qty_ceil(report.qty)?,Side::Sell=>report.price.mul_qty_floor(report.qty)?},
         };
         if order.product==Product::PredictionClaim && report.fee_asset!=self.config.quote {return Err(EconError::InvalidInput("unrecognized claim fee asset".into()));}
+        if self.orders.exposure.is_some() && order.product==Product::Spot && order.side==Side::Buy
+            && order.buy_budget.is_none() && order.native_order.as_ref().is_some_and(|terms| terms.quote_notional_limit.is_some() || terms.exchange_order_count()>1) {
+            order.spent_principal=order.spent_principal.checked_add(principal)?;
+        }
         let need=principal.checked_add(quote_fee)?;
         match order.side {
             Side::Buy => {
@@ -4748,7 +4795,9 @@ impl EconomicCore {
         {
             return Err(EconError::Conflict { what: "whole-side close retains ownership until terminal reconciliation" });
         }
-        self.ledger.allocate(strategy, asset, amount)
+        self.ledger.allocate(strategy, asset, amount)?;
+        if asset!=&self.config.quote { self.refresh_position_inventory(strategy,asset); }
+        Ok(())
     }
 
     pub fn allocate_inventory(
@@ -4767,7 +4816,12 @@ impl EconomicCore {
                 "allocate third-asset fee balance in native units without an inventory cost lot",
             ));
         }
-        self.ledger.allocate_inventory(strategy, asset, qty, cost)
+        self.ledger.allocate_inventory(strategy, asset, qty, cost)?;
+        if self.position_inventory.is_some() {
+            if self.config.descriptor.product==Product::PredictionClaim { self.ledger.restore_managed_lot_basis(strategy)?; }
+            self.refresh_position_inventory(strategy,asset);
+        }
+        Ok(())
     }
 
     /// Deterministic canonical snapshot of all economic state (no outbox, no replay cache).
@@ -5064,6 +5118,7 @@ impl EconomicCore {
                 .get("ledger")
                 .ok_or_else(|| EconError::InvalidJson("missing ledger".into()))?,
         )?;
+        core.rebuild_position_inventory()?;
         core.perp = PerpLedger::from_state_json(
             state
                 .get("perp")
@@ -6219,6 +6274,9 @@ impl EconomicCore {
                 });
             }
             self.ledger.ensure_strategy(&order.strategy);
+            if self.position_inventory.is_some() && order.product==Product::PredictionClaim {
+                self.ledger.restore_managed_lot_basis(&order.strategy)?;
+            }
             self.client_index
                 .insert(order.client_order_id.as_str().to_string(), order.id);
             self.orders.insert(order.id, order);
@@ -6656,6 +6714,7 @@ mod tests {
                 max_in_flight_notional: Cash::parse("20000").unwrap(),
                 max_open_orders: 8,
                 max_position_notional: Cash::ZERO,
+                max_account_position_notional: Cash::ZERO,
                 price_band_bps: Bps::ONE_HUNDRED_PERCENT,
             },
             capital: CapitalAuthorization::fixed(Cash::parse("10000").unwrap()),

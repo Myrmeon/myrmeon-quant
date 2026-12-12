@@ -351,6 +351,7 @@ impl E2e {
                 max_in_flight_notional: Cash::parse("20000").unwrap(),
                 max_open_orders: 16,
                 max_position_notional: Cash::ZERO,
+                max_account_position_notional: Cash::ZERO,
                 price_band_bps: Bps::ONE_HUNDRED_PERCENT,
             },
             capital: CapitalAuthorization::fixed(Cash::parse("10000").unwrap()),

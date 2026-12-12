@@ -82,6 +82,7 @@ fn domain_config(
             max_in_flight_notional: cash("200000"),
             max_open_orders: 64,
             max_position_notional: Cash::ZERO,
+            max_account_position_notional: Cash::ZERO,
             price_band_bps: Bps::ONE_HUNDRED_PERCENT,
         },
         capital: CapitalAuthorization::fixed(cash("100000")),

@@ -754,7 +754,7 @@ impl OrderEntry {
             row.set("reserved_fee", cash_json(self.reserved_fee))
         };
         let row = if let Some(origin)=&self.opportunity_occurrence {row.set("opportunity_occurrence",Json::str(origin.clone()))} else {row};
-        let row=match self.buy_budget {Some(b)=>b.write_for(self.product, row).set("spent_principal",cash_json(self.spent_principal)),None=>row};
+        let row=match self.buy_budget {Some(b)=>b.write_for(self.product, row).set("spent_principal",cash_json(self.spent_principal)),None if self.spent_principal.is_positive()=>row.set("spent_principal",cash_json(self.spent_principal)),None=>row};
         let row = if let Some(qty) = self.close_activation_qty {
             row.set("close_activation_qty", cash_json(qty)).set("close_position_discrepancy", Json::Bool(self.close_position_discrepancy))
         } else { row };

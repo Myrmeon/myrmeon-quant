@@ -173,6 +173,7 @@ impl DataQualityPolicy {
 pub struct BacktestRiskConfig {
     pub capital: CapitalAuthorization,
     pub max_position_notional: Cash,
+    pub max_account_position_notional: Cash,
     pub max_order_notional: Cash,
     pub min_order_notional: Cash,
     pub max_in_flight_notional: Cash,
@@ -186,7 +187,7 @@ impl BacktestRiskConfig {
     pub fn from_json(value: &Json) -> Result<BacktestRiskConfig> {
         value.config_fields("replay.risk",&["capital","limits","order_deadline_ns","risk_contract_version"])?;
         let limits = jsonutil::object(value, "limits")?;
-        limits.config_fields("replay.risk.limits",&["max_position_notional","max_order_notional","min_order_notional",
+        limits.config_fields("replay.risk.limits",&["max_account_position_notional","max_position_notional","max_order_notional","min_order_notional",
             "max_in_flight_notional","max_open_orders","price_band_bps"])?;
         Ok(BacktestRiskConfig {
             capital: match value.get("capital") {
@@ -194,7 +195,9 @@ impl BacktestRiskConfig {
                 Some(v) => myrmeon_core::state::capital_from_json(v)?,
                 None => return Err(EconError::InvalidInput("missing replay capital".into())),
             },
-            max_position_notional: limits.config_str("max_position_notional")?
+            max_account_position_notional: limits.config_str("max_account_position_notional")?
+                    .map(Cash::parse).transpose()?.unwrap_or_default(),
+                max_position_notional: limits.config_str("max_position_notional")?
                 .map(|v| Cash::parse(&v))
                 .transpose()?
                 .unwrap_or(Cash::ZERO),
@@ -226,6 +229,7 @@ impl BacktestRiskConfig {
             max_in_flight_notional: self.max_in_flight_notional,
             max_open_orders: self.max_open_orders,
             max_position_notional: self.max_position_notional,
+            max_account_position_notional: self.max_account_position_notional,
             price_band_bps: self.price_band_bps,
         }
     }
@@ -242,25 +246,7 @@ impl BacktestRiskConfig {
             )
             .set(
                 "limits",
-                Json::object()
-                    .set(
-                        "max_order_notional",
-                        Json::str(self.max_order_notional.to_canonical()),
-                    )
-                    .set(
-                        "min_order_notional",
-                        Json::str(self.min_order_notional.to_canonical()),
-                    )
-                    .set(
-                        "max_in_flight_notional",
-                        Json::str(self.max_in_flight_notional.to_canonical()),
-                    )
-                    .set(
-                        "max_position_notional",
-                        Json::str(self.max_position_notional.to_canonical()),
-                    )
-                    .set("max_open_orders", Json::int(self.max_open_orders as i64))
-                    .set("price_band_bps", Json::int(self.price_band_bps.raw() as i64)),
+                myrmeon_core::state::limits_to_json(&self.limits()),
             )
             .set("order_deadline_ns", Json::int(self.order_deadline_ns))
             .set(
@@ -1218,6 +1204,7 @@ fn run_once(
                 max_in_flight_notional: Cash::parse("200000").unwrap(),
                 max_open_orders: 16,
                 max_position_notional: Cash::ZERO,
+                max_account_position_notional: Cash::ZERO,
                 price_band_bps: Bps::ONE_HUNDRED_PERCENT,
             }),
         capital: config
@@ -2334,6 +2321,7 @@ fn run_plan_inner(
                 max_in_flight_notional: Cash::parse("200000").unwrap(),
                 max_open_orders: 16,
                 max_position_notional: Cash::ZERO,
+                max_account_position_notional: Cash::ZERO,
                 price_band_bps: Bps::ONE_HUNDRED_PERCENT,
             },
             CapitalAuthorization::fixed(Cash::parse("100000").unwrap()),

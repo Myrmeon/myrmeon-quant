@@ -106,8 +106,12 @@ fn descriptor_from_json(value: &Json) -> Result<DomainDescriptor> {
     })
 }
 
-fn limits_to_json(limits: &RiskLimits) -> Json {
-    Json::object()
+pub fn limits_to_json(limits: &RiskLimits) -> Json {
+    let mut value=Json::object();
+    if !limits.max_account_position_notional.is_zero() {
+        value=value.set("max_account_position_notional", cash_to_json(limits.max_account_position_notional));
+    }
+    value
         .set("max_order_notional", cash_to_json(limits.max_order_notional))
         .set("min_order_notional", cash_to_json(limits.min_order_notional))
         .set(
@@ -136,6 +140,8 @@ fn limits_from_json(value: &Json) -> Result<RiskLimits> {
         max_in_flight_notional: cash_from_json(value, "max_in_flight_notional")?,
         max_open_orders: value.int_field("max_open_orders")? as usize,
         max_position_notional: cash_from_json(value, "max_position_notional")?,
+        max_account_position_notional: value.get("max_account_position_notional")
+            .map(|_| cash_from_json(value, "max_account_position_notional")).transpose()?.unwrap_or_default(),
         price_band_bps: Bps(price_band_raw),
     })
 }

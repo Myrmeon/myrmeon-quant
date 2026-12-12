@@ -3945,7 +3945,17 @@ struct Runtime {
     run_id: String,
 }
 
+// Valuation is an owner-side risk check. A newer book received while a
+// decision was in flight may reprice inventory, never the decision itself.
+fn valuation_time(timeline: &TimelineId, horizon: i64, wall: i64, origin: i64, now: i64) -> LogicalTime {
+    LogicalTime::new(timeline.clone(), horizon.max(wall.saturating_add(now.saturating_sub(origin))))
+}
+
 impl Runtime {
+    fn risk_time(&self, mono: i64) -> LogicalTime {
+        valuation_time(&self.timeline, self.logical_horizon, self.start_wall, self.start_mono, mono)
+    }
+
     /// The domain sees financial facts in its single-writer order; venue occurrence
     /// and the actual writer/receipt monotonic stamps remain in the event envelope.
     fn visible_time(&mut self, at:&MonoTime, venue:Option<&LogicalTime>)->LogicalTime {
@@ -6718,8 +6728,9 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             if runtime.config.product==Product::Spot &&
                 (runtime.config.limits.max_position_notional.is_positive() || runtime.config.limits.max_account_position_notional.is_positive())
                 && matches!(action,Action::PlaceIoc{side:myrmeon_core::ids::Side::Buy,..}|Action::PlaceNative{side:myrmeon_core::ids::Side::Buy,..}) {
+                let valuation = runtime.risk_time(mono.ticks_ns);
                 let Some(price)=runtime.execution_books.get(instrument)
-                    .filter(|b|protocol::execution_cut_visible_at(&b.cut_ref,&visible_at))
+                    .filter(|b|protocol::execution_cut_visible_at(&b.cut_ref,&valuation))
                     .and_then(|b|b.last_price.or_else(||b.bids.first().map(|l|l.price))) else {
                         return refuse_proposal(runtime,session_id,&proposal,"POSITION_LIMIT_PRICE_REQUIRED");
                     };
@@ -10341,6 +10352,26 @@ mod i05_merge_tests {
         old.retain(|_,v| v.instrument != b);
         assert_eq!(cache.prices.keys().collect::<Vec<_>>(), old.keys().collect::<Vec<_>>());
         assert!(cache.expiry.is_empty());
+    }
+
+    #[test]
+    fn queued_decision_can_revalue_inventory_without_moving_its_pin() {
+        let timeline = TimelineId::new("owner-clock").unwrap();
+        let mut newer = cut_ref("sim-BTCUSDT", 2, &timeline).unwrap();
+        newer.logical_time = LogicalTime::new(timeline.clone(), 110);
+        newer.available_at_ns = 112;
+        newer.original_deadline_ns = 120;
+        let trigger = LogicalTime::new(timeline.clone(), 100);
+        let visible = |mono| protocol::execution_cut_visible_at(
+            &newer, &valuation_time(&timeline, 100, 100, 50, mono));
+        assert!(!protocol::execution_cut_visible_at(&newer, &trigger));
+        assert!(!visible(61));
+        assert!(visible(62));
+        assert!(visible(70));
+        assert!(!visible(71));
+        assert!(!protocol::execution_cut_visible_at(&newer,
+            &valuation_time(&TimelineId::new("other").unwrap(), 100, 100, 50, 63)));
+        assert_eq!(trigger.ticks_ns, 100);
     }
 
     #[test]

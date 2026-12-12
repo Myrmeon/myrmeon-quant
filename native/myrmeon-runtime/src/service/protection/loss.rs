@@ -477,13 +477,7 @@ impl Exposure {
             return Ok(());
         };
         let t = &cut.cut_ref;
-        let logical = LogicalTime::new(
-            rt.timeline.clone(),
-            rt.logical_horizon.max(
-                rt.start_wall
-                    .saturating_add(now.start.saturating_sub(rt.start_mono)),
-            ),
-        );
+        let logical = rt.risk_time(now.start);
         if !protocol::execution_cut_visible_at(t, &logical) {
             return Ok(());
         }

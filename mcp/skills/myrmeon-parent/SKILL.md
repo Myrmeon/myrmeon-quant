@@ -7,7 +7,9 @@ Use `AGENTS.md` for the shared entry, capability discovery, technical references
 
 Use the [repository research tool index](../../../tools/research/README.md) for Binance Spot and USD-M historical snapshot conversion and native Replay.
 
-For Polymarket studies, use `record_reader.py` to record a public market by Gamma ID. Read its segment report for usable time bounds, order-book and trade coverage, and exclusions. Pass a segment ID and an existing strategy config to `--run-segment` for native Backtest. Use `import_external.py` for PendulumFlow v3 snapshots, price-level deltas and trades. The merged collector projection stays partial even when it matches later snapshot checkpoints. [Research utilities](../../../tools/research/polymarket/README.md)
+Close external studies through the [independent experiment workflow](../../../docs/research-workflow.md#independent-experiments). Pin the report, evidence and parameters, preview registration, verify both lookup directions and keep the ID. A revised rule links its parent. Keep distinct samples and execution assumptions in separate records.
+
+For Polymarket studies, use `record_prediction_books`, `list_prediction_segments` and `select_prediction_segment` for a managed capture and a pinned Backtest submission. For a standalone local capture, use `record_reader.py` to record a public market by Gamma ID. Read its segment report for usable time bounds, order-book and trade coverage, and exclusions. Pass a segment ID and an existing strategy config to `--run-segment` for native Backtest. Use `import_external.py` for PendulumFlow v3 snapshots, price-level deltas and trades. The merged collector projection stays partial even when it matches later snapshot checkpoints. [Research utilities](../../../tools/research/polymarket/README.md)
 
 ## 1. Resume and frame the work
 

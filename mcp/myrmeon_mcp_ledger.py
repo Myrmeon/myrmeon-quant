@@ -2849,6 +2849,7 @@ def _bounded_report(report: dict[str, Any]) -> dict[str, Any]:
         "plan_digest",
         "program_digest",
         "artifact_digest",
+        "market_events",
         "orders",
         "fills",
         "rejected",

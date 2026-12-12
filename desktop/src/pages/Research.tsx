@@ -12,7 +12,7 @@ export function ResearchPage({ language }: { language: Language }) {
   const [notice, setNotice] = useState<string | null>(null);
   const runs = useQuery({
     queryKey: ["runs"],
-    queryFn: researchRuns,
+    queryFn: () => researchRuns(),
     retry: false,
     refetchInterval: selected ? false : 6000,
   });

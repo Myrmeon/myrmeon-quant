@@ -88,6 +88,8 @@ export type ReportPayload = {
     equity_summary?: Record<string, string | number | null>;
     outcome?: { status?: string; reason?: string };
     data_quality?: { sources?: Record<string, unknown>[] };
+    fees?: string;
+    prediction_settlement?: Record<string, unknown>;
     fills?: number;
     orders?: number;
     chart_error?: string;
@@ -123,9 +125,17 @@ export async function captureHistory(
   }
 }
 
-export async function researchRuns(): Promise<{ runs: RunRow[] }> {
+export async function experimentRequest<T>(action: "list" | "read" | "record" | "segments" | "select", input: object): Promise<T> {
   try {
-    return (await invoke("research_runs")) as { runs: RunRow[] };
+    return await invoke<T>("research_experiments", { action, input });
+  } catch (error) {
+    throw normalise(error);
+  }
+}
+
+export async function researchRuns(strategyId?: string): Promise<{ runs: RunRow[] }> {
+  try {
+    return (await invoke("research_runs", {strategyId: strategyId ?? null})) as { runs: RunRow[] };
   } catch (error) {
     throw normalise(error);
   }
@@ -279,6 +289,7 @@ export async function researchTargets(): Promise<{ targets: TargetRow[] }> {
 export async function registerTarget(input: {
   target_id: string; execution_scope: Record<string, string>; base: string; quote: string;
   capital: string; fee_bps: number;
+  prediction_settlement?: { available_at_ns: string; payout_per_share: string; evidence: string };
 }): Promise<{ target_id: string }> {
   try {
     return (await invoke("research_target_register", {
@@ -288,6 +299,7 @@ export async function registerTarget(input: {
       quote: input.quote,
       capital: input.capital,
       feeBps: input.fee_bps,
+      predictionSettlement: input.prediction_settlement ?? null,
     })) as { target_id: string };
   } catch (error) {
     throw normalise(error);
@@ -382,7 +394,7 @@ export type ReportRow = {
   strategy_id: string | null;
   strategy_version: string | null;
   market: string | null;
-  task_ids: string | null;
+  task_ids: string[];
   created_at: string | null;
   bytes: number;
   modified_at_ns: number | string;
@@ -399,9 +411,9 @@ export async function researchReports(): Promise<{ root: string; reports: Report
   }
 }
 
-export async function researchReportMd(id: string): Promise<ReportDetail> {
+export async function researchReportMd(id: string, sha256?: string): Promise<ReportDetail> {
   try {
-    return (await invoke("research_report_md", { id })) as ReportDetail;
+    return (await invoke("research_report_md", { id, sha256: sha256 ?? null })) as ReportDetail;
   } catch (error) {
     throw normalise(error);
   }

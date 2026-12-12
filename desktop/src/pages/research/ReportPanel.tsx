@@ -31,6 +31,8 @@ export function ReportPanel({
     queryFn: () => researchReport(taskId, stepMs),
     retry: false,
     ...auto,
+    refetchInterval: (query) => ["ACCEPTED", "QUEUED", "RUNNING"].includes(String(query.state.data?.task.state))
+      ? 2500 : auto.refetchInterval,
   });
   const summary = report.data?.report?.equity_summary;
   const asset = summary?.quote_asset ? String(summary.quote_asset) : "";
@@ -53,9 +55,13 @@ export function ReportPanel({
         </p>
       ) : null}
       {report.error ? <p className="error">{String(report.error)}</p> : null}
+      {report.data && <p role="status">{String(report.data.task.state)} · {String(report.data.task.detail ?? "")}</p>}
       {report.data?.report ? (
         <>
+          {report.data.task.result_may_be_presented_as_complete === false &&
+            <p className="error">{t(language, "incompleteStudy")}</p>}
           <div className="metrics">
+            <Metric label={t(language, "studyFees")} value={money(report.data.report.fees)} />
             <Metric label={t(language, "openingEquity")} value={money(summary?.opening_equity)} />
             <Metric label={t(language, "closingEquity")} value={money(summary?.closing_equity)} />
             <Metric label={t(language, "netReturn")} value={fraction(summary?.return_fraction)} />
@@ -107,6 +113,10 @@ export function ReportPanel({
               </tbody>
             </table>
           </div>
+          {report.data.report.prediction_settlement && <details>
+            <summary>{t(language, "studySettlement")}</summary>
+            <pre>{JSON.stringify(report.data.report.prediction_settlement, null, 2)}</pre>
+          </details>}
           <dl className="facts">
             <div>
               <dt>{t(language, "reportDigest")}</dt>

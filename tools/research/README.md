@@ -6,3 +6,4 @@ The Windows distribution includes these utilities under `tools/research/`. Run t
 | --- | --- |
 | Binance Spot and USD-M | [Tardis BTCUSDT top-25 snapshot import and native Replay](binance/README.md) |
 | Polymarket | [Reader recording, archived data import and segment Replay](polymarket/README.md) |
+| Polymarket | [Frozen holdout and transaction-cost comparisons](polymarket/README.md#holdout-and-transaction-costs) |

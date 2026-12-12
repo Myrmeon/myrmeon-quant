@@ -37,11 +37,13 @@ GRANT_SCHEMA = "myrmeon-mcp-grants/1"
 APPROVAL_SCHEMA = "myrmeon-mcp-approvals/1"
 
 # Task detail and activity also check task type before applying local read access.
-WORKBENCH_RESEARCH_READS = frozenset({"list_datasets", "get_dataset_quality", "read_market_history",
+WORKBENCH_RESEARCH_READS = frozenset({"list_research_experiments", "read_research_experiment",
+                                      "list_prediction_segments", "list_datasets", "get_dataset_quality", "read_market_history",
                                       "list_backtest_versions", "list_backtest_runs", "read_backtest_result"})
 WORKBENCH_READS = WORKBENCH_RESEARCH_READS | {"get_task", "get_local_activity", "get_storage_usage"}
 # These are exposed UI actions, not a grant: the facade still calls _authorize.
-WORKBENCH_RESEARCH_ACTIONS = frozenset({"submit_backtest", "prepare_backtest_data", "compose_strategy",
+WORKBENCH_RESEARCH_ACTIONS = frozenset({"record_prediction_books", "select_prediction_segment",
+                                      "register_research_experiment", "submit_backtest", "prepare_backtest_data", "compose_strategy",
                                       "prepare_backtest_example", "register_backtest_dataset",
                                       "register_backtest_target", "get_strategy_language"})
 WORKBENCH_TOOLS = WORKBENCH_READS | WORKBENCH_RESEARCH_ACTIONS

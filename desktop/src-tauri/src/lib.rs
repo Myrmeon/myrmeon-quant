@@ -306,8 +306,13 @@ fn research_pending(state: tauri::State<'_, BridgeState>) -> Result<Value, Bridg
 }
 
 #[tauri::command]
-fn research_runs(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
-    with_bridge(&state, "research.runs", json!({}), Ok)
+fn research_experiments(state: tauri::State<'_, BridgeState>, action: String, input: Value) -> Result<Value, BridgeError> {
+    with_bridge(&state, "research.experiments", json!({"action": action, "input": input}), Ok)
+}
+
+#[tauri::command]
+fn research_runs(state: tauri::State<'_, BridgeState>, strategy_id: Option<String>) -> Result<Value, BridgeError> {
+    with_bridge(&state, "research.runs", json!({"strategy_id": strategy_id}), Ok)
 }
 
 #[tauri::command]
@@ -407,6 +412,7 @@ fn research_target_register(
     quote: String,
     capital: String,
     fee_bps: u32,
+    prediction_settlement: Option<Value>,
 ) -> Result<Value, BridgeError> {
     if target_id.is_empty() || target_id.len() > 64 || !execution_scope.is_object() {
         return Err(BridgeError::new("TARGET_INVALID", "id and scope required"));
@@ -418,7 +424,8 @@ fn research_target_register(
         &state,
         "research.target_register",
         json!({"target_id": target_id, "execution_scope": execution_scope,
-               "base": base, "quote": quote, "capital": capital, "fee_bps": fee_bps}),
+               "base": base, "quote": quote, "capital": capital, "fee_bps": fee_bps,
+               "prediction_settlement": prediction_settlement}),
         Ok,
     )
 }
@@ -516,17 +523,17 @@ fn research_reports(state: tauri::State<'_, BridgeState>) -> Result<Value, Bridg
 }
 
 #[tauri::command]
-fn research_report_md(state: tauri::State<'_, BridgeState>, id: String) -> Result<Value, BridgeError> {
+fn research_report_md(state: tauri::State<'_, BridgeState>, id: String, sha256: Option<String>) -> Result<Value, BridgeError> {
     let valid = id.len() <= 300
         && id.ends_with(".md")
         && !id.starts_with('/')
         && !id.contains('\\')
         && id.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || "._- /".contains(c));
+        && id.chars().all(|c| c.is_alphanumeric() || "._- /".contains(c));
     if !valid {
         return Err(BridgeError::new("REPORT_ID_INVALID", ""));
     }
-    with_bridge(&state, "research.report_md", json!({ "id": id }), Ok)
+    with_bridge(&state, "research.report_md", json!({ "id": id, "sha256": sha256 }), Ok)
 }
 
 fn report_id_valid(id: &str) -> bool {
@@ -860,6 +867,7 @@ pub fn run() {
             captures_list,
             captures_history,
             research_runs,
+            research_experiments,
             research_report,
             research_reports,
             research_report_md,

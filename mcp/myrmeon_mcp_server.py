@@ -589,6 +589,7 @@ class ManagementFacade:
         )
         self.principal_state = STATE_DIR / "principals" / sha256_text(PRINCIPAL)
         self.product = product.Product(RESEARCH_CATALOG, self.principal_state, self.bridge, PRINCIPAL, CONTROL_CONFIG)
+        self.product.data_root = DATA_ROOT
         self.ledger = DurableLedger(
             self.principal_state, max_active=LEDGER_MAX_ACTIVE, initiator=MCP_SERVER_NAME
         )
@@ -2923,10 +2924,11 @@ async def on_call_tool(
         )
         return _tool_error(name, "INVALID_ARGUMENTS", str(violation))
     try:
-        if name in product.CAPITAL_ACTIONS or name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
+        if (name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS
+                or name in product.CAPITAL_ACTIONS or name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
                     "list_market_captures", "read_market_capture", "read_recent_market",
                     "submit_single_contract",
-                    "prepare_backtest_data", "submit_backtest", "submit_strategy_plan"):
+                    "prepare_backtest_data", "submit_backtest", "submit_strategy_plan")):
             return await asyncio.to_thread(dispatch_tool, name, raw_arguments)
         return dispatch_tool(name, raw_arguments)
     except PolicyError as error:

@@ -7,6 +7,7 @@ a fixed command whose inputs are identities returned by earlier bridge calls.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -503,15 +504,17 @@ def research_target_register(params):
     if not isinstance(target_id, str) or not IDENTIFIER.fullmatch(target_id):
         raise BridgeFault("TARGET_ID_INVALID")
     scope = params.get("execution_scope")
-    if not isinstance(scope, dict) or scope.get("product") != "SPOT":
+    if not isinstance(scope, dict) or scope.get("product") not in ("SPOT", "PREDICTION_CLAIM"):
         raise BridgeFault("TARGET_SCOPE_INVALID")
     venue, instrument = scope.get("venue"), scope.get("instrument")
     if not isinstance(venue, str) or not IDENTIFIER.fullmatch(venue):
         raise BridgeFault("TARGET_SCOPE_INVALID")
-    if not isinstance(instrument, str) or not IDENTIFIER.fullmatch(instrument):
+    if not isinstance(instrument, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", instrument):
         raise BridgeFault("TARGET_SCOPE_INVALID")
     base, quote = params.get("base"), params.get("quote")
-    if not all(isinstance(value, str) and IDENTIFIER.fullmatch(value) for value in (base, quote)):
+    if scope["product"] == "PREDICTION_CLAIM" and (venue, base, quote) != ("polymarket", instrument, "pUSD"):
+        raise BridgeFault("TARGET_ASSETS_INVALID")
+    if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value) for value in (base, quote)):
         raise BridgeFault("TARGET_ASSETS_INVALID")
     capital = params.get("capital")
     if not isinstance(capital, str) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", capital) or float(capital) <= 0:
@@ -520,10 +523,16 @@ def research_target_register(params):
     if type(fee) is not int or not 0 <= fee <= 10_000:
         raise BridgeFault("TARGET_FEE_INVALID")
     client = researcher()
+    options = {}
+    settlement = params.get("prediction_settlement")
+    if settlement is not None:
+        if not isinstance(settlement, dict) or not re.fullmatch("[0-9]{1,19}", str(settlement.get("available_at_ns"))):
+            raise BridgeFault("PREDICTION_SETTLEMENT_INVALID")
+        options["prediction_settlement"] = {**settlement, "available_at_ns": int(settlement["available_at_ns"])}
     registered = client.request("register_backtest_target", {
         "target_id": target_id,
-        "execution_scope": {"venue": venue, "product": "SPOT", "instrument": instrument},
-        "base": base, "quote": quote, "capital": capital, "fee_bps": fee}, timeout=120)
+        "execution_scope": {"venue": venue, "product": scope["product"], "instrument": instrument},
+        "base": base, "quote": quote, "capital": capital, "fee_bps": fee, **options}, timeout=120)
     return {"target_id": registered.get("target_id")}
 
 
@@ -531,9 +540,35 @@ def research_pending(_params):
     return {"pending": outbox_pending()[:20]}
 
 
+def research_experiments(params):
+    tools = {"list": "list_research_experiments", "read": "read_research_experiment",
+             "record": "record_prediction_books", "segments": "list_prediction_segments",
+             "select": "select_prediction_segment"}
+    tool = tools.get(params.get("action"))
+    args = params.get("input", {})
+    if not tool or not isinstance(args, dict):
+        raise BridgeFault("INVALID_RESEARCH_ACTION")
+    if "before" in args:
+        args["before"]["created_at_ns"] = int(args["before"]["created_at_ns"])
+    for key in ("start_ns", "end_ns"):
+        if key in args:
+            args[key] = int(args[key])
+    return safe(researcher().request(tool, args, timeout=120))
+
+
 def research_runs(_params):
     client = researcher()
-    catalog = client.request("list_backtest_runs", {"limit": 50})
+    query = {"limit": 100}
+    if _params.get("strategy_id"):
+        query["strategy_id"] = _params["strategy_id"]
+    catalog = client.request("list_backtest_runs", query)
+    while query.get("strategy_id") and catalog.get("before"):
+        if catalog["before"] == query.get("before"):
+            raise BridgeFault("INVALID_PAGE_CURSOR")
+        query["before"] = catalog["before"]
+        page = client.request("list_backtest_runs", query)
+        catalog["runs"].extend(page["runs"])
+        catalog["before"] = page.get("before")
     return {
         "runs": [{
             "task_id": row.get("task_id"),
@@ -575,6 +610,8 @@ def research_report(params):
             "equity_summary": report.get("equity_summary"),
             "outcome": report.get("outcome"),
             "data_quality": report.get("data_quality"),
+            "fees": report.get("fees"),
+            "prediction_settlement": report.get("prediction_settlement"),
             "fills": report.get("fills"),
             "orders": report.get("orders"),
             "chart_error": report.get("chart_error"),
@@ -623,6 +660,15 @@ def _report_meta(path):
                 if key in {"title", "strategy_id", "strategy_version", "market", "task_ids",
                            "created_at", "author", "topic", "hypothesis"} and value:
                     meta[key] = value[:400]
+    raw_ids = meta.get("task_ids", "")
+    if text.startswith("---") and len(parts) == 3:
+        match = re.search(r"(?mi)^task_ids:[ \t]*(.*(?:\n[ \t]*-[ \t]+[^\n]+)*)", parts[1])
+        if match:
+            raw_ids = match.group(1)
+    meta["task_ids"] = list(dict.fromkeys(
+        item for value in re.split(r"[,\n]", raw_ids.strip().strip("[]"))
+        if TASK_ID.fullmatch(item := value.strip().removeprefix("- ").strip().strip("\"'"))
+    ))
     excerpt = ""
     for line in body.splitlines():
         stripped = line.strip().lstrip("#").strip()
@@ -639,7 +685,7 @@ def research_reports(_params):
     rows = []
     for path in sorted(root.rglob("*.md")):
         try:
-            if path.is_symlink() or not path.is_file():
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
                 continue
             relative = path.relative_to(root).as_posix()
             if len(relative) > 300 or ".." in relative.split("/"):
@@ -670,7 +716,7 @@ def research_report_md(params):
     report_id = params.get("id")
     if not isinstance(report_id, str) or not report_id.endswith(".md") or len(report_id) > 300:
         raise BridgeFault("REPORT_ID_INVALID")
-    if ".." in report_id.split("/") or report_id.startswith("/") or "\\" in report_id:
+    if ".." in report_id.split("/") or report_id.startswith("/") or "\\" in report_id or ":" in report_id:
         raise BridgeFault("REPORT_PATH_INVALID")
     root = _reports_root()
     target = (root / report_id).resolve()
@@ -681,9 +727,13 @@ def research_report_md(params):
     if target.stat().st_size > 262_144:
         raise BridgeFault("REPORT_TOO_LARGE")
     try:
-        document = target.read_text(encoding="utf-8")
-    except OSError as error:
+        raw = target.read_bytes()
+        document = raw.decode("utf-8")
+    except (OSError, UnicodeError) as error:
         raise BridgeFault("REPORT_UNREADABLE", str(error)) from error
+    expected = params.get("sha256")
+    if expected and hashlib.sha256(raw).hexdigest() != expected:
+        raise BridgeFault("REPORT_HASH_MISMATCH")
     # Front matter is metadata for the list, not report prose.
     markdown = document
     if document.startswith("---"):
@@ -1932,6 +1982,7 @@ METHODS = {
     "captures.list": captures_list,
     "captures.history": captures_history,
     "research.runs": research_runs,
+    "research.experiments": research_experiments,
     "research.report": research_report,
     "research.reports": research_reports,
     "research.report_md": research_report_md,

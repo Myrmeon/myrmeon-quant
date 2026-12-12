@@ -104,3 +104,33 @@ Funding observations, prediction-market resolution and freely available cash rep
 Use the validated request and its operator-issued approval in `submit_strategy_plan`. Read the installed version and actual Worker status. If the initial wait ended before readiness, follow the `request_paper_activation` procedure. Use `get_paper_strategy` to distinguish a proposal, an accepted order and an actual simulated fill. Keep the scoped STOP receipt when replacing a version. The exact approval, identity and reconnect fields are in [the lifecycle guide](../mcp/LIFECYCLE.md).
 
 Research access, Paper deployment, venue account verification and real sending have separate grants or controls. When one is missing, report the operation, principal, resource and returned reason to the operator. Existing orders, fills, positions and unknown execution outcomes retain their economic responsibilities across a strategy stop or version change.
+
+## Independent experiments
+
+Use **Strategy center → Backtests & experiments**. All, Native backtest and External simulation share a paginated timeline. A native row opens its task. An external row shows the hypothesis, inputs, parameters, metrics, integrity checks and a link to the pinned Markdown. A report can link several experiments. Only actual task IDs in the report front matter or validated registration link to native receipts.
+
+To migrate an existing study, leave the original report unchanged. Place a copy of its evidence under the same external `research-reports` root. Compute SHA-256 on file bytes. Call `register_research_experiment` with `preview: true` first. Check the proposed record and all verification states. Repeat with preview omitted to persist the exact payload. This example uses placeholders for the hashes.
+
+```json
+{
+  "preview": true,
+  "market": "Polymarket", "contract": "market-id / outcome-token", "direction": "Up",
+  "status": "COMPLETE", "hypothesis": "Does a pullback remain profitable after fees?",
+  "parameter_version": "v1", "parameters": {"minute": 7, "pullback": "0.05"},
+  "window": {"start_utc": "2026-01-01T00:00:00Z", "end_utc": "2026-01-02T00:00:00Z"},
+  "sources": [{"id": "public archive shard identifier", "sha256": "<input SHA-256>"}],
+  "execution": "Trade-price estimate without visible book depth",
+  "initial_capital": "100 pUSD", "fees": "historical coefficient per contract",
+  "slippage": "0.01 pUSD per share", "latency": "2 seconds",
+  "sample_size": 0, "metrics": {}, "result": "No eligible signals",
+  "report": {"id": "prediction/study.md", "sha256": "<Markdown SHA-256>"},
+  "evidence": [{"id": "prediction/evidence.zip", "sha256": "<evidence SHA-256>"}],
+  "task_ids": []
+}
+```
+
+Use UTC half-open intervals. Declare source IDs and hashes from the original acquisition. The server verifies local report and evidence bytes, not the content of third-party archives identified only by source metadata. Keep parameters and metrics compact (64 KiB total payload). Put full curves and raw results in the evidence. Do not include credentials. Failed, skipped or missing-data attempts use `FAILED`, `SKIPPED` or `MISSING_DATA` and a short documented reason. A stand-alone script or Replay run remains external.
+
+Read back `read_research_experiment` with the returned `experiment_id`, then use `list_research_experiments` with `report_id` and verify the identical ID. The default list is external. Use `source: "ALL"` or `"NATIVE"` and pass the returned `before` object unchanged for the next page. Retry an identical registration to recover it. Include `parent_id` when revising a rule or window. Retain prior revisions and identify post-hoc changes. A missing file or digest mismatch invalidates that reference. Preserve the record and recover the original bytes or issue a revision.
+
+See [recording and validation](../tools/research/polymarket/README.md#workbench-and-mcp) for the public Reader and held-out cost comparisons.

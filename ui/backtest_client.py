@@ -170,7 +170,7 @@ def result(task_id):
         available = set(info.get("fields", ()))
         names = ("execution_scope", "equity_summary", "equity_curve", "orders_log", "fills_log",
                  "ledger", "outcome", "input", "logical_time", "research_window", "data_quality",
-                 "strategy_id", "strategy_version", "manifest_digest", "orders", "fills",
+                 "strategy_id", "strategy_version", "manifest_digest", "orders", "fills", "fees", "prediction_settlement",
                  "effective_configuration", "simulation_assumptions", "execution_model", "liquidity_model", "source_digests")
         projected = {name: await field(session, task_id, name) for name in names if name in available}
         return {**projected, "report_sha256": info.get("sha256"), "full_outcome": info.get("outcome")}

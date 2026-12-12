@@ -144,3 +144,7 @@ Stage closed files that have been released by all readers and removed from resea
 Only regular retired .zst or .parquet files in the matching archive class are eligible. All existing historical files elsewhere remain available. Original JSONL archives are still readable. New Reader acquisitions produce separate checksummed Zstandard streams; the completed Reader report records the archive filename.
 
 The external DataRoot skills catalogue, retained revisions and candidates remain in place across upgrades. The optional host Parent entry locates the selected workspace method. A modified older host copy is preserved as a pinned compatibility copy.
+
+### External experiments and prediction research
+
+For principal-scoped experiment registration, preview and readback see [Independent experiments](../docs/research-workflow.md#independent-experiments). For recording, selecting and submitting Polymarket books see [Workbench and MCP](../tools/research/polymarket/README.md#workbench-and-mcp). These tools use research and data scopes. The desktop uses the same local research reads. Trading and account permissions remain separate.

@@ -71,7 +71,11 @@ export function NewBacktest({
 
   useEffect(() => {
     const record = activity.data;
-    if (!record) return;
+    if (!record || record.command_id !== command) return;
+    if (record.state === "ACCEPTED" || record.state === "REJECTED") {
+      queryClient.setQueryData<{pending: OutboxRecord[]}>(["pending"], page =>
+        page && {pending: page.pending.filter(item => item.command_id !== record.command_id)});
+    }
     if (record.state === "ACCEPTED" && record.task_id) {
       setCommand(null);
       setBusy(null);
@@ -83,7 +87,7 @@ export function NewBacktest({
       setFault(`${record.error ?? "REJECTED"}${record.detail ? `: ${record.detail}` : ""}`);
       setCommand(null);
     }
-  }, [activity.data, queryClient]);
+  }, [activity.data, command, queryClient]);
 
   const run = async () => {
     setFault(null);
@@ -131,7 +135,8 @@ export function NewBacktest({
             ))}
           </div>
           {tab === "custom" ? (
-            <CustomSetup language={language} onAccepted={(taskId) => { setOpen(false); acceptedRef.current(taskId); }} />
+            <CustomSetup language={language} pending={command} onPending={setCommand}
+              onAccepted={(taskId) => { setOpen(false); acceptedRef.current(taskId); }} />
           ) : (
           <>
           <p className="muted small">{t(language, "exampleNote")}</p>

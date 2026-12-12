@@ -14,6 +14,8 @@ import {
 } from "../../api";
 import { t, type Language } from "../../i18n";
 
+import { PredictionSegments, type Selection } from "./PredictionSegments";
+
 const FORMATS = [
   "SYNTHETIC_SPOT_BOOK_JSONL",
   "SYNTHETIC_SPOT_OBSERVATION_JSONL",
@@ -50,7 +52,10 @@ function readFile(file: File): Promise<string> {
   });
 }
 
-export function CustomSetup({ language, onAccepted }: { language: Language; onAccepted: (taskId: string) => void }) {
+export function CustomSetup({ language, onAccepted, pending, onPending }: {
+  language: Language; onAccepted: (taskId: string) => void;
+  pending: string | null; onPending: (commandId: string) => void;
+}) {
   const queryClient = useQueryClient();
   const [fault, setFault] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -71,9 +76,11 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
       decision_triggers: ["BOOK_SNAPSHOT"], order_deadline_ns: 2_000_000_000,
       program: { schema: "myrmeon-strategy-ir/1", rules: [{ id: "observe", when: { kind: "ALWAYS" }, action: { kind: "NO_ORDER" } }] },
     }, null, 2));
+  const [selection, setSelection] = useState<Selection>();
+  const [settlement, setSettlement] = useState({available_at_ns: "", payout_per_share: "", evidence: ""});
   const [targetForm, setTargetForm] = useState({
-    target_id: "desk-spot-v1", venue: "sim", instrument: "BTCUSDT", base: "BTC", quote: "USDT",
-    capital: "500", fee_bps: 0,
+    product: "SPOT", target_id: "desk-spot-v1", venue: "sim", instrument: "BTCUSDT", base: "BTC", quote: "USDT",
+    capital: "500", fee_bps: "0",
   });
   const [submitForm, setSubmitForm] = useState({
     start_ns: "1700000000000000000", end_ns: "1700000100000000000", capital: "500",
@@ -104,6 +111,8 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
       const content_base64 = await readFile(file);
       const binding = JSON.parse(datasetForm.binding) as Record<string, unknown>;
       const result = await registerDataset({ ...datasetForm, binding, content_base64 });
+      setSelection(undefined);
+      setComposed(null);
       setRegistered({ dataset: result.dataset_id, sha256: result.sha256 });
       await datasets.refetch();
       queryClient.invalidateQueries({ queryKey: ["datasets"] });
@@ -119,10 +128,13 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
 
   const registerSimTarget = () =>
     guard("target", async () => {
+      const prediction = targetForm.product === "PREDICTION_CLAIM";
+      if (!targetForm.fee_bps.trim()) throw new Error(t(language, "historicalFee"));
       const result = await registerTarget({
         target_id: targetForm.target_id,
-        execution_scope: { venue: targetForm.venue, product: "SPOT", instrument: targetForm.instrument },
-        base: targetForm.base, quote: targetForm.quote, capital: targetForm.capital,
+        execution_scope: { venue: targetForm.venue, product: targetForm.product, instrument: targetForm.instrument },
+        base: prediction ? targetForm.instrument : targetForm.base, quote: targetForm.quote, capital: targetForm.capital,
+        ...(prediction && Object.values(settlement).some(Boolean) && {prediction_settlement: settlement}),
         fee_bps: Number(targetForm.fee_bps),
       });
       setTarget(result.target_id);
@@ -131,16 +143,20 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
 
   const submitCustom = () =>
     guard("submit", async () => {
-      if (!composed || !target || !registered) {
+      if (!composed || !target || (!registered && !selection)) {
         throw new Error("先完成第 1–3 步：登记数据集、校验策略、登记模拟目标");
       }
       const record = await submitExample({
         strategy_ref: composed,
         target_id: target,
-        datasets: [{ dataset_id: registered.dataset, alias: "book", sha256: registered.sha256 }],
+        datasets: selection?.datasets ?? [{ dataset_id: registered!.dataset, alias: JSON.parse(datasetForm.binding).alias, sha256: registered!.sha256 }],
         initial_capital: submitForm.capital,
         window: { start_ns: submitForm.start_ns, end_ns: submitForm.end_ns },
       });
+      if (record.state === "UNKNOWN" || record.state === "PENDING") {
+        onPending(record.command_id);
+        return;
+      }
       if (record.state === "ACCEPTED" && record.task_id) {
         queryClient.invalidateQueries({ queryKey: ["runs"] });
         onAccepted(record.task_id);
@@ -174,6 +190,22 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
       ) : null}
       <section>
         <h3>{t(language, "stepDataset")}</h3>
+        <PredictionSegments language={language} onSelect={data => {
+          const instrument = data.source_bindings[0].instrument;
+          const execution_scope = {venue: "polymarket", product: "PREDICTION_CLAIM", instrument};
+          const plan = JSON.parse(strategyText);
+          setStrategyText(JSON.stringify({...plan, execution_scope, source_bindings: data.source_bindings}, null, 2));
+          setSelection(data);
+          setRegistered(null);
+          setTarget(null);
+          setComposed(null);
+          setSettlement({available_at_ns: "", payout_per_share: "", evidence: ""});
+          setTargetForm({...execution_scope, base: instrument, quote: "pUSD", fee_bps: "", capital: "100",
+            target_id: "pm-" + data.segment.segment_key!.slice(0, 20)});
+          setSubmitForm({...data.window, capital: "100"});
+          datasets.refetch();
+        }} />
+        {selection && <p className="ok-text">{selection.segment.market_id} · {selection.segment.outcome} · {selection.segment.status}</p>}
         <div className="grid-2">
           <label className="field">
             <span>dataset_id</span>
@@ -212,7 +244,7 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
 
       <section>
         <h3>{t(language, "stepStrategy")}</h3>
-        <textarea rows={14} value={strategyText} onChange={(event) => setStrategyText(event.target.value)} />
+        <textarea rows={14} value={strategyText} onChange={(event) => {setComposed(null); setStrategyText(event.target.value);}} />
         <div className="toolbar">
           <button type="button" onClick={validateStrategy} disabled={busy !== null}>{t(language, "validateStrategy")}</button>
           {composed ? <span className="ok-text small">ref {composed.slice(0, 16)}…</span> : null}
@@ -224,16 +256,33 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
 
       <section>
         <h3>{t(language, "stepTarget")}</h3>
+        <label className="field">product<select value={targetForm.product} onChange={event => {
+          setTarget(null);
+          const product = event.target.value;
+          setTargetForm(product === "SPOT"
+            ? {...targetForm, product, target_id: "desk-spot-v1", venue: "sim", instrument: "BTCUSDT", base: "BTC", quote: "USDT", fee_bps: "0"}
+            : {...targetForm, product, target_id: "desk-prediction-v1", venue: "polymarket", instrument: "", base: "", quote: "pUSD", fee_bps: ""});
+        }}><option>SPOT</option><option>PREDICTION_CLAIM</option></select></label>
+        {targetForm.product === "PREDICTION_CLAIM" && <>
+          <p>{t(language, "settlementHelp")}</p>
+          <div className="grid-3">{Object.entries(settlement).map(([key, value]) =>
+            <label className="field" key={key}>{key}<input value={value} onChange={event => {
+              setTarget(null);
+              setSettlement({...settlement, [key]: event.target.value});
+            }} /></label>)}</div>
+        </>}
         <div className="grid-3">
           {(["target_id", "venue", "instrument", "base", "quote", "capital"] as const).map((key) => (
             <label className="field" key={key}>
               <span>{key}</span>
-              <input value={targetForm[key]} onChange={(event) => setTargetForm({ ...targetForm, [key]: event.target.value })} />
+              <input disabled={targetForm.product === "PREDICTION_CLAIM" && ["venue", "base", "quote"].includes(key)}
+                value={targetForm.product === "PREDICTION_CLAIM" && key === "base" ? targetForm.instrument : targetForm[key]}
+                onChange={(event) => {setTarget(null); setTargetForm({ ...targetForm, [key]: event.target.value });}} />
             </label>
           ))}
           <label className="field">
-            <span>fee_bps</span>
-            <input type="number" min={0} max={10000} value={targetForm.fee_bps} onChange={(event) => setTargetForm({ ...targetForm, fee_bps: Number(event.target.value) })} />
+            <span>{targetForm.product === "SPOT" ? "fee_bps" : t(language, "historicalFee")}</span>
+            <input type="number" min={0} max={10000} value={targetForm.fee_bps} onChange={(event) => {setTarget(null); setTargetForm({ ...targetForm, fee_bps: event.target.value });}} />
           </label>
         </div>
         <div className="toolbar">
@@ -261,7 +310,8 @@ export function CustomSetup({ language, onAccepted }: { language: Language; onAc
           </label>
         </div>
         <div className="toolbar">
-          <button type="button" onClick={submitCustom} disabled={busy !== null || !composed || !target || !registered}>
+          {pending && <p role="status">{t(language, "pendingNote")} · {pending}</p>}
+          <button type="button" onClick={submitCustom} disabled={!!pending || busy !== null || !composed || !target || (!registered && !selection)}>
             {t(language, "submitCustom")}
           </button>
           {busy ? <span className="muted small" role="status">{busy}…</span> : null}

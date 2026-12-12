@@ -6,7 +6,7 @@ import {
   type ReportRow, type StrategyRow,
 } from "../api";
 import { useAutoQuery, useRefreshVisible } from "../refresh";
-import { RunTable } from "./research/RunTable";
+import { ExperimentList, ReportLinks } from "./research/Experiments";
 import { ReportPanel } from "./research/ReportPanel";
 import { NewBacktest } from "./research/NewBacktest";
 import { MarkdownView } from "../components/Markdown";
@@ -33,6 +33,8 @@ export function StrategyCenterPage({ language }: { language: Language }) {
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
   const [reportId, setReportId] = useState<string | null>(null);
+  const [experiment, setExperiment] = useState<string | null>(null);
+  const [pin, setPin] = useState<string>();
   const [copied, setCopied] = useState(false);
   const [step, setStep] = useState(60_000);
   const [notice, setNotice] = useState<string | null>(null);
@@ -41,9 +43,10 @@ export function StrategyCenterPage({ language }: { language: Language }) {
   // the timer share one scope: the visible tab plus any selected run/report.
   const strategiesAuto = useAutoQuery(tab === "strategies");
   const strategies = useQuery({ queryKey: ["strategies"], queryFn: researchStrategies, retry: false, ...strategiesAuto });
-  const runsAuto = useAutoQuery(tab === "experiments" && !selectedRun);
+  const runsAuto = useAutoQuery(tab === "strategies" && !!selectedStrategy);
   const runs = useQuery({
-    queryKey: ["runs"], queryFn: researchRuns, retry: false,
+    queryKey: ["runs", "strategy", selectedStrategy], queryFn: () => researchRuns(selectedStrategy!),
+    enabled: tab === "strategies" && !!selectedStrategy, retry: false,
     ...runsAuto,
   });
   const reportsAuto = useAutoQuery(tab === "reports");
@@ -76,7 +79,7 @@ export function StrategyCenterPage({ language }: { language: Language }) {
     : [];
   const strategyReports = selectedStrategy
     ? reportRows.filter((row) => row.strategy_id === selectedStrategy
-        || (selectedStrategy && row.task_ids?.includes(selectedStrategy)))
+        || strategyRuns.some((run) => row.task_ids.includes(run.task_id)))
     : [];
   const exportReport = useMutation({
     mutationFn: (id: string) => researchReportExport(id),
@@ -93,14 +96,15 @@ export function StrategyCenterPage({ language }: { language: Language }) {
   });
   const reportDetailAuto = useAutoQuery(Boolean(reportId));
   const reportDetail = useQuery({
-    queryKey: ["report-md", reportId],
-    queryFn: () => researchReportMd(reportId as string),
+    queryKey: ["report-md", reportId, pin],
+    queryFn: () => researchReportMd(reportId as string, pin),
     enabled: Boolean(reportId),
     retry: false,
     ...reportDetailAuto,
   });
 
   const openRun = (taskId: string) => {
+    setExperiment(null);
     setSelectedRun(taskId);
     setTab("experiments");
   };
@@ -207,7 +211,7 @@ export function StrategyCenterPage({ language }: { language: Language }) {
                   <ul className="report-list">
                     {strategyReports.map((row) => (
                       <li key={row.id}>
-                        <button className="link" onClick={() => { setReportId(row.id); setTab("reports"); }}>{row.title}</button>
+                        <button className="link" onClick={() => { setPin(undefined); setReportId(row.id); setTab("reports"); }}>{row.title}</button>
                         <span className="muted small"> · {row.created_at ?? utc(row.modified_at_ns)}</span>
                       </li>
                     ))}
@@ -226,15 +230,14 @@ export function StrategyCenterPage({ language }: { language: Language }) {
           <div className="new-backtest-row">
             <NewBacktest
               language={language}
-              onAccepted={(taskId) => { setNotice(t(language, "runAccepted")); setSelectedRun(taskId); runs.refetch(); }}
+              onAccepted={(taskId) => { setNotice(t(language, "runAccepted")); openRun(taskId); refreshVisible(); }}
               notify={setNotice}
             />
           </div>
           {notice ? <p className="muted small" role="status">{notice}</p> : null}
-          {runs.isPending ? <p role="status" className="muted">{t(language, "loading")}</p> : null}
-          {runs.error ? <p className="error">{String(runs.error)}</p> : null}
-          {runs.data && runRows.length === 0 ? <p className="muted">{t(language, "noRuns")}</p> : null}
-          {runRows.length ? <RunTable language={language} runs={runRows} onOpen={setSelectedRun} /> : null}
+          <ExperimentList language={language} selected={experiment} onRun={openRun}
+            onSelect={(id) => { setSelectedRun(null); setExperiment(id); }}
+            onReport={(id, digest) => { setPin(digest); setReportId(id); setTab("reports"); }} />
           <p className="muted small">{t(language, "independentRunsHint")}</p>
           {selectedRun ? (
             <ReportPanel language={language} taskId={selectedRun} stepMs={step} onStep={setStep} onBack={() => setSelectedRun(null)} />
@@ -255,7 +258,7 @@ export function StrategyCenterPage({ language }: { language: Language }) {
               <ul className="report-list">
                 {reportRows.map((row: ReportRow) => (
                   <li key={row.id} className={reportId === row.id ? "on" : ""}>
-                    <button className="link" onClick={() => setReportId(row.id)}>{row.title}</button>
+                    <button className="link" onClick={() => { setPin(undefined); setReportId(row.id); }}>{row.title}</button>
                     <p className="muted small">
                       {[row.strategy_id, row.market, row.created_at].filter(Boolean).join(" · ") || row.id}
                     </p>
@@ -295,6 +298,9 @@ export function StrategyCenterPage({ language }: { language: Language }) {
                 {exportReport.error ? (
                   <p className="error small">{`${t(language, "exportFailed")}: ${String(exportReport.error)}`}</p>
                 ) : null}
+                <ReportLinks key={reportDetail.data.id} id={reportDetail.data.id} language={language} onRun={openRun}
+                  tasks={reportRows.find((row) => row.id === reportId)?.task_ids ?? []}
+                  onSelect={(id) => { setSelectedRun(null); setExperiment(id); setTab("experiments"); }} />
                 <MarkdownView markdown={reportDetail.data.markdown} />
               </>
             ) : null}

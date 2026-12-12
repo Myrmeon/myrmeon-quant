@@ -131,6 +131,11 @@ def register_target(product, args):
         raise BridgeError("INVALID_BACKTEST_ASSETS", "Use the exact Polymarket outcome instrument and pUSD collateral")
     if "prediction_settlement" in args and scope["product"] != "PREDICTION_CLAIM":
         raise BridgeError("INVALID_BACKTEST_ASSETS", "Prediction settlement requires an outcome instrument")
+    if "prediction_settlement" in args:
+        settlement = args["prediction_settlement"]
+        if (not settlement["evidence"].strip() or settlement["available_at_ns"] <= 0
+                or not 0 <= Decimal(settlement["payout_per_share"]) <= 1):
+            raise BridgeError("INVALID_PREDICTION_SETTLEMENT", "Supply the evidence, availability time and payout in [0, 1]")
     amount = Decimal(args["capital"])
     if amount <= 0 or args["base"] == args["quote"]:
         raise BridgeError("INVALID_BACKTEST_CAPITAL", "Use positive simulated capital and distinct base/quote assets")

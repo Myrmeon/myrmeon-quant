@@ -309,7 +309,7 @@ def research_enabled() -> bool:
 def viewer_mcp_env():
     return {key: value for key, value in os.environ.items()
             if (key.startswith("MYRMEON_MCP_") and key != "MYRMEON_MCP_APPROVAL_FILE")
-            or key == "MYRMEON_STORAGE_CONFIG"
+            or key in {"MYRMEON_STORAGE_CONFIG", "MYRMEON_DATA_ROOT"}
             or key in {"LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME"}}
 
 

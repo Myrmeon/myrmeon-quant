@@ -15,6 +15,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import myrmeon_mcp_polymarket as polymarket
 import myrmeon_mcp_workbench as workbench
+import myrmeon_mcp_experiments as experiments
+import myrmeon_mcp_segments as segments
 from myrmeon_mcp_reports import page as report_page
 from myrmeon_mcp_ledger import EFFECT_CONTROL, atomic_write_text, canonical_json, sha256_text
 from myrmeon_mcp_rustbridge import BridgeError, sha256_file
@@ -167,6 +169,10 @@ DESCRIPTIONS = {
     "read_backtest_result": "Read the complete Rust report or a named top-level field for your backtest. Large reports use byte-offset base64 pages with SHA-256 for exact reassembly.",
 }
 
+for module in (experiments, segments):
+    SCHEMAS.update(module.SCHEMAS)
+    DESCRIPTIONS.update(module.DESCRIPTIONS)
+    SCOPES.update({name: ("research", "data") for name in module.SCHEMAS})
 SCHEMAS.update(workbench.SCHEMAS)
 SCOPES.update(workbench.SCOPES)
 DESCRIPTIONS.update(workbench.DESCRIPTIONS)
@@ -299,6 +305,8 @@ class Product:
             # The registered input must still match the run. Decode the immutable
             # snapshot originally pinned by the replay, never a caller-supplied path.
             pinned = self._input_path(expected)
+            if item["feed"]["format"] == PARQUET_FORMAT:
+                pinned = pinned.with_suffix(".parquet")
             if not pinned.is_file() or sha256_file(path) != expected or sha256_file(pinned) != expected:
                 raise BridgeError("DATASET_SEAL_MISMATCH", item["id"])
             path = pinned
@@ -543,6 +551,9 @@ class Product:
         return result
 
     def call(self, name, args, ledger):
+        for module in (experiments, segments):
+            if name in module.SCHEMAS:
+                return module.call(self, name, args, ledger)
         if name in workbench.SCHEMAS:
             return workbench.call(self, name, args, ledger)
         if name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades"):
@@ -730,6 +741,7 @@ class Product:
         accepted=args.get("quality",{}).get("allowed_issues",[])
         feeds=[]
         identities=[]
+        segment_inputs = []
         for binding in bindings:
             alias = binding["alias"]
             selected = selections.get(alias)
@@ -743,6 +755,8 @@ class Product:
                 item = self._find("datasets", selected["dataset_id"])
             if any(item["binding"].get(key) != binding.get(key) for key in SOURCE_IDENTITY):
                 raise BridgeError("DATASET_SOURCE_MISMATCH", item["id"])
+            if item.get("segment_key"):
+                segment_inputs.append(item)
             expected = selected.get("sha256") if selected else None
             download = self._download_spec(item)
             if download:
@@ -766,6 +780,11 @@ class Product:
         strategy=manifest["strategy_id"]
         config={k:target[k] for k in ("base","quote","fee_bps","domain","balances","max_events")}
         config.update({k:target[k] for k in ("spot_fees","risk","perp","inventory","send_delay_ns","fill_visibility_ns","price_tick","qty_step","min_qty","max_qty","min_notional","market_policy","cut_deadline_ns","prediction_settlement") if k in target})
+        if segment_inputs:
+            if len(segment_inputs) != len(feeds) or len({item["segment_key"] for item in segment_inputs}) != 1:
+                raise BridgeError("SEGMENT_MISMATCH", "Select one verified interval without crossing gaps")
+            if segment_inputs[0]["segment_status"] == "SNAPSHOT_ONLY":
+                config["independent_prediction_snapshots"] = True
         allocation=dict(target["allocation"])
         if "initial_capital" in args:
             entered=args["initial_capital"]

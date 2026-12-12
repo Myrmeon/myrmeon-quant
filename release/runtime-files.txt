@@ -59,6 +59,8 @@ mcp/myrmeon_mcp_polymarket.py
 mcp/myrmeon_mcp_proc.py
 mcp/myrmeon_mcp_product.py
 mcp/myrmeon_mcp_workbench.py
+mcp/myrmeon_mcp_experiments.py
+mcp/myrmeon_mcp_segments.py
 mcp/myrmeon_mcp_reports.py
 mcp/myrmeon_mcp_rustbridge.py
 mcp/myrmeon_mcp_schema.py
@@ -142,6 +144,7 @@ tools/research/binance/README.md
 tools/research/binance/tardis_snapshot_replay.py
 tools/research/polymarket/README.md
 tools/research/polymarket/capture.py
+tools/research/polymarket/holdout.py
 tools/research/polymarket/import_external.py
 tools/research/polymarket/project_capture.py
 tools/research/polymarket/record_reader.py

@@ -1,6 +1,7 @@
 """Fetch or import PendulumFlow v3 Polymarket book updates and trades."""
 
 import argparse
+import time
 import collections
 from datetime import datetime
 from decimal import Decimal
@@ -273,7 +274,8 @@ def main():
             for event in tape:
                 out.write(json.dumps(event, default=str) + "\n")
         with (args.raw / "archive-source.json").open("x", encoding="utf-8") as out:
-            json.dump({"source": args.archive, "start": args.start, "end": args.end, "rows": len(tape)}, out)
+            json.dump({"source": args.archive, "start": args.start, "end": args.end, "rows": len(tape),
+                       "retrieved_at_ns": time.time_ns()}, out)
         # Use the same persisted input for the first import and subsequent retries.
     with path.open(encoding="utf-8") as data:
         tape = []
@@ -287,7 +289,10 @@ def main():
         raise ValueError("No matching snapshots or trades; verify symbol, outcome and coverage")
     with (args.output / "research-catalog.json").open("x", encoding="utf-8") as out:
         json.dump({"schema": "myrmeon-research-catalog/1", "datasets": datasets, "targets": []}, out, indent=2)
+    provenance = args.raw / "archive-source.json"
+    retrieval = json.loads(provenance.read_bytes()).get("retrieved_at_ns") if provenance.exists() else None
     write(args.output / "capture-result.json", {
+        "retrieved_at_ns": retrieval, "receipt_clock": "ARCHIVE_COLLECTOR",
         "source": "PENDULUMFLOW_PM_V3", "input_event_types": collections.Counter(row["event_type"] for row in tape),
         "captures": captures,
     })

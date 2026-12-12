@@ -20,6 +20,41 @@ pub(crate) struct Fence {
     pub strategies: BTreeSet<StrategyId>,
 }
 impl Fence {
+    // Returns whether queued authority must be invalidated for this scope.
+    pub(crate) fn set_mark(
+        &mut self,
+        owner: Option<&StrategyId>,
+        hold: bool,
+        until: Option<i64>,
+        now: i64,
+    ) -> bool {
+        let (old, expiry) = if let Some(s) = owner {
+            let was = self.strategies.contains(s);
+            if was != hold {
+                if hold {
+                    self.strategies.insert(s.clone());
+                } else {
+                    self.strategies.remove(s);
+                }
+            }
+            let old = if let Some(t) = until {
+                if let Some(e) = self.strategy_expiry.get_mut(s) {
+                    Some(std::mem::replace(e, t))
+                } else {
+                    self.strategy_expiry.insert(s.clone(), t)
+                }
+            } else {
+                self.strategy_expiry.remove(s)
+            };
+            (was, old)
+        } else {
+            (
+                std::mem::replace(&mut self.loss, hold),
+                std::mem::replace(&mut self.mark_until, until),
+            )
+        };
+        old != hold || expiry != until && expiry.is_some_and(|t| now >= t)
+    }
     pub fn stale(&self, generation: u64, now: i64) -> bool {
         self.valid_until.is_some_and(|t| now >= t)
             || self.proof_generation.is_some_and(|g| g != generation)

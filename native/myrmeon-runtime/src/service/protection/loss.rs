@@ -763,15 +763,16 @@ impl Limits {
     // Confirm only whole, priced cuts, after all policy rows in this batch.
     fn complete_cut(&mut self, rt: &mut Runtime) -> Result<()> {
         let cut = rt.core().pnl_cut();
-        if cut == 0 || !self.books.values().any(|b| b.state.policy.enabled()) {
+        let cursor = revision(rt, "valuation-complete");
+        if cursor >= cut {
             return Ok(());
         }
-        let cursor = revision(rt, "valuation-complete");
-        if cursor >= cut
-            || self
-                .books
-                .values()
-                .any(|b| b.state.policy.enabled() && b.latest.is_none())
+        let now = rt.authority.now().ticks_ns;
+        if !self.books.values().any(|b| b.state.policy.enabled())
+            || self.books.values().any(|b| {
+                b.state.policy.enabled()
+                    && (b.latest.is_none() || !b.valid || b.exposure.value(now).is_err())
+            })
         {
             return Ok(());
         }
@@ -1007,17 +1008,39 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
     }
     l.observe(rt, at, affected)?;
     l.complete_cut(rt)?;
-    l.apply(&mut p.fence, rt);
+    if let Some(id) = affected {
+        let durable = rt.journal.durable_prefix();
+        let now = rt.authority.now().ticks_ns;
+        for k in l.on_symbol.get(id).into_iter().flatten() {
+            let b = &l.books[k];
+            let owner = b.owner.as_ref();
+            let (hold, until) = b.gate(durable, now);
+            let prior = match owner {
+                Some(s) => (
+                    p.fence.strategies.contains(s),
+                    p.fence.strategy_expiry.get(s).copied(),
+                ),
+                None => (p.fence.loss, p.fence.mark_until),
+            };
+            if prior != (hold, until) {
+                p.fence.set_mark(owner, hold, until, now);
+                rt.gateway.set_mark_fence(owner, hold, until);
+            }
+        }
+    } else {
+        l.apply(&mut p.fence, rt);
+    }
     Ok(())
 }
 fn run(rt: &mut Runtime, change: Refresh, flush: bool) {
     let mut p = std::mem::take(&mut rt.protection);
-    let before = p.fence.clone();
-    if update(rt, &mut p, change).is_err() {
+    let before = (!matches!(change, Refresh::Book(_))).then(|| p.fence.clone());
+    let failed = update(rt, &mut p, change).is_err();
+    if failed {
         p.blocked = true;
         p.fence.conflict = true;
     }
-    if p.fence != before {
+    if failed || before.is_some_and(|prev| prev != p.fence) {
         rt.gateway.set_risk_fence(p.fence.clone());
     }
     let dirty = std::mem::take(&mut p.limits.dirty);
@@ -1151,7 +1174,8 @@ fn control(
                 Json::Bool(
                     p.fence.conflict
                         || p.fence.loss
-                        || p.fence.valid_until.is_some_and(|e| now.start >= e),
+                        || p.fence.mark_until.is_some_and(|e| now.start >= e)
+                        || p.fence.stale(now.generation, now.start),
                 ),
             );
         if cap.is_none() {
@@ -1600,6 +1624,21 @@ mod second_review {
             Some("INCOMPLETE_RISK_PREFIX")
         );
         assert!(book.blocked(999));
+    }
+    #[test]
+    fn mark_updates_are_scoped_and_cannot_revive_expired_requests() {
+        let mut f = Fence::default();
+        let s = StrategyId::new("ema").unwrap();
+        let t = StrategyId::new("other").unwrap();
+        assert!(!f.set_mark(Some(&s), false, Some(10), 1));
+        assert!(f.set_mark(Some(&t), true, None, 1));
+        assert!(!f.set_mark(Some(&s), false, Some(20), 2));
+        assert!(f.set_mark(Some(&s), false, Some(40), 20));
+        assert!(f.strategies.contains(&t));
+        assert!(f.set_mark(None, true, None, 25));
+        assert!(f.set_mark(Some(&s), true, None, 26));
+        assert!(f.loss && f.strategies.contains(&s));
+        assert!(!f.strategy_expiry.contains_key(&s));
     }
     #[test]
     fn expired_mark_at_rollover_requires_verified_basis() {

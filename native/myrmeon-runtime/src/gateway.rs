@@ -1778,7 +1778,18 @@ impl GatewayWriter {
         self.lock_gate().identity_conflicts.contains(strategy)
     }
 
-    /// Bind an installation once. An idempotent activation cannot extend its deadline.
+    // Price-only changes update the affected gate without cloning the lane.
+    pub(crate) fn set_mark_fence(&self, owner:Option<&StrategyId>,hold:bool,until:Option<i64>){
+        let mut state=self.lock_gate();
+        let now=self.clock.now().ticks_ns;
+        if state.risk.get_or_insert_with(Default::default).set_mark(owner,hold,until,now) {
+            if let Some(id)=owner {
+                let epoch=state.risk_strategy_epoch.entry(id.clone()).or_default();
+                *epoch=epoch.saturating_add(1);
+            } else {state.risk_epoch=state.risk_epoch.saturating_add(1);}
+        }
+    }
+
     pub(crate) fn set_risk_fence(&self,next:crate::account_watch::Fence){
         let mut state=self.lock_gate();
         let old=state.risk.take().unwrap_or_default();
@@ -1801,6 +1812,7 @@ impl GatewayWriter {
         state.risk=Some(next);
     }
 
+    /// Bind an installation once. An idempotent activation cannot extend its deadline.
     pub(crate) fn bind_strategy_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64) {
         let mut gate = self.lock_gate();
         let tag = strategy.as_str();

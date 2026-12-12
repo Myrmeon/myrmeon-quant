@@ -44,6 +44,8 @@ fn finalized_redemption_splits_shared_wallet_and_survives_both_recovery_paths() 
             .set("legs", Json::array(vec![Json::object()
                 .set("instrument", Json::str("PM.YES")).set("owners", owners.clone())]));
         let hold = f.core.reserve_prediction_redemption(&plan, &f.logical, &f.mono).unwrap();
+        assert!(f.core.only_pending_redemption(hold));
+        assert!(!f.core.only_pending_redemption(myrmeon_core::ids::Digest::ZERO));
         assert_eq!(f.core.reserve_prediction_redemption(&plan, &f.logical, &f.mono).unwrap(), hold);
         assert_eq!(f.core.ledger().allocated_free(&asset("PM.YES")).unwrap(), Cash::ZERO);
         assert_eq!(f.core.ledger().allocated_reserved(&asset("PM.YES")).unwrap(), cash("5"));
@@ -60,6 +62,7 @@ fn finalized_redemption_splits_shared_wallet_and_survives_both_recovery_paths() 
                 .set("fee", Json::str("0.025"))
                 .set("owners", owners)]));
         assert!(f.core.apply_finalized_prediction_redemption(&fact, &f.logical, &f.mono).unwrap());
+        assert!(!f.core.only_pending_redemption(hold));
         let journal = f.core.drain_events();
         assert_eq!(journal.len(), 2);
         let mut replayed = EconomicCore::from_state_json(&opening).unwrap();

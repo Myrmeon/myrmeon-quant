@@ -254,3 +254,47 @@ fn execution_writer_soak() {
     assert_eq!(writer.in_flight_count(), 0);
     println!("writer-only starts=300000 handoffs=300000 inflight=0 elapsed={:?}", started.elapsed());
 }
+
+#[test]
+fn partial_error_fences_other_instrument_before_adapter_returns() {
+    struct Broken(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>, AtomicUsize);
+    impl VenueTransport for Broken {
+        fn endpoint(&self) -> String { "controlled-writer".into() }
+        fn send_order(&self, _: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()> {
+            first(&mut || { self.2.fetch_add(1, Ordering::Relaxed); Ok(1) })?;
+            let err = first(&mut || Err(std::io::ErrorKind::ConnectionReset.into())).unwrap_err();
+            self.0.send(()).unwrap();
+            self.1.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(err)
+        }
+    }
+    let strategy = StrategyId::new("same-funds").unwrap();
+    let a = approved(&strategy, "partial");
+    let mut b = approved(&strategy, "blocked");
+    b.instrument = InstrumentId::new("ETHUSDT").unwrap();
+    let (notify, failed) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let venue = Arc::new(Broken(notify, Mutex::new(wait), AtomicUsize::new(0)));
+    let mut cfg = GatewayWriterConfig::new("gw-prefix", Mode::LiveControlled, "acct", "controlled-writer");
+    cfg.send_workers = 2;
+    let (tx, rx) = mpsc::channel();
+    let mut writer = GatewayWriter::spawn(cfg, venue.clone(), AuthorityClockHandle::new("prefix"),
+        Box::new(move |e| tx.send(e).unwrap()));
+    let lease = Digest::of(b"funds");
+    writer.bind_capital_lease(&strategy, lease, crate::jsonutil::now_ns()+10_000_000_000, None);
+    let submit = |o| assert_eq!(writer.submit_with_capital_lease(o, None, 0, Some(lease)), SubmitAttemptOutcome::PendingHandoff);
+    submit(a.clone());
+    failed.recv_timeout(Duration::from_secs(5)).unwrap();
+    submit(b.clone());
+    let event = || match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+        GatewayEvent::Fact(f) => (f.logical_order_id, f.kind),
+        _ => panic!(),
+    };
+    assert_eq!(event(), (a.logical_order_id, TransportKind::WriterStarted));
+    let blocked = event();
+    release.send(()).unwrap();
+    assert_eq!(blocked, (b.logical_order_id, TransportKind::ProvenNotSent));
+    assert_eq!(event(), (a.logical_order_id, TransportKind::PossiblySent));
+    writer.shutdown();
+    assert_eq!(venue.2.load(Ordering::Relaxed), 1);
+}

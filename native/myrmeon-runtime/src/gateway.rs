@@ -984,7 +984,7 @@ impl LogCounters {
 
 struct LogRecord {
     path: PathBuf,
-    line: String,
+    line: Box<dyn FnOnce() -> String + Send>,
 }
 
 /// Non-blocking producer side of the background log. `mpsc::Sender::send` on an unbounded
@@ -995,7 +995,7 @@ struct AsyncLogClient {
 }
 
 impl AsyncLogClient {
-    fn log_line(&self, path: &Path, line: String) {
+    fn log_line(&self, path: &Path, line: impl FnOnce() -> String + Send + 'static) {
         self.counters.submitted.fetch_add(1, Ordering::Relaxed);
         let Some(tx) = &self.tx else {
             self.counters.not_queued.fetch_add(1, Ordering::Relaxed);
@@ -1004,7 +1004,7 @@ impl AsyncLogClient {
         if tx
             .send(LogRecord {
                 path: path.to_path_buf(),
-                line,
+                line: Box::new(line),
             })
             .is_err()
         {
@@ -1069,12 +1069,13 @@ fn log_loop(
     sink: Option<Arc<dyn Fn(&Path, &str) + Send + Sync>>,
 ) {
     while let Ok(record) = rx.recv() {
+        let line = (record.line)();
         let ok = match &sink {
             Some(sink) => {
-                sink(&record.path, &record.line);
+                sink(&record.path, &line);
                 true
             }
-            None => append_line(&record.path, &record.line),
+            None => append_line(&record.path, &line),
         };
         if ok {
             counters.written.fetch_add(1, Ordering::Relaxed);
@@ -1121,28 +1122,7 @@ fn fact_log_line(
         .canonical_string()
 }
 
-fn latency_log_line(
-    order: &ApprovedOrderRef,
-    queued_mono_ns: i64,
-    write_done: &MonoTime,
-    kind: TransportKind,
-    attempt_id: SendAttemptId,
-    writer_id: &str,
-) -> String {
-    Json::object()
-        .set("logical_order_id", Json::str(order.logical_order_id.hex()))
-        .set("client_order_id", Json::str(order.client_order_id.as_str()))
-        .set("queued_mono_ns", Json::int(queued_mono_ns))
-        .set("write_done_mono_ns", Json::int(write_done.ticks_ns))
-        .set(
-            "latency_ns",
-            Json::int(write_done.ticks_ns.saturating_sub(queued_mono_ns)),
-        )
-        .set("kind", Json::str(kind.as_str()))
-        .set("attempt_id", Json::str(attempt_id.hex()))
-        .set("writer_id", Json::str(writer_id.to_string()))
-        .canonical_string()
-}
+
 
 // ---------------------------------------------------------------------------------------
 // Lane gate: the only shared business state; held only for the non-blocking decision
@@ -2247,27 +2227,36 @@ impl FactEmitter {
         // Queue the durable writer trace first (non-blocking; the dedicated logger thread
         // performs the file I/O), then hand the fact to the Service in sequence order.
         if let Some(path) = &self.fact_log_path {
-            self.log.log_line(
-                path,
-                fact_log_line(&fact, &self.writer_id, &self.account, &self.endpoint),
-            );
+            let copy = fact.clone();
+            let (writer, account, endpoint) = (self.writer_id.clone(), self.account.clone(), self.endpoint.clone());
+            self.log.log_line(path, move || fact_log_line(&copy, &writer, &account, &endpoint));
         }
         sink(GatewayEvent::Fact(fact));
     }
 
     fn latency(
-        &self,
-        order: &ApprovedOrderRef,
-        queued_mono_ns: i64,
-        write_done: &MonoTime,
-        kind: TransportKind,
-        attempt_id: SendAttemptId,
+        &self, order: &ApprovedOrderRef, queued: i64, dequeued: i64,
+        first: i64, done: i64, kind: TransportKind, attempt_id: SendAttemptId,
     ) {
         if let Some(path) = &self.latency_path {
-            self.log.log_line(
-                path,
-                latency_log_line(order, queued_mono_ns, write_done, kind, attempt_id, &self.writer_id),
-            );
+            let logical = order.logical_order_id;
+            let client = order.client_order_id.clone();
+            let writer = self.writer_id.clone();
+            self.log.log_line(path, move || Json::object()
+                .set("logical_order_id", Json::str(logical.hex()))
+                .set("client_order_id", Json::str(client.as_str()))
+                .set("queued_mono_ns", Json::int(queued))
+                .set("dequeued_mono_ns", Json::int(dequeued))
+                .set("first_write_mono_ns", Json::int(first))
+                .set("write_done_mono_ns", Json::int(done))
+                .set("queue_ns", Json::int(dequeued.saturating_sub(queued)))
+                .set("prepare_ns", Json::int(first.saturating_sub(dequeued)))
+                .set("write_ns", Json::int(done.saturating_sub(first)))
+                .set("latency_ns", Json::int(done.saturating_sub(queued)))
+                .set("kind", Json::str(kind.as_str()))
+                .set("attempt_id", Json::str(attempt_id.hex()))
+                .set("writer_id", Json::str(writer))
+                .canonical_string());
         }
     }
 }
@@ -2312,11 +2301,13 @@ fn writer_loop(
                 barrier.reached(WriterBarrierPoint::ClaimBefore, &order);
             }
             let now = clock.now();
+            let dequeued = now.ticks_ns;
             // ---- short lane-gate critical section: decision only, no I/O of any kind ----
             let admission = {
                 let mut gate = match gate.lock() {
                     Ok(gate) => gate,
                     Err(_) => {
+                        receiver.close();
                         sink(GatewayEvent::TransportError(
                             "gateway gate mutex poisoned".into(),
                         ));
@@ -2402,37 +2393,43 @@ fn writer_loop(
                     }
                     let mut denied = None;
                     let mut started = false;
+                    let mut first_write = 0;
                     let mut first = |try_write: &mut dyn FnMut() -> std::io::Result<usize>| {
                         if !started {
                             if let Some(barrier) = &barrier {
                                 barrier.reached(WriterBarrierPoint::BeforeFirstWrite, &order);
                             }
                         }
-                        let state = gate
+                        let mut state = gate
                             .lock()
                             .map_err(|_| std::io::Error::other("poisoned writer gate"))?;
                         let now = clock.now();
-                        if let Some(reason) = state.authority_blocker(
-                            &order,
-                            &lane,
-                            auth_generation.load(Ordering::Acquire),
-                            grant,
-                            capital_lease,
-                            cancel.is_some(),
-                            &now,
+                        let result = if let Some(reason) = state.authority_blocker(
+                            &order, &lane, auth_generation.load(Ordering::Acquire), grant,
+                            capital_lease, cancel.is_some(), &now,
                         ) {
                             denied = Some(reason);
-                            return Err(std::io::ErrorKind::PermissionDenied.into());
+                            Err(std::io::ErrorKind::PermissionDenied.into())
+                        } else {
+                            // Only a nonblocking syscall may run under the gate.
+                            try_write().and_then(|n| if n == 0 {
+                                Err(std::io::ErrorKind::WriteZero.into())
+                            } else { Ok(n) })
+                        };
+                        // A writer on a different instrument may enter as soon as
+                        // this guard drops. Fence known partial failures first,
+                        // even when the adapter has yet to return to the gateway.
+                        if started && !state.capital_leases.is_empty()
+                            && result.as_ref().is_err_and(|e| !matches!(e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted))
+                        {
+                            state.capital_unobserved_attempts.insert(cancel.as_ref().map_or(attempt, CancelIntent::attempt));
                         }
-                        // Only the nonblocking syscall is under the lane lock. STOP and a
-                        // positive prefix have an unambiguous order, including on retry.
-                        let n = try_write()?;
                         drop(state);
-                        if n == 0 {
-                            return Err(std::io::ErrorKind::WriteZero.into());
-                        }
+                        let n = result?;
                         if started { return Ok(n); }
                         started = true;
+                        first_write = now.ticks_ns;
                         if cancel.is_none() {
                             send_started.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2498,7 +2495,7 @@ fn writer_loop(
                         TransportKind::PossiblySent
                     };
                     if cancel.is_none() {
-                        facts.lock().unwrap().latency(&order, queued_mono_ns, &write_done, kind, attempt);
+                        facts.lock().unwrap().latency(&order, queued_mono_ns, dequeued, first_write, write_done.ticks_ns, kind, attempt);
                     }
                     let outcome_digest = cancel
                         .as_ref()

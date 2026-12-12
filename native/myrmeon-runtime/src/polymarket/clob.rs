@@ -208,7 +208,7 @@ fn public_positions(wallet: Wallet, get: impl Fn(&str) -> io::Result<Json>) -> J
 
 impl Clob {
     fn connect(&self) -> io::Result<Session> {
-        let session = self.http.connect()?;
+        let session = self.http.connect_read()?;
         if let Some(observation) = &self.read_connected {
             observation.store(true, Ordering::Relaxed);
         }
@@ -248,7 +248,7 @@ impl Clob {
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
         let http = Http {
-            standby: Default::default(),
+            standby: Default::default(), read_slot: Default::default(),
             target: crate::native_http::Target::Controlled(endpoint),
             tls: Arc::new(tls),
             runtime: tokio::runtime::Builder::new_current_thread()

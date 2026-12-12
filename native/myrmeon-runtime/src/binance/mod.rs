@@ -516,11 +516,7 @@ impl Drop for MonitorPermit {
 
 impl Client {
     fn reserve_monitor(self: &Arc<Self>) -> io::Result<MonitorPermit> {
-        self.active_monitors
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < self.monitor_capacity).then(|| active + 1)
-            })
-            .map_err(|_| crate::reconciliation::exhausted())?;
+        crate::reconciliation::reserve(&self.active_monitors, self.monitor_capacity, false)?;
         Ok(MonitorPermit(Arc::clone(self)))
     }
 
@@ -532,7 +528,7 @@ impl Client {
         if self.paused() {
             return Err(io::Error::other("Binance retry-after in effect"));
         }
-        let session = if first.is_some() { http.connect_order()? } else { http.connect()? };
+        let session = if first.is_some() { http.connect_order()? } else { http.connect_read()? };
         if self.paused() { return Err(io::Error::other("Binance retry-after in effect")); }
         let timestamp = jsonutil::now_ns() / 1_000_000;
         let query =
@@ -741,7 +737,8 @@ impl Client {
     }
 
     fn schedule(pool: &crate::reconciliation::Scheduler, permit: MonitorPermit,
-        mut tracked: Tracker, mut pending: Option<Pending>, restored: bool) {
+        mut tracked: Tracker, mut pending: Option<Pending>, mut reply: Option<crate::reconciliation::ResponseSlot>) {
+        let restored = reply.is_none();
         let mut first = !restored;
         let mut delay = Duration::from_millis(150);
         pool.submit(restored, move || {
@@ -751,7 +748,9 @@ impl Client {
             let mut uncertain = true;
             let initial = std::mem::take(&mut first);
             if initial {
-                if let Some(Ok(response)) = pending.take().map(Pending::read) {
+                let result = pending.take().map(Pending::read);
+                drop(reply.take());
+                if let Some(Ok(response)) = result {
                     client.rate_response(&response);
                     if (200..300).contains(&response.status) {
                         uncertain = tracked
@@ -794,6 +793,7 @@ impl Client {
             } else {
                 if client.paused() { return Some(delay); }
                 uncertain = client.poll(&mut tracked, &mut reports).is_err();
+                if !uncertain { tracked.confirm_recovered_status(&client.scope, &mut reports); }
             }
             tracked.flush_confirmed_reports(&client.scope, &mut reports);
             if uncertain && !tracked.unknown_reported && !tracked.terminal {
@@ -895,7 +895,7 @@ impl BinanceTransport {
                     .build()
                     .map_err(|_| invalid("native socket readiness runtime"))?;
                 Http {
-                    standby: Default::default(),
+                    standby: Default::default(), read_slot: Default::default(),
                     target: wire::Target::Controlled(*address),
                     timeout: native.timing.timeout,
                     tls: Arc::new(tls),
@@ -1070,9 +1070,11 @@ impl BinanceTransport {
             if let Some(id) = &order.venue_order_id {
                 tracked.restore_identity(id)?;
             }
-            tracked.unknown_reported = true;
-            let permit = self.client.reserve_monitor().map_err(|_| invalid("Binance recovery capacity exhausted"))?;
-            Client::schedule(&self.scheduler, permit, tracked, None, true);
+            tracked.unknown_reported = order.state.as_str() == "UNKNOWN";
+            crate::reconciliation::reserve(&self.client.active_monitors, self.client.monitor_capacity, true)
+                .map_err(|_| invalid("Binance recovery counter overflow"))?;
+            let permit = MonitorPermit(self.client.clone());
+            Client::schedule(&self.scheduler, permit, tracked, None, None);
         }
         Ok(())
     }
@@ -1167,6 +1169,7 @@ impl VenueTransport for BinanceTransport {
         if order.terms.close_position() {
             self.client.verify_close_anchor(&order).map_err(io::Error::other)?;
         }
+        let reply = self.scheduler.response_slot()?;
         let mut started = false;
         let result = self.client.start(
             &spec,
@@ -1181,7 +1184,7 @@ impl VenueTransport for BinanceTransport {
             Err(err) if started => (None, Err(err)),
             Err(err) => return Err(err),
         };
-        Client::schedule(&self.scheduler, permit, Tracker::new(order), pending, false);
+        Client::schedule(&self.scheduler, permit, Tracker::new(order), pending, Some(reply));
         write_outcome
     }
     fn capability(&self) -> String {

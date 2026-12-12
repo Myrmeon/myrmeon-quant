@@ -1,0 +1,2 @@
+evidence/crypto/canonical-digest-fixture.json -text
+third-party/** -text

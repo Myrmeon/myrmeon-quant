@@ -23,6 +23,10 @@ impl Drop for Active<'_> {
         let mut state = self.0.state.lock().unwrap();
         state.instruments.remove(&self.1);
         state.orders.remove(&self.2);
+        if std::thread::panicking() {
+            state.closed = true;
+            self.0.ready.notify_all();
+        }
         self.0.ready.notify_one();
     }
 }

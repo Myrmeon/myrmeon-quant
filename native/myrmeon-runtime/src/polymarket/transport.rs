@@ -100,6 +100,20 @@ pub(crate) struct Transport {
     addr: String,
     capability: String,
 }
+#[derive(Default)]
+struct Pages {
+    cursor: Option<String>,
+    seen: BTreeSet<String>,
+}
+#[derive(Default)]
+struct RecoveryScan {
+    pages: Pages,
+    pending: std::collections::VecDeque<B256>,
+    inspected: BTreeSet<B256>,
+    last_page: bool,
+    found: Option<(B256, B256)>,
+}
+
 struct Tracked {
     client_id: String,
     order: B256,
@@ -511,11 +525,13 @@ impl Transport {
             let side = entry.side;
             let price = entry.price;
             let claim = claim.clone();
-            let permit = self.client.reserve().map_err(|_| invalid("CLOB recovery capacity exhausted"))?;
+            crate::reconciliation::reserve(&self.client.active, self.client.capacity, true)
+                .map_err(|_| invalid("CLOB recovery counter overflow"))?;
+            let permit = Permit(self.client.clone());
             Client::schedule(&self.scheduler, permit, Tracked {
                 client_id, order: native.unwrap_or(B256::ZERO), metadata, claim, side, price,
                 requested: qty, maker_units, terms,
-            }, None, true, accepted);
+            }, None, None, accepted);
         }
         Ok(())
     }
@@ -523,9 +539,7 @@ impl Transport {
 
 impl Client {
     fn reserve(self: &Arc<Self>) -> io::Result<Permit> {
-        self.active.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < self.capacity).then(|| n + 1)
-        }).map_err(|_| crate::reconciliation::exhausted())?;
+        crate::reconciliation::reserve(&self.active, self.capacity, false)?;
         Ok(Permit(self.clone()))
     }
 
@@ -702,16 +716,15 @@ impl Client {
     fn visit_trades(
         &self,
         claim: &OutcomeAsset,
+        pages: &mut Pages,
         mut visit: impl FnMut(&Json) -> Result<()>,
-    ) -> Result<()> {
-        let mut cursor: Option<String> = None;
-        let mut seen = BTreeSet::new();
-        loop {
+    ) -> Result<bool> {
+        {
             let mut url = format!(
                 "/data/trades?maker_address={:#x}&market={}",
                 self.wallet.funder, claim.condition
             );
-            if let Some(c) = &cursor {
+            if let Some(c) = &pages.cursor {
                 use std::fmt::Write;
                 url.push_str("&next_cursor=");
                 for b in c.as_bytes() {
@@ -727,15 +740,15 @@ impl Client {
                 visit(trade)?;
             }
             match page.get("next_cursor").and_then(Json::as_str) {
-                Some("LTE=" | "") => break,
-                Some(c) if seen.insert(c.to_owned()) => cursor = Some(c.to_owned()),
+                Some("LTE=" | "") => { *pages = Pages::default(); return Ok(true); }
+                Some(c) if pages.seen.insert(c.to_owned()) => pages.cursor = Some(c.to_owned()),
                 _ => return Err(invalid("incomplete or repeated trade cursor")),
             }
             if self.stopping.load(Ordering::Acquire) {
                 return Err(invalid("shutdown during reconciliation"));
             }
         }
-        Ok(())
+        Ok(false)
     }
     fn trade_tx(row: &Json) -> Result<Option<B256>> {
         row.get("transaction_hash")
@@ -748,33 +761,33 @@ impl Client {
             .transpose()
     }
     fn find_signed_order(
-        &self,
-        claim: &OutcomeAsset,
-        metadata: B256,
+        &self, claim: &OutcomeAsset, metadata: B256, state: &mut RecoveryScan,
     ) -> Result<Option<(B256, B256)>> {
-        let mut found = None;
-        let mut inspected = BTreeSet::new();
-        self.visit_trades(claim, |trade| {
-            let Some(tx) = Self::trade_tx(trade)? else {
-                return Ok(());
-            };
-            if !inspected.insert(tx) {
-                return Ok(());
-            }
-            let Some(w) = self.witness(tx, &mut None)? else {
-                return Ok(());
-            };
-            if let Some(order) =
-                receipt::finalized_intent_order(claim, self.wallet.funder, metadata, tx, &w)?
-            {
-                if found.is_some_and(|(previous, _)| previous != order) {
-                    return Err(invalid("conflicting signed orders for recovered liability"));
+        if state.pending.is_empty() && !state.last_page {
+            state.last_page = self.visit_trades(claim, &mut state.pages, |trade| {
+                if let Some(tx) = Self::trade_tx(trade)? {
+                    if state.inspected.insert(tx) { state.pending.push_back(tx); }
                 }
-                found = Some((order, tx));
+                Ok(())
+            })?;
+        }
+        let mut snapshot = None;
+        // Yield after one page or two witnesses. A candidate hash is not
+        // actionable until the complete scan has ruled out conflicting hashes.
+        for _ in 0..2 {
+            let Some(&tx) = state.pending.front() else { break };
+            if let Some(w) = self.witness(tx, &mut snapshot)? {
+                if let Some(order) = receipt::finalized_intent_order(claim, self.wallet.funder, metadata, tx, &w)? {
+                    if state.found.is_some_and(|(previous, _)| previous != order) {
+                        return Err(invalid("conflicting signed orders for recovered liability"));
+                    }
+                    state.found = Some((order, tx));
+                }
             }
-            Ok(())
-        })?;
-        Ok(found)
+            state.pending.pop_front();
+        }
+        if !state.last_page || !state.pending.is_empty() { return Ok(None); }
+        Ok(std::mem::take(state).found)
     }
     fn reconcile(
         &self,
@@ -783,6 +796,8 @@ impl Client {
         confirmed: &mut BTreeSet<B256>,
         seen: &mut BTreeMap<String, VenueReport>,
         scan: bool,
+        pages: &mut Pages,
+        last_tx: &mut Option<B256>,
         accepted: &mut bool,
     ) -> Result<bool> {
         // Read order status even when the POST response was lost. A failed order query
@@ -833,9 +848,9 @@ impl Client {
             Ok((qty, _)) => *qty > already && (scan || txs.is_empty()),
             Err(_) => scan,
         };
-        let discover = if should_discover {
+        let discover = if should_discover || pages.cursor.is_some() {
             let expected = format!("{:#x}", t.order);
-            self.visit_trades(&t.claim, |row| {
+            self.visit_trades(&t.claim, pages, |row| {
                 let belongs = row.get("taker_order_id").and_then(Json::as_str)
                     == Some(expected.as_str())
                     || row
@@ -854,13 +869,16 @@ impl Client {
                 Ok(())
             })
         } else {
-            Ok(())
+            Ok(true)
         };
         let mut snapshot = None;
-        for tx in txs.iter().copied() {
-            if confirmed.contains(&tx) {
-                continue;
-            }
+        // Rotate across pending hashes. A single nonfinal or unavailable
+        // witness cannot monopolize this worker or starve newer trades.
+        let start = *last_tx;
+        let pending: Vec<_> = txs.iter().copied().filter(|tx| !confirmed.contains(tx)).collect();
+        let pivot = pending.partition_point(|tx| start.is_some_and(|at| *tx <= at));
+        for tx in pending[pivot..].iter().chain(&pending[..pivot]).copied().take(2) {
+            *last_tx = Some(tx);
             let (is_final, reports) = self.finalized(t, tx, &mut snapshot)?;
             for r in reports {
                 let key = r.native_trade_id.clone().expect("finalized fill has id");
@@ -879,7 +897,7 @@ impl Client {
                 confirmed.insert(tx);
             }
         }
-        discover?;
+        if !discover? { return Ok(false); }
         if confirmed.len() != txs.len() {
             return Ok(false);
         }
@@ -908,18 +926,23 @@ impl Client {
         Ok(true)
     }
     fn schedule(pool: &crate::reconciliation::Scheduler, permit: Permit, mut t: Tracked,
-        mut pending: Option<Pending>, restored: bool, mut accepted: bool) {
+        mut pending: Option<Pending>, mut reply: Option<crate::reconciliation::ResponseSlot>, mut accepted: bool) {
+        let restored = reply.is_none();
         let mut initial = !restored;
         let mut txs = BTreeSet::new();
         let mut last_error = String::new();
         let mut seen = BTreeMap::new();
         let mut confirmed = BTreeSet::new();
         let mut last_scan = None;
+        let mut recovery = RecoveryScan::default();
+        let mut pages = Pages::default();
+        let mut last_tx = None;
         pool.submit(restored, move || {
             let client = &permit.0;
             if client.stopping.load(Ordering::Acquire) { return None; }
             if std::mem::take(&mut initial) {
                 let response = pending.take().and_then(|p| p.read().ok());
+                drop(reply.take());
                 let kind = response.as_ref().map_or(K::Unknown, |r| placement_kind(&t, r.status, &r.body));
                 if let Ok(r) = client.report(&t, kind, jsonutil::now_ns()) {
                     (client.sink)(VenueAdapterEvent::Reports(vec![r]));
@@ -945,13 +968,17 @@ impl Client {
             }
             // Restart never submits. Recover a missing hash only from final evidence.
             if t.order == B256::ZERO {
-                match client.find_signed_order(&t.claim, t.metadata) {
+                match client.find_signed_order(&t.claim, t.metadata, &mut recovery) {
                     Ok(Some((order, tx))) => {
                         t.order = order;
                         txs.insert(tx);
                     }
                     result => {
+                        if result.is_ok() && (recovery.pages.cursor.is_some() || !recovery.pending.is_empty()) {
+                            return Some(Duration::ZERO);
+                        }
                         if let Err(e) = result {
+                            recovery = RecoveryScan::default();
                             if last_error != e.to_string() {
                                 last_error = e.to_string();
                                 (client.sink)(VenueAdapterEvent::Error {
@@ -972,8 +999,9 @@ impl Client {
             if scan {
                 last_scan = Some(std::time::Instant::now());
             }
-            match client.reconcile(&t, &mut txs, &mut confirmed, &mut seen, scan, &mut accepted) {
+            match client.reconcile(&t, &mut txs, &mut confirmed, &mut seen, scan, &mut pages, &mut last_tx, &mut accepted) {
                 Ok(true) => return None,
+                Ok(false) if pages.cursor.is_some() => return Some(Duration::ZERO),
                 Ok(false) => {}
                 Err(e) if e.to_string() != last_error => {
                     last_error = e.to_string();
@@ -1117,6 +1145,7 @@ impl VenueTransport for Transport {
         };
         let (t, msg, when, explicit_native) = prepare().map_err(io::Error::other)?;
         let client = self.client.clone();
+        let reply = self.scheduler.response_slot()?;
         // Explicit native intents must survive restart even if the reply is lost.
         if explicit_native { client.save_identity(&t).map_err(io::Error::other)?; }
         let mut wrote = false;
@@ -1130,7 +1159,7 @@ impl VenueTransport for Transport {
             Err(e) if wrote => (None, Err(e)),
             Err(e) => return Err(e),
         };
-        Client::schedule(&self.scheduler, permit, t, pending, false, false);
+        Client::schedule(&self.scheduler, permit, t, pending, Some(reply), false);
         result
     }
 }

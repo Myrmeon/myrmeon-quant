@@ -192,7 +192,12 @@ impl Standby {
     }
 }
 
+// Experimental read-only reuse. A connection belongs to this Http instance,
+// never crosses credentials or targets, and cannot be borrowed for an order.
+type ReadSlot = Arc<std::sync::Mutex<Option<Session>>>;
+
 pub(crate) struct Http {
+    pub read_slot: std::sync::OnceLock<Option<ReadSlot>>,
     pub standby: std::sync::OnceLock<Option<Standby>>,
     pub target: Target,
     pub tls: Arc<ClientConfig>,
@@ -237,6 +242,7 @@ pub(crate) struct Session {
 }
 
 pub(crate) struct Pending {
+    read_slot: Option<ReadSlot>,
     session: Session,
     call: Call<RecvResponse>,
 }
@@ -268,7 +274,7 @@ impl Http {
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
-            standby: Default::default(), target, tls: Arc::new(tls),
+            standby: Default::default(), read_slot: Default::default(), target, tls: Arc::new(tls),
             runtime: tokio::runtime::Builder::new_multi_thread().worker_threads(1)
                 .enable_all().build()?,
             timeout,
@@ -292,6 +298,28 @@ impl Http {
     pub fn connect(&self) -> io::Result<Session> {
         Self::handshake(self.target, self.tls.clone(), self.timeout)
     }
+    fn reads(&self) -> Option<&ReadSlot> {
+        self.read_slot.get_or_init(|| {
+            (matches!(self.target, Target::Controlled(_))
+                && std::env::var("MYRMEON_LOOPBACK_REUSE_READS").as_deref() == Ok("1"))
+                .then(ReadSlot::default)
+        }).as_ref()
+    }
+
+    pub(crate) fn connect_read(&self) -> io::Result<Session> {
+        if let Some(mut session) = self.reads().and_then(|slot| slot.lock().ok()?.take()) {
+            if session.socket.remaining().is_ok() && session.socket.stream.set_nonblocking(true).is_ok() {
+                let quiet = matches!(session.socket.stream.peek(&mut [0u8;1]),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock);
+                if quiet && session.socket.stream.set_nonblocking(false).is_ok() {
+                    session.socket.deadline = Instant::now() + self.timeout;
+                    return Ok(session);
+                }
+            }
+        }
+        self.connect()
+    }
+
     pub(crate) fn connect_order(&self) -> io::Result<Session> {
         if let Some(session) = self.standby.get_or_init(|| Standby::start(self))
             .as_ref().and_then(Standby::take) { return Ok(session); }
@@ -341,9 +369,10 @@ impl Http {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if !target.starts_with('/') { return Err(invalid("invalid request target")); }
+        let read_slot = if method == Method::GET && first.is_none() { self.reads().cloned() } else { None };
         let mut builder = Request::builder().method(method)
             .uri(format!("https://{}{target}", self.target.authority()))
-            .header("Connection","close").header("Accept","application/json")
+            .header("Connection", if read_slot.is_some() { "keep-alive" } else { "close" }).header("Accept","application/json")
             .header("Content-Length",body.len());
         let mut head_len = 256usize.checked_add(target.len()).ok_or(io::ErrorKind::InvalidInput)?;
         for &(key,value) in headers {
@@ -412,6 +441,7 @@ impl Http {
         session.socket.stream.set_nonblocking(false)?;
         session.socket.deadline = Instant::now() + self.timeout;
         Ok(Pending {
+            read_slot,
             session,
             call: response,
         })
@@ -480,6 +510,22 @@ impl Pending {
         }
         let json =
             exchange_document(std::str::from_utf8(&result).map_err(http_error)?)?;
+        // Explicitly framed, successful, single responses only. Never pool
+        // EOF-delimited, ambiguous, unsolicited, or partially consumed data.
+        if let Some(slot) = self.read_slot {
+            let h = response.headers();
+            if status == 200 && input.is_empty() && !close_delimited
+                && !h.contains_key("transfer-encoding")
+                && h.get_all("connection").iter().count() == 1
+                && h.get("connection").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"keep-alive"))
+                && h.get_all("content-length").iter().count() == 1
+                && h.get("content-length").and_then(|v| v.to_str().ok()?.parse::<usize>().ok()) == Some(result.len())
+                && matches!(self.session.tls.reader().read(&mut [0u8;1]),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock)
+            {
+                if let Ok(mut ready) = slot.lock() { *ready = Some(self.session); }
+            }
+        }
         Ok(Response {
             status,
             body: json,

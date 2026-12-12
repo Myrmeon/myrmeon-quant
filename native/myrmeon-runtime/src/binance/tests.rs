@@ -257,7 +257,7 @@ fn native_client_with_scope(address: SocketAddr, scope: Scope, sink: Sink) -> Ar
             .with_root_certificates(roots)
             .with_no_client_auth();
     let http = Http {
-        standby: Default::default(),
+        standby: Default::default(), read_slot: Default::default(),
         target: wire::Target::Controlled(address),
         tls: Arc::new(tls),
         timeout: Duration::from_secs(3),
@@ -1423,4 +1423,27 @@ fn usdm_execution_close_race_does_not_write_child_after_fence_closes() {
     });
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     thread.join().unwrap();
+}
+
+#[test]
+fn identified_open_order_reconfirms_once_after_each_unknown_episode() {
+    let scope = scope(Product::Spot);
+    let frame = protocol::approved_venue_order(&approved(Product::Spot), "attempt");
+    let mut tracker = Tracker::new(NativeOrder::parse(&frame, &scope).unwrap());
+    tracker.native_id = Some(41);
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        tracker.unknown_reported = true;
+        tracker.confirm_recovered_status(&scope, &mut rows);
+        tracker.confirm_recovered_status(&scope, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, Kind::Accepted);
+        assert_eq!(rows[0].venue_order_id, "41");
+        assert!(!tracker.unknown_reported);
+        rows.clear();
+    }
+    tracker.unknown_reported = true;
+    tracker.cumulative = Qty::parse("0.5").unwrap();
+    tracker.confirm_recovered_status(&scope, &mut rows);
+    assert!(rows.is_empty() && tracker.unknown_reported);
 }

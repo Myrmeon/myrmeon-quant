@@ -533,7 +533,7 @@ fn real_reader_archives_every_occurrence_with_verified_readback() {
         "declared market_policy.cut_deadline_ns is applied"
     );
     let report = read_json(&dir.join("raw").join("reader-report.json"));
-    assert_eq!(report.str_field("raw_fifo").unwrap(), "unbounded");
+    assert_eq!(report.str_field("raw_fifo").unwrap(), "bounded");
     assert_eq!(report.str_field("dataset_quality").unwrap(), "COMPLETE");
     assert_eq!(report.str_field("status").unwrap(), "READY");
     let expected_records = 2 * (N + 1); // original business message and normalized occurrence

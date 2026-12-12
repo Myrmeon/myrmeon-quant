@@ -225,6 +225,19 @@ impl Tracker {
         if self.order.terms.close_position() { self.close_child_qty } else { Some(self.order.qty) }
     }
 
+    // A validated open status can restore an already identified order
+    // after a transient read failure. Never infer settlement from an ACK.
+    pub fn confirm_recovered_status(&mut self, scope: &Scope, reports: &mut Vec<VenueReport>) {
+        if !self.unknown_reported || self.terminal || self.needs_trade_page() { return; }
+        let mut ack = self.report(scope, Kind::Accepted, crate::jsonutil::now_ns(), "binance:reconciled-open");
+        if ack.venue_order_id.is_empty() { return; }
+        if !self.order.terms.priced { ack.price = Price::ZERO; }
+        if !reports.iter().any(|r| r.kind == Kind::Accepted && r.venue_order_id == ack.venue_order_id) {
+            reports.push(ack);
+        }
+        self.unknown_reported = false;
+    }
+
     pub fn flush_confirmed_reports(&mut self, scope: &Scope, reports: &mut Vec<VenueReport>) {
         if let Some((ns, cumulative)) = self.awaiting_working_price_report {
             if self.accounted >= cumulative {

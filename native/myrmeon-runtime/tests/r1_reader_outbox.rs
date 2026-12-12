@@ -198,10 +198,10 @@ fn round9_reader_blackhole_below_capacity_preserves_socket_write_timeout() {
     set_timeouts(&client, 2000, 250).unwrap();
     let (silent_peer, _) = listener.accept().unwrap();
     let outbox = PublishOutbox::spawn(client);
-    let frames = 12;
-    for seq in 1..=frames {
-        outbox.publish(frame(seq).set("pad", Json::str("a".repeat(1024 * 1024)))).unwrap();
-    }
+    // A single oversized-for-the-socket but legal IPC frame forces the
+    // pending write. Slow debug JSON encoding must not race a later publish.
+    let frames = 1;
+    outbox.publish(frame(1).set("pad", Json::str("a".repeat(4 * 1024 * 1024)))).unwrap();
     let started = Instant::now();
     let (send, received) = std::sync::mpsc::channel();
     let join = std::thread::spawn(move || send.send(outbox.finish()).unwrap());

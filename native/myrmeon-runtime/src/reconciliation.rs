@@ -71,13 +71,26 @@ impl Queue {
 
 #[derive(Default)]
 pub(crate) struct Scheduler {
+    response_slots: Arc<std::sync::atomic::AtomicUsize>,
     replies: Arc<Queue>,
     reads: Arc<Queue>,
 }
+const REPLY_WORKERS: usize = 8;
+pub(crate) struct ResponseSlot(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ResponseSlot {
+    fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+}
 impl Scheduler {
+    // Never send an order whose reply would have to queue behind another
+    // socket timeout. Release this slot before any follow-up query.
+    pub(crate) fn response_slot(&self) -> io::Result<ResponseSlot> {
+        reserve(&self.response_slots, REPLY_WORKERS, false)?;
+        Ok(ResponseSlot(self.response_slots.clone()))
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         let s = Self::default();
-        for (name, input, count) in [("venue-reply", &s.replies, 4), ("venue-reconcile", &s.reads, 4)] {
+        for (name, input, count) in [("venue-reply", &s.replies, REPLY_WORKERS), ("venue-reconcile", &s.reads, 4)] {
             for _ in 0..count {
                 let input = input.clone();
                 let reads = s.reads.clone();
@@ -100,4 +113,35 @@ impl Drop for Scheduler {
         self.replies.close();
         self.reads.close();
     }
+}
+
+/// Recovery may outnumber a reduced new-order budget. Existing obligations
+/// still consume slots, so fresh placements cannot grow that excess.
+pub(crate) fn reserve(active: &std::sync::atomic::AtomicUsize, limit: usize, restored: bool) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    active.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if restored || n < limit { n.checked_add(1) } else { None }
+    }).map(|_| ()).map_err(|_| exhausted())
+}
+
+#[test]
+fn reduced_capacity_allows_recovery_and_defers_new_risk() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let active = AtomicUsize::new(0);
+    for _ in 0..257 { reserve(&active, 1, true).unwrap(); }
+    assert_eq!(active.load(Ordering::Acquire), 257);
+    assert_eq!(reserve(&active, 1, false).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    active.fetch_sub(256, Ordering::AcqRel);
+    assert!(reserve(&active, 1, false).is_err());
+    active.fetch_sub(1, Ordering::AcqRel);
+    reserve(&active, 1, false).unwrap();
+}
+
+#[test]
+fn a_ninth_pending_reply_cannot_start_its_socket_deadline() {
+    let pool = Scheduler::new().unwrap();
+    let mut held: Vec<_> = (0..REPLY_WORKERS).map(|_| pool.response_slot().unwrap()).collect();
+    assert!(pool.response_slot().is_err());
+    held.pop();
+    assert!(pool.response_slot().is_ok());
 }

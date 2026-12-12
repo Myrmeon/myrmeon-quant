@@ -3923,6 +3923,7 @@ struct Runtime {
     economic_restore_complete: bool,
     restore: RestoreState,
     trace: Option<ServiceTrace>,
+    max_book_age_ns: Option<i64>,
     run_id: String,
 }
 
@@ -6540,7 +6541,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         return refuse_proposal(runtime, session_id, &proposal, "CAPITAL_INPUT_PREDATES_SCOPED_RELEASE");
     }
     let capital_lease = capital_lease.filter(|_| capital_placement);
-    let deadline=validity.as_ref().map(|validity|validity.deadline_mono_ns);
+    let mut deadline=validity.as_ref().map(|validity|validity.deadline_mono_ns);
     // A typed proposal retains its original trigger cut identity, but the trusted
     // Service observation (not the older cut timestamp) is the decision time.
     let typed_execution = validity.as_ref().and_then(|validity|validity.typed.as_ref());
@@ -6630,6 +6631,16 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             let Some(basis) = bases.next() else { return refuse_proposal(runtime,session_id,&proposal,"EXACT_EXECUTION_PRICE_REQUIRED"); };
             if bases.next().is_some() {
                 return refuse_proposal(runtime,session_id,&proposal,"AMBIGUOUS_EXECUTION_PRICE");
+            }
+            // This is the authenticated execution book, not a worker-provided
+            // or exchange timestamp. Cancels never enter this placement branch.
+            if runtime.config.mode.uses_native_venue() {
+                if let (Some(budget), Some(prior)) = (runtime.max_book_age_ns, deadline) {
+                    let Some(tighter) = crate::lag_sample::book_deadline(runtime.start_mono,
+                        runtime.start_wall, mono.ticks_ns, basis.cut.received_at_ns, budget, prior)
+                    else { return refuse_proposal(runtime, session_id, &proposal, "EXECUTION_BOOK_STALE"); };
+                    deadline = Some(tighter);
+                }
             }
             reference.insert(instrument.clone(), basis.price);
             if let Some(book) = &basis.book { execution_books.insert(instrument.clone(), book.clone()); }
@@ -9112,6 +9123,11 @@ fn run_lane(
         economic_restore_complete,
         restore: restore.clone(),
         trace: ServiceTrace::open(trace_dir.clone()),
+        max_book_age_ns: match std::env::var_os("MYRMEON_EXEC_MAX_BOOK_AGE_NS") {
+            None => None,
+            Some(s) => Some(s.to_str().and_then(|s| s.parse::<i64>().ok()).filter(|n| *n > 0)
+                .ok_or_else(|| EconError::InvalidInput("invalid MYRMEON_EXEC_MAX_BOOK_AGE_NS".into()))?),
+        },
         run_id: run_id.clone(),
     };
     if restart {

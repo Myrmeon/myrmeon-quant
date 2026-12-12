@@ -20,6 +20,24 @@ from myrmeon_mcp_ledger import (  # noqa: E402
 )
 
 
+class SharedReadTest(unittest.TestCase):
+    def test_crt_busy_read_retries_only_within_existing_deadline(self):
+        from unittest.mock import Mock, patch
+        import errno
+        import myrmeon_mcp_ledger as ledger
+        busy = PermissionError(errno.EACCES, "busy")
+        path = Mock()
+        path.read_text.side_effect = [busy, '{"ok":true}']
+        with patch.object(ledger.os, "name", "nt"), patch.object(ledger.time, "sleep") as wait:
+            self.assertEqual(ledger.read_json(path), {"ok": True})
+            wait.assert_called_once()
+            with self.assertRaises(PermissionError):
+                ledger._shared_file_io(Mock(side_effect=busy))
+            with patch.object(ledger.time, "monotonic", side_effect=[10, 11]):
+                with self.assertRaises(PermissionError):
+                    ledger.read_json(Mock(read_text=Mock(side_effect=busy)))
+
+
 class LedgerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="myrmeon-ledger-test-")

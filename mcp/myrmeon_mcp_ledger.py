@@ -269,7 +269,7 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _shared_file_io(operation):
+def _shared_file_io(operation, *, crt_read=False):
     # Windows may briefly deny a read or ReplaceFile while another process releases
     # its existing handle. Re-attempt only transient sharing/replacement failures.
     until=time.monotonic()+1.0
@@ -277,7 +277,11 @@ def _shared_file_io(operation):
         try:
             return operation()
         except PermissionError as exc:
-            if os.name!="nt" or getattr(exc,"winerror",None) not in (5,32,33) or time.monotonic()>=until:
+            # Windows CRT open() may return EACCES with no Win32 code while
+            # a concurrent replacement retires the file. Retry only the read.
+            code = getattr(exc, "winerror", None)
+            shared = code in (5, 32, 33) or (crt_read and code is None and exc.errno == errno.EACCES)
+            if os.name != "nt" or not shared or time.monotonic() >= until:
                 raise
             time.sleep(.01)
 
@@ -303,7 +307,7 @@ def atomic_write_text(path: Path, text: str) -> None:
 
 def read_json(path: Path) -> dict[str, Any] | None:
     try:
-        text = _shared_file_io(lambda:path.read_text(encoding="utf-8-sig"))
+        text = _shared_file_io(lambda:path.read_text(encoding="utf-8-sig"), crt_read=True)
     except FileNotFoundError:
         return None
     try:

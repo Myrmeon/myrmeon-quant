@@ -796,7 +796,17 @@ impl Client {
                 if !uncertain { tracked.confirm_recovered_status(&client.scope, &mut reports); }
             }
             tracked.flush_confirmed_reports(&client.scope, &mut reports);
-            if uncertain && !tracked.unknown_reported && !tracked.terminal {
+            // An identity ACK from an incomplete poll cannot reopen an
+            // UNKNOWN order. Keep real fill/activation evidence and reassert
+            // uncertainty when that evidence alone would reopen the order.
+            if tracked.unknown_reported && (uncertain || tracked.cumulative != tracked.accounted)
+                && !tracked.complete() {
+                reports.retain(|r| r.kind != Kind::Accepted ||
+                    matches!(r.provenance.as_str(), "binance:close-child" | "binance:query-working-price"));
+            }
+            let still_unknown = uncertain || (tracked.unknown_reported && tracked.cumulative != tracked.accounted);
+            if still_unknown && !tracked.terminal && (!tracked.unknown_reported ||
+                reports.iter().any(|r| matches!(r.kind, Kind::Accepted | Kind::PartiallyFilled))) {
                 reports.push(tracked.report(
                     &client.scope,
                     Kind::Unknown,

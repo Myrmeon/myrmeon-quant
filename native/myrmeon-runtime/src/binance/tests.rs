@@ -1447,3 +1447,20 @@ fn identified_open_order_reconfirms_once_after_each_unknown_episode() {
     tracker.confirm_recovered_status(&scope, &mut rows);
     assert!(rows.is_empty() && tracker.unknown_reported);
 }
+
+#[test]
+fn identity_only_reply_is_valid_for_post_but_not_status_recovery() {
+    let scope = scope(Product::Spot);
+    let frame = protocol::approved_venue_order(&approved(Product::Spot), "attempt");
+    let mut tracker = Tracker::new(NativeOrder::parse(&frame, &scope).unwrap());
+    let ack = Json::object().set("symbol", Json::str("BTCUSDT"))
+        .set("clientOrderId", Json::str("fixture-1"))
+        .set("orderId", Json::int(41)).set("updateTime", Json::int(2000));
+    let mut reports = Vec::new();
+    tracker.order_response(&scope, &ack, &mut reports).unwrap();
+    assert_eq!(reports[0].kind, Kind::Accepted);
+    reports.clear();
+    tracker.unknown_reported = true;
+    assert!(tracker.order_query_response(&scope, &ack, &mut reports).is_err());
+    assert!(reports.is_empty() && tracker.unknown_reported);
+}

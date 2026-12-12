@@ -897,7 +897,16 @@ impl Client {
                 confirmed.insert(tx);
             }
         }
-        if !discover? { return Ok(false); }
+        match discover {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                // A rejected or cyclic cursor is invalid. Keep all hashes
+                // and finalized fills, restart discovery on the next poll.
+                *pages = Pages::default();
+                return Err(error);
+            }
+        }
         if confirmed.len() != txs.len() {
             return Ok(false);
         }
@@ -1004,13 +1013,14 @@ impl Client {
                 Ok(false) if pages.cursor.is_some() => return Some(Duration::ZERO),
                 Ok(false) => {}
                 Err(e) if e.to_string() != last_error => {
+                    last_scan = None;
                     last_error = e.to_string();
                     (client.sink)(VenueAdapterEvent::Error {
                         code: "POLYMARKET_RECONCILIATION_PENDING".into(),
                         detail: last_error.clone(),
                     });
                 }
-                Err(_) => {}
+                Err(_) => { last_scan = None; }
             }
             Some(client.poll)
         });

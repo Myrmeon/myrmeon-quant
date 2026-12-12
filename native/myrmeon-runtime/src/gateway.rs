@@ -2284,6 +2284,7 @@ fn writer_loop(
         .then(|| transport.capability());
     // All workers share one gate, rate budget, attempt registry and fact stream.
     // Network waits hold neither the dispatch lock nor the sequencer lock.
+    let failed = std::sync::atomic::AtomicBool::new(false);
     let facts = Mutex::new(FactEmitter::new(&config, log));
     let output = Mutex::new(sink);
     let sink = |event| (output.lock().unwrap())(event);
@@ -2404,6 +2405,10 @@ fn writer_loop(
                             .lock()
                             .map_err(|_| std::io::Error::other("poisoned writer gate"))?;
                         let now = clock.now();
+                        if failed.load(Ordering::Acquire) {
+                            denied = Some(NotSentReason::StopClosed);
+                            return Err(std::io::ErrorKind::PermissionDenied.into());
+                        }
                         let result = if let Some(reason) = state.authority_blocker(
                             &order, &lane, auth_generation.load(Ordering::Acquire), grant,
                             capital_lease, cancel.is_some(), &now,
@@ -2446,10 +2451,16 @@ fn writer_loop(
                         }
                         Ok(n)
                     };
-                    let write_result = match &cancel {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &cancel {
                         Some(intent) => transport.send_cancel(intent, &mut first),
                         None => transport.send_order(&message, &mut first),
-                    };
+                    }));
+                    let panicked = result.is_err();
+                    let write_result = result.unwrap_or_else(|_| {
+                        failed.store(true, Ordering::Release);
+                        receiver.close();
+                        Err(std::io::Error::other("native writer panic"))
+                    });
                     let write_done = clock.now();
                     {
                         let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -2461,6 +2472,7 @@ fn writer_loop(
                             _ => state.finish_write(),
                         }
                     }
+                    if panicked { sink(GatewayEvent::TransportError("native writer panic".into())); }
                     if !started {
                         let digest = denied
                             .map(|reason| reason.wire_digest())

@@ -410,9 +410,18 @@ impl Http {
         };
         let mut offset = 0;
         while offset < ciphertext.len() {
-            self.runtime.block_on(async {
+            if let Err(error) = self.runtime.block_on(async {
                 tokio::time::timeout_at(deadline.into(), io.writable()).await?
-            })?;
+            }) {
+                // Notify the same capital fence immediately on an error
+                // outside try_write. This callback cannot send bytes.
+                if offset > 0 {
+                    if let Some(gate) = first.as_mut() {
+                        let _ = gate(&mut || Err(io::ErrorKind::TimedOut.into()));
+                    }
+                }
+                return Err(error);
+            }
             let result = if let Some(gate) = first.as_mut() {
                 // Expose a positive prefix separately. Every remaining encrypted application
                 // byte is governed by the same scoped STOP and expiry as the first byte.
@@ -438,7 +447,12 @@ impl Http {
             }
         }
         drop(io);
-        session.socket.stream.set_nonblocking(false)?;
+        if let Err(error) = session.socket.stream.set_nonblocking(false) {
+            if let Some(gate) = first.as_mut() {
+                let _ = gate(&mut || Err(io::Error::other("socket mode transition")));
+            }
+            return Err(error);
+        }
         session.socket.deadline = Instant::now() + self.timeout;
         Ok(Pending {
             read_slot,

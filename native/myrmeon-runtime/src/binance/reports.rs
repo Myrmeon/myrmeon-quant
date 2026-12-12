@@ -228,7 +228,8 @@ impl Tracker {
     // A validated open status can restore an already identified order
     // after a transient read failure. Never infer settlement from an ACK.
     pub fn confirm_recovered_status(&mut self, scope: &Scope, reports: &mut Vec<VenueReport>) {
-        if !self.unknown_reported || self.terminal || self.needs_trade_page() { return; }
+        if !self.unknown_reported || self.terminal || self.needs_trade_page()
+            || self.cumulative != self.accounted { return; }
         let mut ack = self.report(scope, Kind::Accepted, crate::jsonutil::now_ns(), "binance:reconciled-open");
         if ack.venue_order_id.is_empty() { return; }
         if !self.order.terms.priced { ack.price = Price::ZERO; }
@@ -368,6 +369,9 @@ impl Tracker {
             .get("status")
             .map(|_| body.str_field("status"))
             .transpose()?;
+        if signed_lookup && status.is_none() {
+            return Err(invalid("signed order lookup missing status"));
+        }
         if let Some(status) = status {
             let quote_sized = approved.quote_order_qty.is_some();
             let cumulative = Qty::parse(decimal(body, "executedQty")?)?;

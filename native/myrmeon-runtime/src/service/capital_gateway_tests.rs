@@ -298,3 +298,39 @@ fn partial_error_fences_other_instrument_before_adapter_returns() {
     writer.shutdown();
     assert_eq!(venue.2.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn panic_after_prefix_closes_queue_and_keeps_the_possible_send() {
+    struct Panics(AtomicUsize);
+    impl VenueTransport for Panics {
+        fn endpoint(&self) -> String { "controlled-writer".into() }
+        fn send_order(&self, _: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()> {
+            first(&mut || { self.0.fetch_add(1, Ordering::Relaxed); Ok(1) })?;
+            panic!("scripted panic outside write callback");
+        }
+    }
+    let s = StrategyId::new("panic").unwrap();
+    let a = approved(&s, "prefix-panic");
+    let b = approved(&s, "after-panic");
+    let (tx, rx) = mpsc::channel();
+    let venue = Arc::new(Panics(AtomicUsize::new(0)));
+    let mut cfg = GatewayWriterConfig::new("gw-panic", Mode::LiveControlled, "acct", "controlled-writer");
+    cfg.send_workers = 2;
+    let mut writer = GatewayWriter::spawn(cfg, venue.clone(), AuthorityClockHandle::new("panic"),
+        Box::new(move |e| tx.send(e).unwrap()));
+    assert!(writer.submit(a.clone(), 0));
+    let mut facts = Vec::new();
+    let mut notified = false;
+    for _ in 0..3 {
+        match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            GatewayEvent::Fact(f) => facts.push(f.kind),
+            GatewayEvent::TransportError(_) => notified = true,
+        }
+    }
+    assert!(notified);
+    assert_eq!(facts, [TransportKind::WriterStarted, TransportKind::PossiblySent]);
+    assert!(!writer.submit(b, 0));
+    writer.shutdown();
+    assert_eq!(venue.0.load(Ordering::Relaxed), 1);
+    assert_eq!(writer.in_flight_count(), 0);
+}

@@ -1693,8 +1693,6 @@ mod ordered_model_adoption {
                 .arg("--config").arg(config)
                 .env("MYRMEON_MANAGED_WORKER_TICKET", "ordered-adoption-test-ticket")
                 .env("MYRMEON_TRACE_DIR", dir.join("trace"))
-                .env_remove("MYRMEON_MANAGED_WORKER_TICKET")
-                .env_remove("MYRMEON_TRACE_DIR")
                 .stderr(Stdio::piped())
                 .spawn().unwrap();
             listener.set_nonblocking(true).unwrap();

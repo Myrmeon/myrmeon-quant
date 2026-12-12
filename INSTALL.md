@@ -17,7 +17,7 @@ codex mcp add myrmeon -- $shellExe @launchArgs
 claude mcp add --transport stdio --scope user myrmeon -- $shellExe @launchArgs
 ```
 
-Run only the applicable registrations. Other local stdio clients can use the same command and arguments. Verify MCP initialization and tool discovery in each requested client. For a research-enabled workspace also verify `get_local_activity`, `list_market_sources`, and `list_datasets`. Tool discovery alone does not verify research access. Client registration leaves Myrmeon's existing grants and trading approvals in place.
+Run only the applicable registrations. Other local stdio clients can use the same command and arguments. Verify MCP initialization and tool discovery in each requested client. For a research-enabled workspace verify `get_session_context {}`, the expected principal and workspace, parent_ready, and the research and data grants. Skip inventory and backtests unless requested. Tool discovery alone does not verify research access. Client registration leaves Myrmeon's existing grants and trading approvals in place.
 
 ## Choose what to install
 
@@ -170,7 +170,7 @@ A fresh workspace can show empty strategy, account and run lists. Run the SDK ha
 & $myrPython "$myrProgram/scripts/Test-Myrmeon.py"
 ```
 
-Configure an MCP client with `command` set to the full Python path and `args` containing the full `src/myrmeon/runtime/mcp_server.py` path. Provide `MYRMEON_MCP_PRINCIPAL`, `MYRMEON_DATA_ROOT` and the matching grant, state, strategy state, audit, control, catalog and approved policy paths explicitly if the host does not inherit the shell environment. Inspect `get_local_activity` and `tools/list`, then test `list_market_sources` and `list_datasets` with an approved data grant. [MCP host example](mcp/README.md#connect-a-client)
+Configure an MCP client with `command` set to the full Python path and `args` containing the full `src/myrmeon/runtime/mcp_server.py` path. Provide `MYRMEON_MCP_PRINCIPAL`, `MYRMEON_DATA_ROOT` and the matching grant, state, strategy state, audit, control, catalog and approved policy paths explicitly if the host does not inherit the shell environment. Call `get_session_context {}` and verify the resolved installation and permissions. [MCP host example](mcp/README.md#connect-a-client)
 
 ## Run research and connected lanes
 
@@ -182,4 +182,4 @@ Install an update into a new sibling directory. Verify exact hashes, stop and re
 
 ## Enable the Parent Agent
 
-Initialize the external research workspace with the setup command. Supply the same CPython path via `-Python` if the default launcher differs. `-InstallParentSkill` installs an optional Codex entry that routes to the selected workspace revision. Existing differing host copies are preserved. MCP hosts with a research grant can call `read_research_method` for the catalogue and then for the chosen retained revision. See [RSI Workspace](RSI-WORKSPACE.md). New workspaces include Strategy Operations. Hosts without file access can load the common entry using `read_research_method {"source":"program"}`. Existing catalogues retain their adopted methods.
+Initialize the external research workspace with the setup command. Supply the same CPython path via `-Python` if the default launcher differs. `-InstallParentSkill` installs an optional Codex entry that routes to the selected workspace revision. Known stock r1–r6 bootstraps are backed up and refreshed when this option is selected. Other differing copies are preserved. Review older copies for forced inventory calls. See [migration](docs/MIGRATION.md#agent-entry-upgrade). MCP hosts with a research grant can call `read_research_method` for the catalogue and then for the chosen retained revision. See [RSI Workspace](RSI-WORKSPACE.md). New workspaces include Strategy Operations. Hosts without file access can load the common entry using `read_research_method {"source":"program"}`. Existing catalogues retain their adopted methods.

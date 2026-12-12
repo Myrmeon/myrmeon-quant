@@ -28,10 +28,11 @@ async def diagnose(root, port):
                                       text=True, encoding="utf-8").strip()
     async with Client(server_parameters(root), mode="legacy", read_timeout_seconds=15) as client:
         tools = [tool.name for tool in (await client.list_tools()).tools]
-        reply = await client.call_tool("get_local_activity", {})
-        activity = reply.structured_content or {}
+        reply = await client.call_tool("get_session_context", {})
+        activity = dict(reply.structured_content or {})
+        activity.pop("documents", None)
         if not activity.get("ok") and activity.get("error") != "PERMISSION_DENIED":
-            raise RuntimeError(f"get_local_activity failed: {activity.get('error', 'INVALID_REPLY')}")
+            raise RuntimeError(f"get_session_context failed: {activity.get('error', 'INVALID_REPLY')}")
     result = {"control": version, "tool_count": len(tools), "tools": sorted(tools), "activity": activity}
     if port is not None:
         opener = build_opener(ProxyHandler({}))

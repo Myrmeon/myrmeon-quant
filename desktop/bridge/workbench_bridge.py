@@ -551,7 +551,7 @@ def research_experiments(params):
     tools = {"list": "list_research_experiments", "read": "read_research_experiment",
              "record": "record_prediction_books", "segments": "list_prediction_segments",
              "select": "select_prediction_segment",
-             "study": "read_prediction_study", "freeze": "freeze_prediction_study", "evaluate": "run_prediction_study"}
+             "study": "read_prediction_study", "events": "read_event_study", "freeze": "freeze_prediction_study", "evaluate": "run_prediction_study"}
     tool = tools.get(params.get("action"))
     args = params.get("input", {})
     if not tool or not isinstance(args, dict):
@@ -613,6 +613,36 @@ def study_outcome(task, report):
     return "UNFILLED" if report.get("orders") else "UNKNOWN"
 
 
+def entry_preview(report):
+    """Bound renderer payloads. Match fills by immutable order identity, never by time."""
+    items, by_id = [], {}
+    for order in report.get("orders_log") or []:
+        if not isinstance(order, dict) or not order.get("logical_order_id"):
+            continue
+        oid = order["logical_order_id"]
+        item = {key: order.get(key) for key in (
+            "logical_order_id", "instrument", "side", "limit_price", "qty", "buy_budget",
+            "filled_qty", "state", "created_at_ns", "arrived_at_ns", "venue_disposition", "report_visible_at_ns"
+        )}
+        item.update(fills=[], fill_count=0)
+        items.append(item)
+        by_id[oid] = item
+        if len(items) == 100:
+            break
+    for fill in report.get("fills_log") or []:
+        if not isinstance(fill, dict):
+            continue
+        item = by_id.get(fill.get("logical_order_id"))
+        if item is None or (item["instrument"], item["side"]) != (fill.get("instrument"), fill.get("side")):
+            continue
+        item["fill_count"] += 1
+        if len(item["fills"]) < 8:
+            item["fills"].append({k: fill.get(k) for k in (
+                "at_ns", "visible_at_ns", "qty", "price", "fee", "fee_asset", "native_trade_id"
+            )})
+    return items
+
+
 def research_report(params):
     task_id = params.get("task_id")
     if not isinstance(task_id, str) or not task_id.startswith("task-"):
@@ -638,6 +668,7 @@ def research_report(params):
         "task": safe(task),
         "report": safe({
             "study_outcome": study_outcome(task, report),
+            "entries": entry_preview(report),
             "venue_dispositions": sorted({r["venue_disposition"] for r in report.get("orders_log") or []
                                           if isinstance(r, dict) and r.get("venue_disposition")}),
             "report_sha256": report.get("report_sha256"),

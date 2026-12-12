@@ -40,12 +40,14 @@ SCHEMAS = {
         "report_id": TEXT, "task_id": TEXT,
         "before": obj({"created_at_ns": {"type": "integer", "minimum": 0}, "id": TEXT}),
         "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, []),
-    "read_research_experiment": obj({"experiment_id": KEY}),
+    "read_research_experiment": obj({"experiment_id": KEY, "ledger_page": obj({
+        "evidence": {"type": "integer", "minimum": 0, "maximum": 31}, "group": DIGEST,
+        "offset": {"type": "integer", "minimum": 0}}, ["evidence"])}, ["experiment_id"]),
 }
 DESCRIPTIONS = {
     "register_research_experiment": "Preview or register an immutable external simulation. References are relative to research-reports. Use parent_id for revisions, explicit UTC and SHA-256. Never creates a Backtest task.",
     "list_research_experiments": "Page external simulations or a combined ALL timeline with native Backtests by exact principal, report or task.",
-    "read_research_experiment": "Read an external simulation and reverify its report and evidence against pinned bytes.",
+    "read_research_experiment": "Read an external simulation and reverify its report and evidence against pinned bytes. Optional ledger_page.evidence selects a ZIP by index. Choose an explicit group from the response to page 20 archived rows. Shared evidence can include unrelated scenarios.",
 }
 
 
@@ -178,11 +180,92 @@ def timeline(product, args, ledger):
     return {"experiments": rows[:limit], "before": next_page}
 
 
+# Historic exports may hold several independent scenarios in the same evidence file.
+# Keep their recorded grouping and column names. Never select a scenario by the title.
+_LEDGER_SCHEMAS = [
+    ("sample rule mode", "slot market asset up seconds cap qty paid fee won closed net locked cash total"),
+    ("group mode", "status slot market asset up seconds cap qty paid fee won closed net locked cash total"),
+    ("split group rule mode", "slot market asset up offset budget quantity cost fee win resolved net locked cash total"),
+    ("period group rule mode", "slot market asset side first_sec budget qty principal fee win closed pnl locked cash total"),
+    ("phase rule case", "slot market asset up_side first_sec budget qty paid fee win close net locked cash total"),
+    ("name mode", "true_slot true_offset normalized_slot market asset side normalized_offset budget quantity principal fee win close net locked cash total"),
+    ("sample rule model", "original_slot signal_second day market asset up executed won cost budget kept available total"),
+    ("sample signal scenario rule", "slot day market asset up executed winner cost budget reserved available total"),
+]
+_LEDGER_KEYS = {tuple((group+" "+fields).split()): group.split() for group, fields in _LEDGER_SCHEMAS}
+
+
+def archive_entries(product, row, query):
+    import csv
+    import io
+    import zipfile
+
+    root = product.data_root / "research-reports"
+    key = query.get("group")
+    offset = query.get("offset", 0)
+    index = query["evidence"]
+    if index >= len(row["evidence"]) or verified(root, row["report"], True) != "VERIFIED":
+        raise BridgeError("INVALID_RESEARCH_REFERENCE", "Unknown evidence or unverified report")
+    ref = row["evidence"][index]
+    if not ref["id"].lower().endswith(".zip") or verified(root, ref) != "VERIFIED":
+        raise BridgeError("INVALID_RESEARCH_REFERENCE", "Expected verified ZIP evidence")
+    groups, page, ids = {}, [], {}
+    try:
+        # Recheck the same bounded bytes that we parse. Never extract or execute members.
+        with (root / ref["id"]).open("rb") as stream:
+            raw = stream.read(64 * 1024**2 + 1)
+        if len(raw) > 64 * 1024**2 or hashlib.sha256(raw).hexdigest() != ref["sha256"]:
+            raise ValueError
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            members = [m for m in z.infolist() if m.filename.lower().endswith(".csv")]
+            if len(members) > 128 or sum(m.file_size for m in members) > 48 * 1024**2:
+                raise ValueError
+            for i, member in enumerate(members):
+                if len(member.filename) > 240 or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    continue
+                with z.open(member) as data:
+                    header = data.readline(1024)
+                    if not header.endswith(b"\n"):
+                        continue
+                    fields = header.decode("utf-8-sig", "replace").strip().split(",")
+                    keys = _LEDGER_KEYS.get(tuple(fields))
+                    if not keys:
+                        continue
+                    with io.TextIOWrapper(data, encoding="utf8", newline="") as text:
+                        for values in csv.reader(text, strict=True):
+                            if not values:
+                                continue
+                            if len(values) != len(fields) or any(len(v) > 128 for v in values):
+                                raise ValueError
+                            # Group fields are a prefix in every supported schema.
+                            identity = (i, *values[:len(keys)])
+                            if identity not in ids:
+                                ids[identity] = sha256_text(canonical_json([ref["sha256"], *identity]))
+                            gid = ids[identity]
+                            if gid not in groups:
+                                if len(groups) >= 512:
+                                    raise ValueError
+                                groups[gid] = dict(id=gid, table=member.filename,
+                                                   labels=dict(zip(keys, values)), count=0)
+                            group = groups[gid]
+                            if gid == key and offset <= group["count"] < offset + 20:
+                                page.append(dict(zip(fields, values)))
+                            group["count"] += 1
+        if key is not None and key not in groups:
+            raise ValueError
+    except (OSError, UnicodeError, ValueError, csv.Error, zipfile.BadZipFile, RuntimeError, EOFError) as error:
+        raise BridgeError("INVALID_LEDGER_ARCHIVE", "Unsupported, oversized or inconsistent ledger evidence") from error
+    return dict(experiment_id=row["experiment_id"], sha256=ref["sha256"], groups=list(groups.values()),
+                group=key, offset=offset, rows=page)
+
+
 def call(product, name, args, ledger):
     if name == "register_research_experiment":
         return register(product, args, ledger)
     if name == "list_research_experiments":
         return timeline(product, args, ledger)
     row = load(product, args["experiment_id"])
+    if "ledger_page" in args:
+        return archive_entries(product, row, args["ledger_page"])
     return {"experiment": row, "integrity": integrity(product, row)}
 

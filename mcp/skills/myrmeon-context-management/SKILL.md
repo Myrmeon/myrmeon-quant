@@ -3,6 +3,8 @@ name: myrmeon-context-management
 description: Retrieve research evidence, prepare usable task context, preserve conditional findings and repair research navigation in Myrmeon. Use when a material question lacks context, a task needs a handoff or context reduction, an analysis needs its memory entry, or stale references obstruct work.
 ---
 
+Load for a continuity, evidence or context task. Start with an explicit objective or supplied reference. Never scan memory on activation or resume from recency alone.
+
 Any research agent may apply this method directly. Use `AGENTS.md` for installation locations and the reporting contract, and `RSI-CHARTER.md` for evidence and retention principles. The research task retains responsibility for its direction and conclusions. Apply the operations needed for the current work, directly or through a relevant delegated task.
 
 ## 1. Identify the needed context operation

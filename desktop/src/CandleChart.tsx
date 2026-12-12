@@ -8,13 +8,14 @@ type Props = {
   intervalMs: number;
   quality: { status: string; issues?: string[] } | null;
   emptyReason?: string | null;
+  orderMs?: number;
 };
 
 const WIDTH = 980;
 const HEIGHT = 380;
 const PAD = { left: 8, right: 74, top: 14, bottom: 34 };
 
-function CandleChartImpl({ language, series, intervalMs, quality, emptyReason }: Props) {
+function CandleChartImpl({ language, series, intervalMs, quality, emptyReason, orderMs }: Props) {
   const [hover, setHover] = useState<number | null>(null);
   const geometry = useMemo(() => {
     if (!series || series.candles.length === 0) return null;
@@ -47,6 +48,7 @@ function CandleChartImpl({ language, series, intervalMs, quality, emptyReason }:
 
   const { bars, x, y, step, plotBottom, volumeMax } = geometry;
   const bodyWidth = Math.max(1, Math.min(14, step * 0.62));
+  const marker = orderMs==null ? -1 : bars.findIndex(bar=>bar.opened_ms<=orderMs && orderMs<=bar.close_ms);
   const active = hover === null ? null : bars[hover];
   const status = quality?.status ?? "UNKNOWN";
 
@@ -103,6 +105,10 @@ function CandleChartImpl({ language, series, intervalMs, quality, emptyReason }:
               );
             })
           : null}
+        {marker>=0 && <g pointerEvents="none">
+          <line x1={x(marker)} x2={x(marker)} y1={PAD.top} y2={plotBottom} stroke="var(--accent)" strokeDasharray="4 3" strokeWidth={2}/>
+          <circle cx={x(marker)} cy={PAD.top} r={5} fill="var(--accent)"/>
+        </g>}
         {bars[0]?.partial ? (
           <text x={PAD.left + 2} y={PAD.top + 12} className="edge">
             {t(language, "partial")}
@@ -114,6 +120,10 @@ function CandleChartImpl({ language, series, intervalMs, quality, emptyReason }:
           </text>
         ) : null}
       </svg>
+      {orderMs!=null && <div className="small muted">{marker<0?
+        (language==="zh"?"委托时点没有对应行情柱。":"No trade bar at order time."):
+        (language==="zh"?"橙线标记委托所在时段。该柱包含事后成交，不能视作决策时已知的价格。":
+          "Orange marks the order interval. The bar can include later trades unavailable at decision time.")}</div>}
       <div className="chart-meta">
         <span className={`badge ${status === "COMPLETE" ? "badge-ok" : "badge-warn"}`}>
           {t(language, "quality")}: {status}

@@ -5,11 +5,7 @@ description: Coordinate Myrmeon quantitative research when responsible for a res
 
 Use `AGENTS.md` for the shared entry, capability discovery, technical references and reporting contract. Apply `RSI-CHARTER.md` throughout. Treat the following as the current research method: it may evolve through the same process as other Skills.
 
-Use the [repository research tool index](../../../tools/research/README.md) for Binance Spot and USD-M historical snapshot conversion and native Replay.
-
-Close external studies through the [independent experiment workflow](../../../docs/research-workflow.md#independent-experiments). Pin the report, evidence and parameters, preview registration, verify both lookup directions and keep the ID. A revised rule links its parent. Keep distinct samples and execution assumptions in separate records.
-
-For Polymarket studies, use `record_prediction_books`, `list_prediction_segments` and `select_prediction_segment` for a managed capture and a pinned Backtest submission. For a standalone local capture, use `record_reader.py` to record a public market by Gamma ID. Read its segment report for usable time bounds, order-book and trade coverage, and exclusions. Pass a segment ID and an existing strategy config to `--run-segment` for native Backtest. Use `import_external.py` for PendulumFlow v3 snapshots, price-level deltas and trades. The merged collector projection stays partial even when it matches later snapshot checkpoints. [Research utilities](../../../tools/research/polymarket/README.md)
+A bare launch activates interactive Parent and stops at readiness. Do not infer work from past studies. Apply sections below when relevant to an explicit objective. Use the installed [task guide](../../../docs/agent-operations.md) for product workflows and reporting. Frame a new question independently before retrieving relevant history. Use update_research_objective only for explicit ongoing work, close its pointer on completion, and keep the underlying notes.
 
 ## 1. Resume and frame the work
 

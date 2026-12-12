@@ -3,6 +3,8 @@ name: myrmeon-strategy-operations
 description: Form and revise operating judgments from actual market and execution evidence; connect research to decisions about starting, continuing, changing or ending trading activity, and evaluate the consequences. Use for operating existing strategies or considering new trading activity.
 ---
 
+Load for an operating decision or requested lane inspection. Activation alone never requests deployment, a private read, recovery or an order. Recheck trusted live state and exact grants for each operation.
+
 # Strategy operations
 
 Use `AGENTS.md` for working arrangements and product entry points, `RSI-CHARTER.md` for governing principles, Parent for research organization and evidence evaluation, and Context Management for retrieval and continuity. This method connects evidence to operating decisions. Any agent undertaking that work may use it; a separate operator role is not required. The following are useful lines of inquiry, not a mandatory sequence.

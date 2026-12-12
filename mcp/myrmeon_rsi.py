@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 METHODS = ('myrmeon-parent', 'myrmeon-context-management', 'myrmeon-strategy-operations')
-INITIAL = '2.1.0-agent-ops-v3'
+INITIAL = '2.1.0-r7'
 PROGRAM_ROOT = Path(__file__).resolve().parent.parent
 REVISION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
 MAX_DOCUMENT = 256 * 1024
@@ -41,10 +41,11 @@ def read_document(data_root: Path, method: str | None = None, revision: str | No
                   source: str = 'workspace') -> dict:
     """Read an adopted catalogue, retained revision, or explicitly selected program document."""
     if source == 'program':
-        if revision is not None or (method is not None and method not in METHODS):
+        if revision is not None or (method is not None and method not in (*METHODS, "charter")):
             raise ValueError('Specify a packaged method without a retained revision, or omit it for AGENTS.md.')
         root = PROGRAM_ROOT
-        relative = Path('AGENTS.md') if method is None else Path('mcp/skills') / method / 'SKILL.md'
+        relative = (Path('AGENTS.md') if method is None else Path('RSI-CHARTER.md')
+                    if method == 'charter' else Path('mcp/skills') / method / 'SKILL.md')
     elif source == 'workspace':
         if (method is None) != (revision is None):
             raise ValueError('Specify both method and retained revision, or neither for the catalogue.')

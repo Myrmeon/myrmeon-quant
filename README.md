@@ -7,7 +7,8 @@
   <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>
-    <a href="https://github.com/Myrmeon/myrmeon-quant/releases">Download</a> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.0-s1/Myrmeon-2.1.0-s1-windows-x86_64.zip">Download Windows x64 · 2.1.0 S1</a></strong> ·
+    <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Latest release</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
     <a href="#architecture">Architecture</a> ·
@@ -61,7 +62,7 @@ Do not enable live trading or use real funds.
 1. Download the Windows x86-64 package from [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases) and verify its checksum.
 2. Follow [INSTALL.md](INSTALL.md) to initialize Myrmeon and launch the desktop app.
 3. Connect your agent as described in the installation guide. See [AGENTS.md](AGENTS.md) for how to use the Parent, Context Management, and Strategy Operations Skills.
-4. Run the included backtest with synthetic data. You don't need an exchange account or real funds to try it.
+4. Say **Myrmeon** to enter interactive mode. Ask separately to open the desktop or run the included backtest with synthetic data. You don't need an exchange account or real funds to try it.
 
 You don't need a Rust or frontend development toolchain to use the prebuilt release. Paper and Live trading require a local PostgreSQL Journal. The desktop, MCP server, and CLI share the same installation and user data. See the installation guide for the full requirements.
 

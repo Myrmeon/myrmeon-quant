@@ -20,6 +20,8 @@ assets/04-system-architecture-cn.svg
 assets/05-local-performance.svg
 assets/05-local-performance-cn.svg
 mcp/myrmeon_rsi.py
+mcp/myrmeon_mcp_session.py
+docs/agent-operations.md
 mcp/skills/myrmeon-context-management/SKILL.md
 mcp/skills/myrmeon-strategy-operations/SKILL.md
 mcp/skills/myrmeon-parent-entry/SKILL.md
@@ -62,6 +64,7 @@ mcp/myrmeon_mcp_workbench.py
 mcp/myrmeon_mcp_experiments.py
 mcp/myrmeon_mcp_segments.py
 mcp/myrmeon_mcp_studies.py
+mcp/myrmeon_event_study.py
 mcp/myrmeon_mcp_reports.py
 mcp/myrmeon_mcp_rustbridge.py
 mcp/myrmeon_mcp_schema.py

@@ -1,9 +1,21 @@
+import { EventStudy } from "./EventStudy";
+import { useState } from "react";
+import { Picker, Step } from "./EntryContext";
 import { useQuery } from "@tanstack/react-query";
 import { researchReport } from "../../api";
 import { useAutoQuery } from "../../refresh";
 import { CandleChart } from "../../CandleChart";
 import { Metric, StatusBadge } from "../../components/Primitives";
 import { t, type Language } from "../../i18n";
+
+function millis(value?: string|number|null) {
+  return value==null || !/^\d+$/.test(String(value)) ? undefined : Number(BigInt(value) / 1000000n);
+}
+
+function stamp(value?: string|number|null) {
+  const ms=millis(value);
+  return ms===undefined?"—":new Date(ms).toISOString().slice(0,23).replace("T"," ");
+}
 
 function fraction(value: unknown): string {
   if (value === null || value === undefined || value === "") return "—";
@@ -34,6 +46,10 @@ export function ReportPanel({
     refetchInterval: (query) => ["ACCEPTED", "QUEUED", "RUNNING"].includes(String(query.state.data?.task.state))
       ? 2500 : auto.refetchInterval,
   });
+  const [selection,setSelection]=useState(0);
+  const entries=report.data?.report?.entries??[];
+  const entry=entries[selection]??entries[0];
+  const zh=language==="zh";
   const summary = report.data?.report?.equity_summary;
   const outcome = report.data?.report?.study_outcome;
   const showReturn = outcome === "FILLED" && report.data?.task.result_may_be_presented_as_complete === true;
@@ -71,27 +87,58 @@ export function ReportPanel({
             <Metric label={t(language, "maxDrawdown")} value={showReturn ? fraction(summary?.max_drawdown_fraction) : "—"} />
             <Metric label={t(language, "fills")} value={report.data.report.fills ?? "—"} />
           </div>
+          {entry && <section className="entry-context">
+            <div className="entry-head">
+              <h3>{zh?"订单复盘 · 原生回测":"Order review · Native Replay"}</h3>
+              <Picker zh={zh} selected={entry===entries[0]?0:selection} select={setSelection} labels={entries.map(x=>
+                [x.side,stamp(x.created_at_ns),x.state].join(" · "))}/>
+            </div>
+            <p className="small muted">{entry.instrument} · UTC · {zh?"委托记录不包含策略触发条件。":"Trigger conditions are not recorded in this order log."}</p>
+            {entries.length<(report.data.report.orders??0) && <p>{zh?"仅展示前 ":"Showing first "}{entries.length} / {report.data.report.orders}</p>}
+            {report.data.report.report_sha256 && entry.logical_order_id &&
+              <EventStudy key={taskId} zh={zh} taskId={taskId} report={report.data.report.report_sha256} event={entry.logical_order_id}/>}
+            <div className="entry-path">
+              <Step title={zh?"委托 · 限价":"Order · Limit"} value={entry.side+" @ "+entry.limit_price}>
+                {stamp(entry.created_at_ns)}<br/>{entry.buy_budget?(zh?"预算 ":"Budget ")+money(entry.buy_budget.max_total):(zh?"数量 ":"Qty ")+entry.qty}
+              </Step>
+              <Step title={zh?"模拟交易所到达":"Venue arrival"} value={stamp(entry.arrived_at_ns)}>{entry.venue_disposition??"—"}</Step>
+              <Step emphasis title={zh?"成交量":"Filled quantity"} value={entry.filled_qty}>
+                {zh?"已记录成交 ":"Recorded fills "}{entry.fill_count}
+              </Step>
+              <Step title={zh?"订单状态":"Order state"} value={entry.state}>
+                {zh?"回报可见 ":"Report visible "}{stamp(entry.report_visible_at_ns)}
+              </Step>
+            </div>
+            {entry.fills.length>0 && <div className="table-wrap"><table>
+              <thead><tr>{(zh?["成交时间","成交价","数量","费用","回报可见"]:["Fill time","Price","Quantity","Fee","Report visible"]).map(k=><th key={k}>{k}</th>)}</tr></thead>
+              <tbody>{entry.fills.map((f,i)=><tr key={i}><td>{stamp(f.at_ns)}</td><td>{f.price}</td><td>{f.qty}</td>
+                <td>{f.fee} {f.fee_asset}</td><td>{stamp(f.visible_at_ns)}</td></tr>)}</tbody>
+            </table></div>}
+            {entry.fill_count>entry.fills.length && <p>{zh?"仅展示前 8 笔成交。":"Showing the first 8 fills."}</p>}
+            <details><summary>{zh?"订单与成交明细":"Order and fill detail"}</summary><pre>{JSON.stringify(entry,null,2)}</pre></details>
+          </section>}
           <div className="toolbar">
-            <label className="inline">
+            {report.data.series?.series?.candles.length ? <label className="inline">
               {t(language, "interval")}
               <select value={stepMs} onChange={(event) => onStep(Number(event.target.value))}>
                 <option value={60000}>auto / 1m</option>
                 <option value={300000}>5m</option>
                 <option value={900000}>15m</option>
               </select>
-            </label>
+            </label> : null}
             <StatusBadge tone={report.data.report.outcome?.status === "COMPLETE" ? "ok" : "warn"}>
               {String(report.data.report.outcome?.status ?? "UNKNOWN")}
             </StatusBadge>
           </div>
           {report.data.report.chart_error ? <p className="warn-text">{report.data.report.chart_error}</p> : null}
-          <CandleChart
+          {report.data.series?.series?.candles.length ? <CandleChart
             language={language}
+            orderMs={millis(entry?.created_at_ns)}
             series={report.data.series?.series ?? null}
             intervalMs={report.data.series?.interval_ms ?? stepMs}
             quality={report.data.series?.quality ?? null}
             emptyReason={report.data.series?.empty_reason ?? null}
-          />
+          /> : <p className="muted">{zh?"没有可核验的逐笔成交行情可绘图。":"No verified trade series to chart."} {report.data.series?.empty_reason}</p>}
           <h3>{t(language, "sources")}</h3>
           <div className="table-wrap">
             <table>

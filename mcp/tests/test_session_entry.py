@@ -1,0 +1,201 @@
+"""Regression tests for intentional Parent entry. No network, trading or real workspace."""
+import json
+from pathlib import Path
+import tempfile
+from unittest import TestCase
+from unittest.mock import patch
+
+import myrmeon_mcp_server as server
+import myrmeon_rsi as rsi
+from myrmeon_mcp_ledger import TASK_FAILED, TASK_RUNNING, EFFECT_CONTROL
+from myrmeon_mcp_policy import PolicyError
+from myrmeon_mcp_schema import validate, SchemaViolation
+
+
+class SessionEntryTests(TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = root = Path(temp.name).resolve()
+        self.data = root / "data"
+        rsi.initialize(self.data)
+        settings = patch.multiple(
+            server, STATE_DIR=root/"state", PRINCIPAL="test", GRANT_FILE=root/"grants.json",
+            DATA_ROOT=self.data, AUDIT_LOG=root/"audit", FACADE=None, CONTROL_CONFIG=root/"control.json",
+            LIFECYCLE_STATE_DIR=root/"strategies", RESEARCH_CATALOG=root/"catalog.json",
+            BACKTEST_PRESETS=root/"presets.json")
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.grant("research", "data")
+        self.api = server.facade()
+
+    def grant(self, *scopes):
+        server.GRANT_FILE.write_text(json.dumps(dict(schema="myrmeon-mcp-grants/1",
+            principal="test", grants=[dict(grant_id="test", scopes=scopes, expires_at_ns=2**63-1)])))
+
+    def session(self, **args):
+        validate(server.SCHEMAS["get_session_context"], args)
+        return server.dispatch_tool("get_session_context", args).structured_content
+
+    def test_first_entry_and_offline_no_control(self):
+        with patch.object(self.api, "_trusted_status", side_effect=AssertionError):
+            info = self.session(known_context=None)
+        self.assertTrue(info["parent_ready"])
+        self.assertEqual(info["documents"]["charter"], (rsi.PROGRAM_ROOT/"RSI-CHARTER.md").read_bytes().decode())
+        self.assertIn("myrmeon-parent", info["documents"]["parent"])
+        self.assertEqual(info["backtest_service"], "OFFLINE")
+        self.assertEqual(info["control"]["state"], "UNAUTHORIZED")
+        self.assertEqual(info["critical_alerts"], [])
+        self.assertIsNone(info["active_objective"])
+        self.assertEqual(info["active_tasks_count"], 0)
+        self.assertIsNone(self.api.startup)
+
+    def test_repeat_refresh_grants_and_text_clients(self):
+        first = self.session()
+        key = first["known_context"]
+        with patch.object(rsi, "read_document", side_effect=AssertionError):
+            self.assertEqual(self.session(known_context=key)["documents"], {})
+        raw = server.dispatch_tool("get_session_context", {"text_only":True})
+        self.assertEqual(json.loads(raw.content[0].text)["documents"], first["documents"])
+        self.grant("data")
+        info = self.session(known_context=key)
+        self.assertFalse(info["parent_ready"])
+        self.assertNotIn("documents", info)
+        self.assertEqual(info["backtest_service"], "UNAUTHORIZED")
+        self.grant()
+        self.assertEqual(self.session()["scopes"], [])
+
+    def test_invalid_grants_still_fail(self):
+        server.GRANT_FILE.write_text("{}")
+        with self.assertRaises(PolicyError):
+            self.session()
+
+    def test_changed_revision_and_missing_selection(self):
+        before = self.session()
+        catalog = self.data/"skills/INDEX.md"
+        revision = catalog.parent/"myrmeon-parent/revisions/custom"
+        revision.mkdir()
+        (revision/"SKILL.md").write_text("adopted")
+        catalog.write_text(catalog.read_text().replace(rsi.INITIAL, "custom", 1))
+        self.assertFalse(rsi.initialize(self.data))
+        new = self.session(known_context=before["known_context"])
+        self.assertEqual(new["documents"]["parent"], "adopted")
+        (revision/"SKILL.md").write_text("revised")
+        self.assertEqual(self.session(known_context=new["known_context"])["documents"]["parent"], "revised")
+        catalog.write_text("# incomplete")
+        self.assertIn("CORE_DOCUMENT_UNAVAILABLE",self.session()["critical_alerts"])
+
+    def test_workspace_switch_and_legacy_adoption(self):
+        old = self.session()
+        other = self.root/"second"
+        with patch.object(rsi,"INITIAL","2.1.0-agent-ops-v3"):
+            rsi.initialize(other)
+        with patch.object(server, "DATA_ROOT", other):
+            new = self.session(known_context=old["known_context"])
+        self.assertIn("parent",new["documents"])
+        self.assertNotEqual(old["workspace_id"],new["workspace_id"])
+        self.assertEqual(new["effective_methods"]["myrmeon-parent"], "2.1.0-agent-ops-v3")
+
+    def test_no_inventory_even_with_large_histories(self):
+        memory = self.data/"research-memory"
+        memory.mkdir()
+        for i in range(500):
+            (memory/f"{i}.md").write_text("unrelated historical conclusion")
+        server.RESEARCH_CATALOG.write_text(json.dumps({"datasets":[{"id":str(i)} for i in range(10000)]}))
+        server.BACKTEST_PRESETS.write_text("not needed")
+        orig = Path.open
+        def checked(path, *args, **kwargs):
+            self.assertNotIn(memory, path.parents)
+            self.assertNotIn(path, (server.RESEARCH_CATALOG,server.BACKTEST_PRESETS))
+            return orig(path,*args,**kwargs)
+        with patch.object(Path, "open", checked), patch.object(self.api.ledger,"recover",side_effect=AssertionError), \
+             patch.object(self.api.product,"call",side_effect=AssertionError), \
+             patch.object(server.subprocess,"Popen",side_effect=AssertionError), \
+             patch.object(self.api,"_ensure_backtest_service",side_effect=AssertionError):
+            self.assertNotIn("unrelated historical",str(self.session()))
+        self.assertFalse((self.api.principal_state/"index").exists())
+
+    def test_activity_never_pages_ended_tasks(self):
+        ledger = self.api.ledger
+        ledger.recover()
+        for i,kind in enumerate(("BACKTEST","STRATEGY_PLAN","BACKTEST")):
+            ledger.create_task(dict(task_id=f"t{i}",task_type=kind, principal="test",
+                                    created_at_ns=1,state=TASK_FAILED if i==2 else TASK_RUNNING))
+        with patch.object(ledger,"page_task_summaries",side_effect=AssertionError), \
+             patch.object(ledger,"iter_tasks",side_effect=AssertionError):
+            self.assertEqual(self.session()["active_tasks_count"],1)
+            self.grant("deploy","research","data")
+            self.assertEqual(self.session()["active_tasks_count"],2)
+            ledger.update_task("t1", state="INSTALL_REQUESTED")
+            self.assertIn("INSTALL_RECEIPT_PENDING",self.session()["critical_alerts"])
+            ledger.update_task("t0", state=TASK_FAILED)
+            self.assertEqual(self.session()["active_tasks_count"],1)
+            self.assertNotIn("tasks",self.session())
+
+    def test_objective_explicit_only(self):
+        def update(action, revision, **extra):
+            args = dict(action=action,expected_revision=revision,objective_id="q1",**extra)
+            validate(server.SCHEMAS["update_research_objective"],args)
+            return server.dispatch_tool("update_research_objective",args).structured_content
+        self.assertTrue(update("activate",0,title="Check execution",task_ids=["abc"])["ok"])
+        self.assertEqual(self.session()["active_objective"]["task_ids"],["abc"])
+        self.assertFalse(update("complete",0)["ok"])
+        self.assertTrue(update("complete",1)["ok"])
+        self.assertIsNone(self.session()["active_objective"])
+        with self.assertRaises(SchemaViolation):
+            update("activate",2,title="bad",path="../file")
+        self.grant("data")
+        with self.assertRaises(PolicyError):
+            update("activate",2,title="ignored")
+
+    def test_risk_rechecked_no_lifecycle(self):
+        self.grant("control","research")
+        server.CONTROL_CONFIG.touch()
+        facts = dict(stopped=True,open_orders=2,unknown_orders=1,unresolved_liabilities=1)
+        with patch.object(self.api,"_trusted_status",side_effect=[(facts,""),(None,"offline")]), \
+             patch.object(self.api.lifecycle,"query",side_effect=AssertionError):
+            first=self.session()
+            self.assertTrue({"STOP","OPEN_ORDERS","UNKNOWN_ORDERS","UNRESOLVED_LIABILITIES"}
+                            <=set(first["critical_alerts"]))
+            self.assertIn("CONTROL_STATUS_UNAVAILABLE",self.session(
+                known_context=first["known_context"])["critical_alerts"])
+
+    def test_unresolved_control_and_recovery_barrier(self):
+        self.grant("control","research","data")
+        ledger = self.api.ledger
+        ledger.begin("request_stop","cmd","b"*64,EFFECT_CONTROL)
+        with patch.object(server,"FACADE",None):
+            current=server.facade()
+            self.assertIn("UNCERTAIN_CONTROL",self.session()["critical_alerts"])
+            self.assertIsNone(current.startup)
+            with patch.object(current.ledger,"recover",side_effect=RuntimeError("blocked")), \
+                 patch.object(current,"tool_request_stop",side_effect=AssertionError):
+                with self.assertRaises(RuntimeError):
+                    server.dispatch_tool("request_stop",{})
+            server.dispatch_tool("get_local_activity",{})
+            self.assertEqual(current.startup["uncertain_control_intents"],1)
+
+    def test_corrupt_summary_not_empty(self):
+        self.api.ledger.recover()
+        self.api.ledger.locator_manifest_path.write_text("{}")
+        info=self.session()
+        self.assertIn("LEDGER_UNVERIFIED",info["critical_alerts"])
+        self.assertIsNone(info["active_tasks_count"])
+
+    def test_intent_routing(self):
+        entry=(rsi.PROGRAM_ROOT/"AGENTS.md").read_text(encoding="utf8")
+        for phrase in ("Myrmeon 启动","启动 Myrmeon","进入 Myrmeon","开始 Myrmeon"):
+            self.assertIn(phrase,entry)
+        host = (rsi.PROGRAM_ROOT/"mcp/skills/myrmeon-parent-entry/SKILL.md").read_text(encoding="utf8")
+        for guide in (entry, host):
+            self.assertIn("offer to open the desktop workbench once", guide)
+            self.assertIn("language of the conversation", guide)
+            self.assertIn("Default to English only if unclear", guide)
+            self.assertIn("Wait for an explicit yes", guide)
+        self.assertIn("only on request",entry)
+        self.assertIn("Frame fresh questions",entry)
+        self.assertIn("named receipts",entry)
+        with patch.object(self.api.product,"call",return_value={"datasets":[]}) as call:
+            server.dispatch_tool("list_datasets",{})
+            call.assert_called_once()
+

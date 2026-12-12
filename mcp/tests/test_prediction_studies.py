@@ -119,7 +119,7 @@ class Studies(TestCase):
             path.write_text(json.dumps([market(), market(1100)]))
 
             def call(action, **args):
-                name = action + "_prediction_study"
+                name = "read_event_study" if action == "events" else action + "_prediction_study"
                 validate(api.SCHEMAS[name], args)
                 return api.call(product, name, args, None)
 
@@ -134,7 +134,29 @@ class Studies(TestCase):
                 call("run", run_id=key)
             path.write_text(json.dumps([market(), market(1100)]))
             result = call("run", run_id=key)
+            args = dict(run_id=key, event_id="1000")
+            graph = call("events", **args)
+            self.assertEqual(graph["layers"][0]["points"], [[-140, .65], [-1, .55]])
+            self.assertFalse(graph["layers"][1]["continuous"])
+            self.assertEqual(graph["aggregate"]["total"], 2)
+            self.assertEqual(graph["aggregate"]["usable"], 2)
+            self.assertEqual([m["seconds"] for m in graph["marks"]], [2, 3])
+            self.assertEqual(call("events", group="entered", **args)["aggregate"]["total"], 1)
+            self.assertEqual(call("events", group="skipped", **args)["aggregate"]["total"], 1)
+            self.assertEqual([v["sample"] for v in graph["variants"]], [3, 31])
+            original = path.read_bytes()
+            path.write_bytes(b"[]")
+            changed = call("events", **args)
+            self.assertEqual(changed["status"], "INPUT_CHANGED")
+            self.assertEqual(changed["aggregate"]["usable"], 0)
+            self.assertEqual([s["kind"] for s in changed["layers"]], ["REFERENCE"])
+            path.write_bytes(original)
+            with self.assertRaises(BridgeError):
+                call("events", run_id=key, event_id="no such signal")
             self.assertEqual(result, call("run", run_id=key))
+            frozen = call("read", run_id=key)
+            self.assertEqual(frozen["entry_rule"]["signal"], "mid_pullback_v1")
+            self.assertEqual(frozen["rows"][0]["observations"], [["280", "0.65"], ["419", "0.55"]])
             self.assertEqual(call("read", run_id=key, limit=1)["next_offset"], 1)
             self.assertEqual(call("read", run_id=key, reason="PENDING_SETTLEMENT")["matched"], 1)
             rows = timeline(product, dict(report_id=result["report"]["id"]), None)["experiments"]

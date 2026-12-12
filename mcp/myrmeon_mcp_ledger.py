@@ -135,6 +135,8 @@ STRATEGY_KNOWN_TASK_STATES = frozenset(
     )
 )
 
+SESSION_ACTIVE_STATES = frozenset((TASK_RUNNING, TASK_QUEUED, "INSTALL_REQUESTED", "ACTIVE"))
+
 #: Bounded in-memory receipt cache. It is ONLY a cache: misses fall through to disk.
 CACHE_LIMIT = 256
 
@@ -653,9 +655,58 @@ class DurableLedger:
             ),
         )
 
+    @staticmethod
+    def _adjust_active(counts, row, sign):
+        if row.get("state") not in SESSION_ACTIVE_STATES:
+            return
+        key = row.get("task_type") or "UNKNOWN"
+        active = counts["active_by_type"]
+        active[key] = active.get(key, 0) + sign
+        if active[key] == 0:
+            del active[key]
+
+    def session_activity(self, kinds, control, alerts):
+        """No writer lock, replay or history scans. Advisory only, never authority."""
+        if control or kinds:
+            for path in self.intent_dir.glob("*.json"):
+                intent = _strict_object(path)
+                if intent is None:
+                    continue
+                if intent.get("schema") != INTENT_SCHEMA or intent.get("key") != path.stem:
+                    raise LedgerIntegrityError("invalid pending intent")
+                if intent.get("effect_kind") == EFFECT_CONTROL and control:
+                    if intent.get("state") == "UNCERTAIN_EFFECT" or not self._claim_is_live_locked(
+                        path.stem, intent, intent.get("claim")
+                    ):
+                        alerts.add("UNCERTAIN_CONTROL")
+                elif intent.get("effect_kind") != EFFECT_CONTROL:
+                    kind = "STRATEGY_PLAN" if intent.get("tool") == "submit_strategy_plan" else "BACKTEST"
+                    if kind in kinds:
+                        alerts.add("TASK_RECEIPT_PENDING")
+        if not kinds:
+            return None
+        manifest = self._read_manifest_unlocked(require=self._index_required())
+        if manifest is None:
+            if next(self.task_dir.glob("*.json"), None) is None:
+                return 0
+            alerts.add("TASK_INDEX_UNAVAILABLE")
+            return None
+        counts = manifest["task_counts"]
+        total = sum(counts["states"].get(state, 0) for state in SESSION_ACTIVE_STATES)
+        if "STRATEGY_PLAN" in kinds and counts["states"].get("INSTALL_REQUESTED"):
+            alerts.add("INSTALL_RECEIPT_PENDING")
+        if not total:
+            return 0
+        active = counts.get("active_by_type")
+        if (not isinstance(active, dict) or any(type(v) is not int or v < 0 for v in active.values())
+                or sum(active.values()) != total):
+            alerts.add("TASK_INDEX_UNVERIFIED")
+            return None
+        return sum(active.get(kind, 0) for kind in kinds)
+
     def _read_task_counts_locked(self) -> dict[str, Any]:
         """Aggregate the sealed task summary index (locator only; no history scan)."""
-        counts: dict[str, Any] = {"total": 0, "states": {}, "months": {}}
+        counts: dict[str, Any] = {"total": 0, "states": {}, "months": {}, "active_by_type": {}}
         if not self.task_index_dir.is_dir():
             return counts
         for month_dir in sorted(self.task_index_dir.iterdir()):
@@ -666,6 +717,7 @@ class DurableLedger:
             counts["total"] += len(files)
             for path in files:
                 summary = self._read_task_summary_path(path)
+                self._adjust_active(counts, summary, 1)
                 state = summary.get("state") or "UNKNOWN"
                 counts["states"][state] = counts["states"].get(state, 0) + 1
         return counts
@@ -2259,7 +2311,7 @@ class DurableLedger:
                 )
         # Active receipts are authority: validate every one and build approval pointers.
         approval_pointers: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
-        task_counts: dict[str, Any] = {"total": 0, "states": {}, "months": {}}
+        task_counts: dict[str, Any] = {"total": 0, "states": {}, "months": {}, "active_by_type": {}}
         for path in sorted(self.active_dir.glob("*.json")):
             receipt = _strict_object(path)
             if receipt is None:
@@ -2299,6 +2351,7 @@ class DurableLedger:
                 raise LedgerIntegrityError("durable task identity mismatch")
             self._upsert_task_summary_locked(task)
             month = self._task_month(task)
+            self._adjust_active(task_counts, task, 1)
             task_counts["total"] += 1
             task_counts["months"][month] = task_counts["months"].get(month, 0) + 1
             state = task.get("state") or "UNKNOWN"
@@ -2491,6 +2544,8 @@ class DurableLedger:
         )
 
         def add(target: dict[str, Any], row: dict[str, Any], sign: int) -> None:
+            if "active_by_type" in target:
+                self._adjust_active(target, row, sign)
             target["total"] += sign
             month = self._task_month(row)
             target["months"][month] = target["months"].get(month, 0) + sign

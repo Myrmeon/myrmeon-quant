@@ -149,6 +149,24 @@ The external DataRoot skills catalogue, retained revisions and candidates remain
 
 For principal-scoped experiment registration, preview and readback see [Independent experiments](../docs/research-workflow.md#independent-experiments). For recording, selecting and submitting Polymarket books see [Workbench and MCP](../tools/research/polymarket/README.md#workbench-and-mcp). These tools use research and data scopes. The desktop uses the same local research reads. Trading and account permissions remain separate.
 
+## Dataset and chart hints
+
+Dataset registration and quality reads include advisory `research_hints`. Unsupported display types do not restrict external research. Use `read_event_study` with `experiment_id` and an optional `mapping` for a previously registered CSV, JSON or JSONL attachment. See [field mappings and neutral events](../docs/research-workflow.md#research-beyond-supported-charts).
+
+## Event studies
+
+Use `read_event_study` with research and data access. Supply a frozen run and market, a Replay task with the verified report hash and logical order ID, or an external experiment with registered time series. The response includes event-relative observations, execution markers, sample counts and quartiles. [Arguments, examples and limitations](../docs/research-workflow.md#event-time-review)
+
 ## Prediction cohort studies
 
 Use read_prediction_study to list curated cohort IDs and hashes, freeze_prediction_study to pin the input and rules, then run_prediction_study once per run ID. Read by scenario and reason, verify the linked external experiment and retain the run ID. These principal-scoped tools require research and data. [Examples, layouts and timing semantics](../tools/research/polymarket/README.md#frozen-prediction-studies)
+
+## Lightweight Agent entry
+
+Call `get_session_context {}` once for intentional activation. An active grant is required. Read `structuredContent.documents` in full before research. A text-only client requests `{"text_only":true}` instead for the complete JSON text. The response includes the installed revision, principal, effective scope names, workspace identity, current observable risks and service state. The scope union cannot authorize compound operations. The original operation revalidates its full grant.
+
+Only research-authorized clients receive methods and objective metadata. A principal without control receives UNAUTHORIZED for the control view. OFFLINE for the on-demand backtest worker is normal. A null count means unavailable or unauthorized. Missing telemetry cannot prove a lane safe. A control connection failure is reported separately. No private exchange request is made. `get_local_activity` still supplies receipt and history details on request.
+
+Send `{"known_context":"<previous digest>"}` only while the actual texts remain loaded. Empty documents with a matching digest mean reuse. Reconnect after an upgrade. Never assume context survived a new thread. To fetch the complete Charter separately use `read_research_method {"source":"program","method":"charter"}`.
+
+Use `update_research_objective {"action":"activate","objective_id":"study-1","title":"Check book coverage","task_ids":[],"expected_revision":0}` only for explicit ongoing work. Supply the actual objective_revision. Use the same ID and the returned revision to update, pause, complete or cancel. Refresh after a conflict. The pointer cannot authorize financial operations. [Workspace contract](../RSI-WORKSPACE.md#lightweight-entry-and-continuity)

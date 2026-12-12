@@ -1,4 +1,7 @@
-import { Study } from "./Study";
+import { EventStudy } from "./EventStudy";
+import { Study, LinkedStudy } from "./Study";
+import { ArchivedEntries } from "./ArchivedEntries";
+import { Step } from "./EntryContext";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { experimentRequest } from "../../api";
@@ -13,7 +16,12 @@ type Row = {
 };
 type Page = { experiments: Row[]; before: Cursor | null };
 type Detail = {
-  experiment: { report: { id: string; sha256: string }; task_ids: string[]; parent_id?: string };
+  experiment: {
+    experiment_id:string; report: { id: string; sha256: string }; task_ids: string[]; parent_id?: string;
+    parameter_version:string; parameters:Record<string,unknown>; evidence:{id:string;sha256:string}[];
+    direction:string; hypothesis:string; execution:string; latency:string; fees:string; slippage:string;
+    contract:string; result:string; status:string;
+  };
   integrity: { report: string; evidence: string[] };
 };
 type Links = { language: Language; onRun: (id: string) => void; onSelect: (id: string) => void };
@@ -59,6 +67,9 @@ export function ExperimentList({language, selected, onRun, onSelect, onReport}: 
     enabled: !!selected, retry: false, meta: {autoRefresh: !!selected},
   });
   const record = detail.data?.experiment;
+  const zh=language==="zh";
+  const verified=detail.data?.integrity.report==="VERIFIED" && detail.data.integrity.evidence.every(x=>x==="VERIFIED");
+  const run=record?.parameter_version==="external-cohort/1" && record.parameters.run_id;
   return <>
     <Study language={language} onSelect={onSelect} />
     <div className="tabs">
@@ -94,7 +105,27 @@ export function ExperimentList({language, selected, onRun, onSelect, onReport}: 
         {record.parent_id && <button onClick={() => onSelect(record.parent_id!)}>{record.parent_id}</button>}
         {record.task_ids.map(task => <button key={task} onClick={() => onRun(task)}>{task}</button>)}
       </div>
-      <pre style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{JSON.stringify({integrity: detail.data.integrity, ...record}, null, 2)}</pre>
+      <p><b>{record.hypothesis}</b> · {record.contract} · {record.status}</p>
+      {!verified && <p role="alert" className="error">{zh?"报告或证据未通过完整性核验，逐笔展示已停用。":"Report or evidence unverified. Entries unavailable."}</p>}
+      {typeof run==="string" && /^[0-9a-f]{64}$/.test(run) ? (
+        verified && selected && <LinkedStudy key={selected} run={run} experiment={selected} language={language}/>
+      ) : <>
+        {verified && selected && (record.parameters.event_mapping != null || record.evidence.some(x=>x.id.endsWith(".events.json"))) &&
+          <EventStudy key={selected} zh={zh} experiment={selected}/>}
+        <div className="entry-path">
+          <Step title={zh?"入场条件 · 登记说明":"Entry · Registered rules"} value={record.direction}>{record.execution}</Step>
+          <Step title={zh?"时机与滑点":"Timing and slippage"} value={record.latency}>{record.slippage}</Step>
+          <Step title={zh?"手续费假设":"Fee assumptions"} value={record.fees}>{record.result}</Step>
+        </div>
+        <div className="entry-params">{Object.entries(record.parameters).map(([k,v])=>
+          typeof v!=="object" || (Array.isArray(v)&&v.length<=5) ?
+          <span key={k}>{k} <b>{JSON.stringify(v)}</b></span>:null)}</div>
+        {verified && selected && record.evidence.some(x=>x.id.toLowerCase().endsWith(".zip")) &&
+          <ArchivedEntries key={selected} experiment={selected} evidence={record.evidence} zh={zh}/>}
+      </>}
+      <details className="entry-details"><summary>{zh?"完整实验与核验信息":"Full experiment and integrity"}</summary>
+        <pre>{JSON.stringify({integrity: detail.data.integrity, ...record}, null, 2)}</pre>
+      </details>
     </section>}
   </>;
 }

@@ -55,9 +55,63 @@ SCHEMAS = {
 SCOPES = {name: ("research", "data") for name in SCHEMAS}
 DESCRIPTIONS = {
     "prepare_backtest_example": "Explicitly prepare the v2 controlled synthetic book plus independent normalized individual-trade example using native decoding, composition and validation. Returns exact submit_backtest arguments; does not submit or grant authority. Existing v1 registrations are immutable.",
-    "register_backtest_dataset": "Register up to 512 KiB of explicitly uploaded historical bytes in this principal's immutable Backtest catalog. Native history decoding verifies the binding. No filesystem paths or URLs are accepted.",
+    "register_backtest_dataset": "Register up to 512 KiB of explicitly uploaded historical bytes in this principal's immutable Backtest catalog. Native decoding verifies the binding. research_hints describe chart candidates only. No filesystem paths or URLs are accepted.",
     "register_backtest_target": "Register an isolated Spot or Polymarket prediction-claim simulation target with explicit capital and fees. For Polymarket, bind base to the exact outcome instrument, use pUSD collateral, and pass the historical taker rate coefficient in fee_bps. No accounts or sending authority are created.",
 }
+
+
+# A description of current readers, never a list of permitted research methods.
+EVENT_LAYERS = {
+    "INDIVIDUAL_TRADE": "TRADE", "TRADE": "TRADE", "AGG_TRADE": "TRADE",
+    "QUOTE": "BOOK", "BOOK_SNAPSHOT": "BOOK", "PERP_MARK": "PRICE", "PERP_INDEX": "PRICE",
+}
+
+
+def research_hints(history):
+    """Project facts already decoded. No additional I/O or decisions on admission."""
+    def fields(value):
+        return value if isinstance(value, dict) else {}
+
+    quality = fields(history.get("quality"))
+    channel = quality.get("channel") if isinstance(quality.get("channel"), str) else None
+    depth = fields(quality.get("depth"))
+    archive = fields(history.get("archive_quality"))
+    cadence = fields(quality.get("cadence"))
+    notes = []
+    if quality.get("status") != "COMPLETE":
+        notes.append("REVIEW_QUALITY")
+    if archive.get("integrity") not in (None, "COMPLETE"):
+        notes.append("REVIEW_ARCHIVE")
+    if cadence.get("gap_count") or fields(quality.get("continuity")).get("gap"):
+        notes.append("GAPS")
+    if not cadence.get("cadence_claimed"):
+        notes.append("NO_DECLARED_CADENCE")
+    if quality.get("unknown_field_rows"):
+        notes.append("EXTRA_FIELDS")
+    if depth.get("shortfall_events") or depth.get("unknown_depth_events"):
+        notes.append("REVIEW_DEPTH")
+    if depth.get("producer_continuity_unconfirmed") or depth.get("sequence_break_events"):
+        notes.append("REVIEW_SEQUENCE")
+    if quality.get("archive_visibility"):
+        notes.append("MODELED_AVAILABILITY")
+    layer = EVENT_LAYERS.get(channel)
+    if channel == "BOOK_DELTA":
+        notes.append("DELTA_NEEDS_BOOK_STATE")
+    elif channel == "BOOK_SNAPSHOT":
+        notes.append("BETWEEN_SNAPSHOTS_UNKNOWN")
+    elif layer == "TRADE":
+        notes.append("TRADES_DO_NOT_PROVE_EXECUTABLE_DEPTH")
+    elif channel == "QUOTE":
+        notes.append("TOP_OF_BOOK_ONLY")
+    if type(quality.get("consumed_events")) is not int or quality["consumed_events"] <= 0:
+        notes.append("NO_OBSERVATIONS_CONFIRMED")
+        layer = None
+    return {
+        "advisory_only": True, "channel": channel, "event_layer_candidate": layer,
+        "candle_candidate": bool(layer and channel in ("INDIVIDUAL_TRADE", "TRADE")),
+        "native_replay": "CHECK_BOUND_WINDOW_AND_EXECUTION_MODEL",
+        "notes": notes,
+    }
 
 
 def _immutable(path, content):
@@ -118,7 +172,8 @@ def register_dataset(product, args):
     row = {"id": args["dataset_id"], "label": args.get("label", args["dataset_id"]),
            "binding": args["binding"], "feed": feed, "path": str(path), "sha256": digest}
     _register(product, "datasets", row)
-    return {"dataset_id": row["id"], "sha256": digest, "quality": history.get("quality", {})}
+    return {"dataset_id": row["id"], "sha256": digest, "quality": history.get("quality", {}),
+            "research_hints": research_hints(history)}
 
 
 def register_target(product, args):

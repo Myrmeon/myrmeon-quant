@@ -240,7 +240,7 @@ export function StrategyCenterPage({ language }: { language: Language }) {
             onReport={(id, digest) => { setPin(digest); setReportId(id); setTab("reports"); }} />
           <p className="muted small">{t(language, "independentRunsHint")}</p>
           {selectedRun ? (
-            <ReportPanel language={language} taskId={selectedRun} stepMs={step} onStep={setStep} onBack={() => setSelectedRun(null)} />
+            <ReportPanel key={selectedRun} language={language} taskId={selectedRun} stepMs={step} onStep={setStep} onBack={() => setSelectedRun(null)} />
           ) : null}
         </>
       ) : null}

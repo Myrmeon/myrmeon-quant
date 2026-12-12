@@ -80,11 +80,21 @@ export type RunRow = {
   outcome_status: string | null;
 };
 
+export type ReplayEntry = {
+  logical_order_id:string; instrument:string; side:string; limit_price:string; qty:string | null;
+  buy_budget?: {max_total:string} | null; filled_qty:string; state:string;
+  created_at_ns:string | number; arrived_at_ns:string | number | null;
+  venue_disposition:string | null; report_visible_at_ns:string | number | null;
+  fill_count:number; fills: {at_ns:string|number; visible_at_ns:string|number|null;
+    qty:string; price:string; fee:string; fee_asset:string; native_trade_id:string}[];
+};
+
 export type ReportPayload = {
   task: Record<string, unknown>;
   report: {
     study_outcome?: string;
     venue_dispositions?: string[];
+    entries?: ReplayEntry[];
     report_sha256?: string;
     execution_scope?: { venue: string; product: string; instrument: string };
     equity_summary?: Record<string, string | number | null>;
@@ -127,7 +137,7 @@ export async function captureHistory(
   }
 }
 
-export async function experimentRequest<T>(action: "list" | "read" | "record" | "segments" | "select" | "study" | "freeze" | "evaluate", input: object): Promise<T> {
+export async function experimentRequest<T>(action: "list" | "read" | "record" | "segments" | "select" | "events" | "study" | "freeze" | "evaluate", input: object): Promise<T> {
   try {
     return await invoke<T>("research_experiments", { action, input });
   } catch (error) {

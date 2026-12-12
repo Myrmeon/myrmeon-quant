@@ -28,3 +28,11 @@ Verify the SHA-256 and extract the new package separately. Use its `scripts/Myrm
 ```
 
 For the optional host Parent Skill, pass its explicit path with `--parent-skill`. User-edited copies are preserved. The adopted method catalogue remains in the selected DataRoot. [RSI Workspace](../RSI-WORKSPACE.md)
+
+## Agent entry upgrade
+
+Install r7 beside r6 with the same prefix, ConfigRoot and DataRoot. Reconnect to the fixed launcher. Verify `get_session_context` reports the expected build, principal and adopted Parent. No changes to trading grants, research imports or database are needed.
+
+For a Codex host already using the optional entry, rerun the installed Use-Myrmeon.ps1 with your existing root arguments and `-InstallParentSkill`. A matching stock r1–r6 bootstrap is backed up beside the file before replacement. A different host copy is preserved. Check for unconditional discovery, history or setup instructions. After explicit operator approval back up that copy and install `mcp/skills/myrmeon-parent-entry/SKILL.md` at the host's actual Skill location. Other hosts can use MCP instructions directly. Reopen the conversation to pick up changes.
+
+The workspace catalogue and method revisions stay in place. For a deliberate method upgrade, stage the new method in a separate retained revision and adopt through the [workspace procedure](../RSI-WORKSPACE.md). Do not replace custom methods. If rolling back, repoint to the previous program and restore the saved host entry if required. Older versions ignore the new objective pointer. Confirm current work on return.

@@ -8,7 +8,8 @@
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>AI 原生量化研究与交易平台</p>
   <p>
-    <a href="https://github.com/Myrmeon/myrmeon-quant/releases">下载</a> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.0-s1/Myrmeon-2.1.0-s1-windows-x86_64.zip">下载 Windows x64 · 2.1.0 S1</a></strong> ·
+    <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">最新发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#自主交易与资本管理">自主交易</a> ·
     <a href="#系统架构">系统架构</a> ·
@@ -60,7 +61,7 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 1. 从 [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases) 下载 Windows x86-64 发行包，并核对校验和。
 2. 按照 [INSTALL.md](INSTALL.md) 完成初始化，通过随包启动入口打开桌面工作台。
 3. 按安装文档接入本地 Agent，授予所需的研究和数据权限，再通过 [AGENTS.md](AGENTS.md) 选择工作区采用的 Parent、Context Management 或 Strategy Operations 方法。
-4. 运行随包合成数据示例回测。这个示例不需要真实交易所账户或真实资金。
+4. 对 Agent 说「Myrmeon 启动」即可进入交互模式。需要时再要求打开工作台或运行随包合成数据示例回测。这个示例不需要真实交易所账户或真实资金。
 
 预编译桌面发行包不要求用户安装 Rust 或前端开发工具链，实际运行依赖以安装文档为准。Paper 和 Live 使用已配置的本地 PostgreSQL Journal。桌面、MCP 和 CLI 共用同一套安装环境及用户数据。
 

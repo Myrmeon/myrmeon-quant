@@ -1,17 +1,74 @@
 import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { experimentRequest } from "../../api";
 import type { Language } from "../../i18n";
 
+import { reasonLabel, StudyEntries, type StudyPage } from "./EntryContext";
+
 type Input = { input_id: string; sha256: string };
-type StudyPage = {
-  run_id: string; state: string; experiment_id: string; evidence: string;
-  scenario_count: number; matched: number; next_offset: number | null;
-  export: { id: string; sha256: string };
-  scenario: { scenario: number; delay: string; signals: number; available: number; paired: { n: number };
-    estimated: number; reasons: Record<string, number>; sampling_warning: boolean };
-  audit: object; rows: Array<{market: string; asset: string; reason: string; budget: string}>;
-};
+
+type Browse = (scenario?: number, reason?: string, offset?: number) => void;
+
+function Results({page, language, read, reason, offset, onSelect}: {
+  page: StudyPage; language: Language; read: Browse; reason: string; offset: number;
+  onSelect?: (id: string) => void;
+}) {
+  const zh=language==="zh";
+  const s=page.scenario;
+  return <>
+    <div className="toolbar">
+      <select aria-label={zh?"情景":"Scenario"} value={s.scenario} onChange={e=>read(Number(e.target.value))}>
+        {Array.from({length:page.scenario_count},(_,i)=><option key={i} value={i}>#{i}</option>)}
+      </select>
+      <span>{s.delay} s · {typeof s.curve==="string"?s.curve:JSON.stringify(s.curve)} · +{s.extra}</span>
+      <select aria-label={zh?"信号筛选":"Signal filter"} value={reason} onChange={e=>read(s.scenario,e.target.value)}>
+        <option value="">{zh?"全部信号":"All signals"} ({s.signals})</option>
+        {Object.entries(s.reasons).map(([k,n])=><option key={k} value={k}>{reasonLabel(k,zh)} ({n})</option>)}
+      </select>
+      {onSelect && <button type="button" onClick={()=>onSelect(page.experiment_id)}>{zh?"关联实验":"Linked experiment"}</button>}
+    </div>
+    <p>{page.evidence} · {zh?"信号 / 可用 / 共同配对 / 估算成交":"Signals / available / paired / estimated"} ·
+      {" "}{s.signals} / {s.available} / {s.paired.n} / {s.estimated}</p>
+    <div className="entry-params">
+      <span>{zh?"期末总额（未结按成本）":"Ending capital (open at cost)"} <b>{s.total_at_cost}</b></span>
+      <span>{zh?"费用":"Fees"} <b>{s.fees}</b></span>
+      <span>{zh?"胜 / 已结":"Wins / settled"} <b>{s.wins} / {s.settled}</b></span>
+      <span>{zh?"未结":"Unsettled"} <b>{s.unsettled}</b></span>
+      <span>{zh?"最大回撤":"Max drawdown"} <b>{(100*Number(s.drawdown)).toFixed(2)}%</b></span>
+    </div>
+    {s.sampling_warning && <p className="warn-text" role="alert">{zh?"采样偏差警告":"Sampling bias warning"}</p>}
+    <StudyEntries key={[page.run_id,s.scenario,reason,offset].join("-")} page={page} language={language}/>
+    {page.matched>0 && <div className="toolbar">
+      <button type="button" disabled={!offset} onClick={()=>read(s.scenario,reason)}>{zh?"首页":"First"}</button>
+      <button type="button" disabled={!offset} onClick={()=>read(s.scenario,reason,Math.max(0,offset-20))}>{zh?"上一页":"Previous"}</button>
+      <span>{offset+1}–{offset+page.rows.length} / {page.matched}</span>
+      <button type="button" disabled={page.next_offset===null} onClick={()=>read(s.scenario,reason,page.next_offset!)}>{zh?"下一页":"Next"}</button>
+    </div>}
+    <details className="entry-details"><summary>{zh?"采样审计、情景与导出":"Audit, scenario and export"}</summary>
+      <p>research-reports/{page.export.id}</p>
+      <pre>{JSON.stringify({audit:page.audit,scenario:s,entry_rule:page.entry_rule},null,2)}</pre>
+    </details>
+  </>;
+}
+
+export function LinkedStudy({run, experiment, language}: {run:string; experiment:string; language:Language}) {
+  const [params,setParams]=useState({scenario:0,reason:"",offset:0});
+  const {scenario,reason,offset}=params;
+  const query=useQuery({
+    queryKey:["entry-study",experiment,run,params],
+    queryFn:async()=>{
+      const data=await experimentRequest<StudyPage>("study",{run_id:run,scenario,offset,limit:20,...(reason&&{reason})});
+      if(data.run_id!==run || data.experiment_id!==experiment || data.state!=="REGISTERED" || data.scenario.scenario!==scenario)
+        throw Error("STUDY_IDENTITY_MISMATCH");
+      return data;
+    }, retry:false,
+  });
+  const read:Browse=(scenario=0,reason="",offset=0)=>setParams({scenario,reason,offset});
+  return query.error ? <p role="alert" className="error">{String(query.error)}
+    <button onClick={()=>read()}>{language==="zh"?"返回首个情景":"First scenario"}</button></p> :
+    query.data ? <Results {...{page:query.data,language,read,reason,offset}}/> :
+      <p role="status">{language==="zh"?"核对逐笔记录…":"Verifying entries…"}</p>;
+}
 
 export function Study({language, onSelect}: {language: Language; onSelect: (id: string) => void}) {
   const zh = language === "zh";
@@ -25,6 +82,7 @@ export function Study({language, onSelect}: {language: Language; onSelect: (id: 
   const [page,setPage] = useState<StudyPage>();
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
+  const [offset,setOffset] = useState(0);
   const [reason,setReason] = useState("");
   async function perform(fn: () => Promise<void>) {
     setBusy(true); setError("");
@@ -43,7 +101,7 @@ export function Study({language, onSelect}: {language: Language; onSelect: (id: 
       const data=await experimentRequest<StudyPage>(run?"evaluate":"study", run?{run_id:id}:
         {run_id:id,scenario,offset,...(filter && {reason:filter})});
       if (data.state==="FROZEN") throw Error(zh?"已冻结，尚未评估":"Frozen, not evaluated");
-      setPage(data); setReason(filter);
+      setPage(data); setReason(filter); setOffset(offset);
       if (run) void cache.invalidateQueries({queryKey:["runs"]});
     });
   }
@@ -71,27 +129,7 @@ export function Study({language, onSelect}: {language: Language; onSelect: (id: 
         <button type="button" disabled={!id} onClick={()=>read()}>{zh?"读回":"Read"}</button>
       </div>
       {error && <p role="alert">{error}</p>}
-      {page && <>
-        <strong>{page.evidence} · {zh?"信号 / 可用 / 共同配对 / 估算成交":"Signals / available / paired / estimated"} ·
-          {" "}{page.scenario.signals} / {page.scenario.available} / {page.scenario.paired.n} / {page.scenario.estimated}</strong>
-        {page.scenario.sampling_warning && <p role="alert">{zh?"采样偏差警告":"Sampling bias warning"}</p>}
-        <div className="toolbar">
-          <select value={page.scenario.scenario} onChange={e=>read(Number(e.target.value))}>
-            {Array.from({length:page.scenario_count},(_,i)=><option key={i} value={i}>#{i}</option>)}
-          </select>
-          <select value={reason} onChange={e=>read(page.scenario.scenario,e.target.value)}>
-            <option value="">{zh?"全部":"All"}</option>
-            {Object.entries(page.scenario.reasons).map(([k,n])=><option key={k} value={k}>{k} ({n})</option>)}
-          </select>
-          <button type="button" onClick={()=>onSelect(page.experiment_id)}>{zh?"关联实验":"Linked experiment"}</button>
-        </div>
-        <p>{zh?"完整导出位置":"Full export"} · research-reports/{page.export.id}</p>
-        <pre style={{maxHeight:300,overflow:"auto"}}>{JSON.stringify({audit:page.audit,scenario:page.scenario},null,2)}</pre>
-        {page.rows.map((row,i)=><details key={i}><summary>{row.asset} · {row.market} · {row.reason} · {row.budget}</summary>
-          <pre>{JSON.stringify(row,null,2)}</pre></details>)}
-        <button type="button" onClick={()=>read(page.scenario.scenario,reason)}>{zh?"首页":"First"}</button>
-        {page.next_offset!==null && <button type="button" onClick={()=>read(page.scenario.scenario,reason,page.next_offset!)}>{zh?"下一页":"Next"}</button>}
-      </>}
+      {page && <Results {...{page,language,read,reason,offset,onSelect}}/>}
     </fieldset>
   </details>;
 }

@@ -73,6 +73,40 @@ class WorkbenchSetupTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, "DATASET_SEAL_MISMATCH"):
             self.product._available_source(row)
 
+    def test_hints_are_advisory_and_do_not_change_native_catalog_or_history(self):
+        quality = dict(channel="BOOK_SNAPSHOT", status="PARTIAL", consumed_events=2,
+                       unknown_field_rows=1, cadence={"gap_count":1}, depth={"shortfall_events":1})
+        self.bridge.run_json.return_value = {"json":{"quality":quality}}
+        response = wb.register_dataset(self.product, self.upload)
+        hints = response["research_hints"]
+        self.assertTrue(hints["advisory_only"])
+        self.assertEqual(hints["event_layer_candidate"], "BOOK")
+        self.assertFalse(hints["candle_candidate"])
+        self.assertIn("REVIEW_DEPTH", hints["notes"])
+        self.assertIn("GAPS", hints["notes"])
+        self.assertIn("EXTRA_FIELDS", hints["notes"])
+        self.bridge.run_json.assert_called_once()
+        self.assertNotIn("research_hints", self.product._find("datasets", "book"))
+        args = {"dataset_id":"book"}
+        page = self.product.call("get_dataset_quality", args, None)
+        self.assertEqual(page["research_hints"], hints)
+        self.assertEqual(page["quality"], quality)
+        self.assertNotIn("research_hints", self.product.call("read_market_history", args, None))
+        self.assertEqual(self.bridge.run_json.call_count, 3)
+
+    def test_missing_layer_never_vetoes_research(self):
+        for channel in ("BOOK_DELTA", "PERP_FUNDING", "FUTURE_TYPE"):
+            page = {"quality":dict(channel=channel, status="COMPLETE", consumed_events=5)}
+            with patch.object(self.product, "_history", return_value=page):
+                result = self.product.call("get_dataset_quality", {"dataset_id":"test"}, None)
+            self.assertEqual(result["quality"], page["quality"])
+            self.assertIsNone(result["research_hints"]["event_layer_candidate"])
+            self.assertTrue(result["research_hints"]["advisory_only"])
+        trade = dict(channel="INDIVIDUAL_TRADE", status="COMPLETE", consumed_events=2)
+        hints = wb.research_hints({"quality":trade})
+        self.assertIn("TRADES_DO_NOT_PROVE_EXECUTABLE_DEPTH", hints["notes"])
+        self.assertTrue(hints["candle_candidate"])
+
     def test_bad_native_input_is_not_discoverable(self):
         self.bridge.run_json.side_effect = BridgeError("HISTORY_INVALID", "native reason")
         with self.assertRaisesRegex(BridgeError, "HISTORY_INVALID"):

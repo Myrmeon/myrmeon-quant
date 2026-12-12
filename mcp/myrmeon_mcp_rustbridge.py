@@ -269,6 +269,7 @@ class RustBridge:
         command_id: str | None = None,
         principal: str | None = None,
         capability_path: Path | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Dispatch one bounded management control command through ``myrmeon-control``.
 
@@ -310,15 +311,15 @@ class RustBridge:
             completed = subprocess.run(
                 [str(self.control_bin), *args],
                 capture_output=True,
-                timeout=self.timeout_s,
+                timeout=min(self.timeout_s, timeout_s) if timeout_s is not None else self.timeout_s,
                 shell=False,
                 env=minimal_env(),
                 cwd=str(self.root),
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             return {
                 "ok": False,
-                "error": f"myrmeon-control timed out after {self.timeout_s:.0f}s",
+                "error": f"myrmeon-control timed out after {error.timeout:.0f}s",
                 "exit_code": None,
                 "reply": None,
                 "duration_ms": int((time.monotonic_ns() - started) / 1_000_000),

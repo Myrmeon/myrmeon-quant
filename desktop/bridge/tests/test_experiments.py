@@ -29,6 +29,22 @@ class ResearchBridge(unittest.TestCase):
             with self.assertRaises(bridge.BridgeFault):
                 bridge.research_report_md({"id": "../study.md"})
 
+    def test_order_context_preserves_identity_and_limits(self):
+        ns = 1780000000000000123
+        def row(k):
+            return dict(logical_order_id=str(k), side="BUY", instrument="X", created_at_ns=ns)
+        data = dict(orders_log=[row(i) for i in range(110)],
+                    fills_log=[dict(row(0), side="SELL"), dict(row(0), instrument="Y"), row(101)]
+                              + [dict(row(1), price="0.20", fee="0.005", at_ns=ns)]*10)
+        items = bridge.safe(bridge.entry_preview(data))
+        self.assertEqual(len(items), 100)
+        self.assertEqual(items[0]["fill_count"], 0)
+        self.assertEqual(items[1]["fill_count"], 10)
+        self.assertEqual(len(items[1]["fills"]), 8)
+        self.assertEqual(items[1]["fills"][0]["at_ns"], str(ns))
+        self.assertEqual(items[1]["fills"][0]["fee"], "0.005")
+        self.assertEqual(bridge.entry_preview({}), [])
+
     def test_prediction_assets_and_js_timestamps(self):
         instrument = "pm." + "c"*64
         target = dict(target_id="sim", execution_scope=dict(venue="polymarket", product="PREDICTION_CLAIM",

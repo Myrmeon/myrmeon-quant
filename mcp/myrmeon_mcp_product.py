@@ -143,7 +143,7 @@ DESCRIPTIONS = {
     "read_polymarket_trades": "Read a Data API v2 page of reported historical trades for one condition. The origin identifies when the page became observable.",
 
     "list_datasets": "Discover recorded markets, symbols, typed fields and source bindings, available dataset IDs and simulated backtest execution targets.",
-    "get_dataset_quality": "Inspect actual Rust-decoded coverage, sequence and cadence gaps, depth, unknown fields and registered archive integrity for one dataset.",
+    "get_dataset_quality": "Inspect actual Rust-decoded coverage, sequence and cadence gaps, depth, unknown fields and registered archive integrity for one dataset. research_hints are advisory, never research or execution permissions.",
     "read_market_history": "Read paginated normalized market facts by inclusive available_at_ns interval, including source identity and continuity. BOOK_DELTA payloads retain the original per-price edits, including zero-quantity deletions. Absolute component fields use the pinned book after the same occurrence.",
     "get_market_snapshot": "Read the connected managed Paper Service's actual Reader facts and latest execution books. To read without a strategy alias, filter by instrument, venue or product.",
     "list_market_captures": "List existing Reader captures under the configured local data root, with their current observed status and archive verification.",
@@ -593,8 +593,11 @@ class Product:
         if name=="prepare_backtest_data":
             return {"inputs":[self._materialize(self._find("datasets",dataset_id))
                                for dataset_id in dict.fromkeys(args["dataset_ids"])]}
-        if name in ("get_dataset_quality","read_market_history"):
-            return self._history({**args,**({"limit":0} if name=="get_dataset_quality" else {})})
+        if name=="get_dataset_quality":
+            page=self._history({**args,"limit":0})
+            return {**page, "research_hints":workbench.research_hints(page)}
+        if name=="read_market_history":
+            return self._history(args)
         if name=="get_strategy_language":
             return LANGUAGE
         if name=="get_market_snapshot":

@@ -2,7 +2,7 @@
 
 For a lookup by tool or command, open the [MCP and native command reference](command-reference.md). It lists arguments, scopes and effects.
 
-Start with the local Myrmeon connection in your MCP host. Call `tools/list` for the installed tool names and argument schemas, then `get_local_activity` for this connection's principal and effective scopes. Tool discovery and permission to use a tool are separate. For the server entry point, Python environment and operator-provisioned grants, see [Connect a client](../mcp/README.md#connect-a-client).
+Start with the local Myrmeon connection in your MCP host. On intentional entry use `get_session_context`. Frame a fresh question independently, then retrieve only relevant evidence. Refer to the [task guide](agent-operations.md) for recording and reporting. Use the host’s existing discovery results. Tool discovery and permission to use a tool are separate. For the server entry point, Python environment and operator-provisioned grants, see [Connect a client](../mcp/README.md#connect-a-client).
 
 A user can ask, “Which recorded BTC order books cover my study period?” Call `list_datasets`, select the matching venue, product, instrument and channel, then call `get_dataset_quality` with the returned dataset ID. Report the observed interval, available depth and gaps. The user supplies the research question; the MCP client selects the tools and passes structured arguments.
 
@@ -138,3 +138,78 @@ See [recording and validation](../tools/research/polymarket/README.md#workbench-
 ## Paired execution estimates
 
 Use [frozen prediction studies](../tools/research/polymarket/README.md#frozen-prediction-studies) to replay each cash path independently and compare common signals separately. Inspect sampling bias, unsettled costs and skipped opportunities before attributing performance. Keep native results, later-book estimates, trade proxies and archive midpoints distinct.
+
+## Reviewing an entry
+
+In Strategy center, open Backtests and experiments and select the experiment title. Entry review displays the chosen direction, the two recorded signal observations when present, the simulated delay, additional wait for evidence, estimated purchase or skip reason, fees and later outcome. Change the scenario or filter by outcome to inspect individual signals. For Down signals only, the signal rule uses one minus the Up midpoint. Quote and size already refer to the chosen side. A supplied direction can lack the original observations. Price adjustments apply to the estimate, not the displayed ask. The horizontal axis measures seconds from the signal. Diamonds show signal references. Bid and ask observations retain their own timestamps. The steps below the chart show the original decision and financial record.
+
+For an older experiment, inspect the registered assumptions first. If it has a verified evidence ZIP, choose the archive and an explicit CSV group. An archive can contain other experiments. Check its sample, rule and mode against the report before using any row. Missing values stay blank or show a dash. Historical simulations and trade proxies do not prove executable liquidity. The viewer accepts recognized ledger headers only, reads in memory and never extracts archives. ZIPs over 64 MiB, more than 128 CSV members, combined CSV size over 48 MiB or more than 512 groups are outside this preview.
+
+For the same read-only view via MCP, use `read_prediction_study` with the study's `run_id`, `scenario` and optional `reason`. For legacy evidence use `read_research_experiment` with the registered `experiment_id` and `ledger_page` set to `{"evidence":0}` for the first evidence reference. Add the chosen group ID as `group` and page by `offset` in steps of 20. Omit `ledger_page` to read the ordinary experiment record.
+
+Native Replay shows up to 100 orders and the first eight reported fills per order. See the exact report for longer logs. Timestamps in the overview are UTC to milliseconds. Open the row for the original precision. A marker on a verified trade series identifies the order interval only. The rest of that interval can contain later trades. No trigger rationale is inferred from a fill or a later price.
+
+## Event-time review
+
+In **Strategy center → Backtests and experiments**, select a frozen study for a single signal or choose **Event study** for the cohort. In a native report, select an order and use **Open event study**. Replay history is decoded only on request. The ordinary verified trade chart still shows candles where available. Result-only records keep their structured review.
+
+Use `read_event_study` with exactly one of the following inputs. Substitute real IDs from the experiment or report.
+
+| Source | Example input | Zero |
+| --- | --- | --- |
+| Frozen cohort | `{"run_id":"<run digest>","scenario":0,"event_id":"<market>","group":"all","step_ms":30000}` | Recorded signal time |
+| Native Replay | `{"task_id":"<task>","report_sha256":"<whole report digest>","event_id":"<logical_order_id>","step_ms":1000}` | Order creation, which may follow a signal |
+| Registered custom evidence | `{"experiment_id":"<experiment>","offset":0,"series":"mid","step_ms":1000}` | Declared signal time |
+
+Obtain the complete report hash from `read_backtest_result` without a field and the order identity from `orders_log`. Prices use Replay availability time with the recorded rebase. A separate layer shows each market or ready numeric component. Fill prices appear only on the matching instrument, product and venue. Price edits alone cannot establish an executable book. Unverified series are omitted with a status. If the frozen input or method changes, only the checked export remains available. The analysis cannot submit an order, register a dataset or run a strategy.
+
+**Event study** covers the entire selected scenario or order log, independent of the single-record page and its reason filter. Use `group` to select `all`, `entered`, `skipped` or `unknown`. External studies also allow `won` and `lost` where outcome evidence exists. In a frozen study, entry means an estimate and unknown means an unsettled estimate. For Replay, entry requires positive filled quantity. Unresolved orders remain separate. Choosing a group by its outcome is retrospective.
+
+Each of 12 half-open bins takes the last available observation per event. The final pre-event bin supplies the baseline. Events lacking it cannot contribute, even if they have later observations. Missing intervals stay empty and declared gaps block changes across them. Prices show side-adjusted changes in basis points. Book series use midpoints except for next-book cohorts, which use the selected outcome's ask. Indicators and probabilities use differences in original units. Inspect per-bin counts and coverage, since membership can vary. The range is the 25th to 75th percentile. The graph describes observations and does not establish causation or investment returns.
+
+Delay comparisons use the frozen common quote set with identical signal anchors, fee rule and markup. They report shared sampling times and mean fee-inclusive unit cost differences relative to the selected scenario. The capital simulation can skip a quoted opportunity. Inspect that separately from quote availability.
+
+### Research beyond supported charts
+
+Use `research_hints` from `register_backtest_dataset` or `get_dataset_quality` as suggestions for presentation. They describe candidate layers, candle eligibility and limitations discovered in the existing quality pass. A missing layer does not rule out analysis. Inspect coverage, depth, sequencing, visibility and the actual decision window before using the existing Replay workflow. A chart never establishes fill eligibility.
+
+Keep original text, news, survey responses, weather observations, annotations and other inputs in their original form. Use approved external analysis methods and register the report and checksum-pinned evidence with `register_research_experiment`. This works without any time series, market-data conversion, order or chart. A native dataset registration is only needed for native Replay. Preserve failures, missing fields and uncertainty. Never invent timestamps, trading decisions or numeric values to make a chart appear.
+
+For a flat CSV, JSON array or JSONL evidence attachment, you can map columns once with `parameters.event_mapping` at registration. For an existing experiment, pass the same object as `mapping` to `read_event_study` alongside `experiment_id` for a temporary view. This does not modify the original experiment. Use the zero-based evidence index, never a filesystem path. For example, the first attachment may contain forecast records available at `published_at` in Unix seconds.
+
+```json
+{
+  "evidence": 0,
+  "time": "published_at",
+  "time_unit": "s",
+  "events": [{"at_ns": 1700000000000000000}],
+  "series": [
+    {"field": "forecast_temperature", "type": "numeric", "unit": "°C"},
+    {"field": "rain_probability", "type": "probability"}
+  ]
+}
+```
+
+Use the time the observation became available to the strategy. Do not substitute an earlier occurrence time. Choose an explicit unit from `s`, `ms`, `us` or `ns` and supply ordered observations. Event anchors and gap endpoints always use integer nanoseconds. Omit side and status for non-trading events. Their price changes are unsigned by trade direction. To study trades, declare a side for every event and supply the observed status. Do not combine neutral and directional events in one view.
+
+The optional mapping supports numeric, probability, price, trade and book series. A book mapping uses `{"type":"book","name":"Quotes","bid":"best_bid","ask":"best_ask"}`. Unmapped source columns remain intact. The viewer lists skipped series in `omitted` and keeps other valid layers. A bad clock or unverifiable file invalidates that projection. The viewer inspects up to eight series in a file of up to 8 MiB and 100,000 tabular rows. These limits apply to the chart only. Evidence integrity and native execution checks still apply.
+
+### Optional series for other research
+
+One registered evidence file ending in `.events.json` can provide observations for an external experiment. Use the existing experiment registration preview and SHA-256 procedure. Each series describes its format once. No point-level chart tags are required. The timestamps below are illustrative integer nanoseconds on the same availability clock.
+
+```json
+{
+  "schema": "myrmeon-event-series/1",
+  "clock": "available_at_ns",
+  "events": [{"at_ns": 3000000000, "side": "BUY", "status": "entered"}],
+  "series": [
+    {"name": "mid", "kind": "BOOK", "points": [[2800000000, 10, 11], [3200000000, 11, 12]]},
+    {"name": "score", "kind": "INDICATOR", "points": [[2700000000, -0.1], [3100000000, 0.3]]}
+  ]
+}
+```
+
+Use BUY or SELL, an entry status of entered, skipped or unknown, and optional result won or lost for entered events. Use unique names. Sort observations by availability time. BOOK rows contain time, bid and ask. PRICE, TRADE, INDICATOR and PROBABILITY rows contain time and value. Optional `gaps` contain pairs of start and end times. File hashes verify bytes. The provider remains responsible for the declared clock and coverage.
+
+The local preview accepts up to 10,000 events, eight custom series in 8 MiB and 128 gaps per custom series. Native reads use up to four supported market sources, 1,000 observations per source across the requested span, six numeric components and eight fill markers. A history limit omits the affected layer rather than computing statistics from a partial page. Individual traces show up to 240 points with counts, and at most 40 gap markers. Batch statistics use the underlying observations before display thinning.

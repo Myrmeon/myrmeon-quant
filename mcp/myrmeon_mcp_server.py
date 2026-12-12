@@ -66,6 +66,9 @@ import signal
 import subprocess
 import sys
 import time
+import threading
+from functools import cached_property
+import myrmeon_mcp_session as session_entry
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -454,6 +457,19 @@ SCHEMAS["set_storage_retention"] = {
 DESCRIPTIONS["set_storage_retention"] = "Configure retention of retired archive files for a locally authorized storage administrator. Omit days to disable expiry."
 TOOL_SCOPES["set_storage_retention"] = ("data",)
 TOOL_ORDER = (*TOOL_ORDER, "get_storage_usage", "set_storage_retention")
+SCHEMAS["get_session_context"] = session_entry.CONTEXT
+SCHEMAS["update_research_objective"] = session_entry.UPDATE
+TOOL_SCOPES["get_session_context"] = ()
+TOOL_SCOPES["update_research_objective"] = ("research",)
+DESCRIPTIONS["get_session_context"] = (
+    "Activate Myrmeon. Read current identity, permissions, alerts and core documents. "
+    "Reuse known_context only for retained texts in this conversation. Text clients set text_only=true."
+)
+DESCRIPTIONS["update_research_objective"] = (
+    "Maintain one explicit ongoing research pointer for this principal and workspace. "
+    "Use objective_revision as expected_revision. Never use on bare entry."
+)
+TOOL_ORDER = ("get_session_context", "update_research_objective", *TOOL_ORDER)
 SCHEMAS["get_local_activity"] = product.schema({"command_id": _COMMAND_ID})
 TOOL_SCOPES["get_local_activity"] = ()
 DESCRIPTIONS["get_local_activity"] = (
@@ -473,7 +489,7 @@ SCHEMAS["read_research_method"] = {
 DESCRIPTIONS["read_research_method"] = (
     "Read the external adopted research method catalogue, or one explicit retained method revision. "
     "Use method and revision together for workspace selections. With source=program, omit method "
-    "for the common AGENTS.md, or specify a packaged method without a revision. Requires the research grant."
+    "for AGENTS.md, use charter for the complete RSI Charter or name a packaged method. Requires the research grant."
 )
 TOOL_SCOPES["read_research_method"] = ("research",)
 TOOL_ORDER = (*TOOL_ORDER, "read_research_method")
@@ -595,7 +611,7 @@ class ManagementFacade:
         )
         self.grants = GrantStore(GRANT_FILE, PRINCIPAL)
         self.approvals = ApprovalStore(APPROVAL_FILE)
-        self.presets = self._load_presets()
+        self._recovery_lock = threading.Lock()
         self.registry = StrategyRegistry(LIFECYCLE_STATE_DIR / sha256_text(PRINCIPAL))
         self.lifecycle = LifecycleClient(self.bridge, CONTROL_CONFIG, TIMEOUT_MS)
         self._lifecycle_supported_cache: bool | None = None
@@ -625,6 +641,20 @@ class ManagementFacade:
         )
 
     # -- configuration -------------------------------------------------------
+
+    def ensure_recovered(self):
+        if self.local_workbench or self.startup is not None:
+            return
+        with self._recovery_lock:
+            if self.startup is None:
+                with self.ledger.transaction():
+                    result = self.ledger.recover()
+                self.startup = result
+                _audit(dict(event="ledger_recovered", principal=PRINCIPAL, recovery=result))
+
+    @cached_property
+    def presets(self):
+        return self._load_presets()
 
     def _load_presets(self) -> dict[str, dict[str, Any]]:
         presets: dict[str, dict[str, Any]] = {}
@@ -769,8 +799,9 @@ class ManagementFacade:
 
     # -- strategy lifecycle helpers -----------------------------------------
 
-    def _trusted_status(self) -> tuple[dict[str, Any] | None, str]:
-        control = self.bridge.control(CONTROL_CONFIG, "status")
+    def _trusted_status(self, *, timeout_s=None) -> tuple[dict[str, Any] | None, str]:
+        kwargs = {} if timeout_s is None else {"timeout_s": timeout_s}
+        control = self.bridge.control(CONTROL_CONFIG, "status", **kwargs)
         reply = control.get("reply")
         if control.get("ok") and isinstance(reply, dict):
             return reply, ""
@@ -2614,7 +2645,7 @@ FACADE: ManagementFacade | None = None
 def facade(*, local_workbench: bool = False) -> ManagementFacade:
     global FACADE
     if FACADE is None:
-        FACADE = ManagementFacade(recover_ledger=not local_workbench, local_workbench=local_workbench)
+        FACADE = ManagementFacade(recover_ledger=False, local_workbench=local_workbench)
     return FACADE
 
 
@@ -2622,6 +2653,8 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     instance=facade()
     if instance.local_workbench and name not in WORKBENCH_TOOLS:
         return _tool_error(name, "PERMISSION_DENIED", "Tool is unavailable in the local workbench")
+    if name not in ("get_session_context", "read_research_method", "update_research_objective"):
+        instance.ensure_recovered()
     # No blanket writer transaction here: pure reads (get_task/read_backtest_result/
     # list pages/status) must never wait for a writer, and long external effects
     # (validation, control dispatch, lifecycle install, supervisor start) must not hold
@@ -2695,6 +2728,20 @@ def _capital_tool(instance, name, arguments):
 
 
 def _dispatch(instance, name, arguments):
+    if name == "get_session_context":
+        info = session_entry.session(instance, arguments, DATA_ROOT, GRANT_FILE.parent, CONTROL_CONFIG, PRINCIPAL)
+        payload = {"ok": True, **info}
+        # Each document crosses the transport once. Text-only clients explicitly
+        # select the untruncated text representation instead of structured output.
+        if arguments.get("text_only"):
+            return CallToolResult(content=[TextContent(type="text", text=canonical_json(payload))], is_error=False)
+        return _result(name, payload, is_error=False, text="Read structuredContent. Text-only host? Retry with text_only=true.")
+    if name == "update_research_objective":
+        try:
+            result = session_entry.update(instance, DATA_ROOT, GRANT_FILE.parent, arguments)
+        except (ValueError, TypeError, KeyError, OSError):
+            return _tool_error(name, "OBJECTIVE_CONFLICT", "Check the current revision, objective and workspace.")
+        return _result(name, {"ok": True, **result}, is_error=False)
     if name in product.CAPITAL_ACTIONS or (name == "submit_single_contract" and "contract" in arguments):
         return _capital_tool(instance, name, arguments)
     if name == "submit_single_contract":
@@ -2924,7 +2971,7 @@ async def on_call_tool(
         )
         return _tool_error(name, "INVALID_ARGUMENTS", str(violation))
     try:
-        if (name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
+        if (name in ("get_session_context", "update_research_objective") or name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
                 or name in product.CAPITAL_ACTIONS or name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
                     "list_market_captures", "read_market_capture", "read_recent_market",
                     "submit_single_contract",
@@ -2958,15 +3005,10 @@ def build_server() -> Server:
             "A single execution uses an exact prepared contract or a preflighted managed contract."
         ),
         instructions=(
-            "For intentional Myrmeon work, use the installed AGENTS.md. A host without file access can "
-            "read it with read_research_method and source=program. Read the workspace catalogue and "
-            "the selected revision for Parent coordination, Context Management or Strategy Operations "
-            "as relevant. Resume an active objective. On intentional entry without one, offer a brief "
-            "guide in the user's language. Interactive is the default and unattended work is optional. "
-            "Use the operator's actual grants for product actions.\n"
-            f"Resolved Myrmeon data root: {DATA_ROOT.as_posix()}\n"
-            f"Adopted research method catalogue: {(DATA_ROOT / 'skills/INDEX.md').as_posix()}\n"
-            f"Shared research memory: {(DATA_ROOT / 'research-memory').as_posix()}"
+            "For intentional Myrmeon entry call get_session_context once. Apply the returned entry, "
+            "full Charter and adopted method. Bare launch activates interactive Parent. Briefly mention "
+            "critical alerts or active work, otherwise say ready and offer the desktop in the user's language, then wait. No inventories, history, "
+            "shell probes, desktop or service starts. Delegates keep their assigned roles."
         ),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,

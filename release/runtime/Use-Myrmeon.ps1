@@ -34,6 +34,8 @@ $myrmeonSchemas = [ordered]@{
     'backtest-presets.json' = 'myrmeon-mcp-backtest-presets/1'
 }
 foreach ($myrmeonDocument in $myrmeonSchemas.GetEnumerator()) {
+    # A connection does not require the operator catalog or backtest presets.
+    if (-not $Initialize -and $myrmeonDocument.Key -in @('research-catalog.json','backtest-presets.json','approvals.json')) { continue }
     $myrmeonFile = Join-Path $myrmeonConfigPath $myrmeonDocument.Key
     if (Test-Path -LiteralPath $myrmeonFile -PathType Leaf) {
         $myrmeonSettings = Get-Content -Raw -Encoding UTF8 -LiteralPath $myrmeonFile | ConvertFrom-Json -ErrorAction Stop
@@ -196,7 +198,15 @@ if ($InstallParentSkill) {
     $destinationSkill = Join-Path $skillDir 'SKILL.md'
     if ([IO.File]::Exists($destinationSkill)) {
         if ((Get-FileHash -LiteralPath $destinationSkill).Hash -ne (Get-FileHash -LiteralPath $sourceSkill).Hash) {
-            throw "An existing Parent skill differs. Review and update the installed skill at $destinationSkill."
+            $previousHash = (Get-FileHash -LiteralPath $destinationSkill).Hash
+            if ($previousHash -eq 'EC0FAA07FBA3C454DA70EB36B79F40E27E961926B180EA7BB0B414EBBA1A7FB0') {
+                $pending = "$destinationSkill.$([guid]::NewGuid()).tmp"
+                [IO.File]::Copy($sourceSkill, $pending, $false)
+                if ((Get-FileHash -LiteralPath $destinationSkill).Hash -ne $previousHash) { throw 'Host entry changed during update.' }
+                [IO.File]::Replace($pending,$destinationSkill,"$destinationSkill.$([guid]::NewGuid()).bak")
+            } else {
+                Write-Warning "Preserved a custom Parent entry at $destinationSkill. Review it for legacy startup instructions."
+            }
         }
     } else {
         [IO.File]::Copy($sourceSkill, $destinationSkill, $false)

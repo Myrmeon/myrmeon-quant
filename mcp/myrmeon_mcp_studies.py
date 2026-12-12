@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import time
 
+import myrmeon_event_study as events
 import myrmeon_mcp_experiments as experiments
 from myrmeon_mcp_experiments import obj, DIGEST, TEXT
 from myrmeon_mcp_ledger import atomic_write_text, canonical_json, file_lock, sha256_text
@@ -17,6 +18,14 @@ from myrmeon_mcp_schema import validate
 INPUT = {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$"}
 OFFSET = {"type": "integer", "minimum": 0}
 SCHEMAS = {
+    "read_event_study": obj({
+        "run_id": DIGEST, "task_id": {"type": "string", "pattern": "^task-[0-9a-f]{24}$"},
+        "report_sha256": DIGEST, "experiment_id": experiments.KEY,
+        "event_id": TEXT, "series": TEXT, "scenario": OFFSET, "offset": OFFSET,
+        "mapping": {"type": "object", "maxProperties": 8},
+        "group": {"type": "string", "enum": ["all", "entered", "skipped", "won", "lost", "unknown"]},
+        "step_ms": {"type": "integer", "minimum": 1, "maximum": 86400000},
+    }, []),
     "freeze_prediction_study": obj(
         {"input_id": INPUT, "sha256": DIGEST, "rules": {"type": "object", "maxProperties": 32}},
         ["input_id", "sha256"],
@@ -34,6 +43,7 @@ SCHEMAS = {
     ),
 }
 DESCRIPTIONS = {
+    "read_event_study": "Read event-time traces and cohort distributions. Use run_id + scenario + event_id (market), task_id + report_sha256 + event_id (order), or experiment_id + offset (registered .events.json or optional mapping of a pinned CSV/JSON/JSONL attachment). Optional group, series and step_ms. No execution.",
     "read_prediction_study": "Omit run_id to list local research-reports/study-inputs JSON IDs and SHA256. With run_id page an external scenario by reason. Evidence JSON is the full export.",
     "freeze_prediction_study": "Pin input, implementation and rules before evaluating. Epoch seconds. Options: anchors [[300,420]], delays [2,30], extras [0], curves [archive], evidence NEXT_BOOK, split [trainStart,trainEnd,testStart,testEnd], excluded IDs. See Polymarket research guide.",
     "run_prediction_study": "Evaluate a frozen external cohort by ID, export evidence and register its report once. No native tasks or orders.",
@@ -78,6 +88,26 @@ def encode(value):
 
 
 def execute(product, name, args, ledger):
+    if name == "read_event_study":
+        if sum(k in args for k in ("run_id", "task_id", "experiment_id")) != 1:
+            raise ValueError("choose exactly one event source")
+        allowed = {"group", "step_ms"}
+        if "task_id" in args:
+            allowed.update(("task_id", "report_sha256", "event_id", "series"))
+        elif "experiment_id" in args:
+            allowed.update(("experiment_id", "offset", "series", "mapping"))
+        else:
+            allowed.update(("run_id", "scenario", "event_id"))
+        if args.keys() - allowed:
+            raise ValueError("unexpected arguments for this event source")
+        if "task_id" in args:
+            if args.get("group") in ("won", "lost"):
+                raise ValueError("order state does not establish a win or loss")
+            if not args.get("report_sha256") or not args.get("event_id"):
+                raise ValueError("provide report_sha256 and logical order ID")
+            return events.native(product, args, ledger)
+        if "experiment_id" in args:
+            return events.external(product, args, experiments)
     root = child(product.data_root, "research-reports")
     inputs = child(root, "study-inputs")
     state = product.state / "prediction-studies"
@@ -132,6 +162,8 @@ def execute(product, name, args, ledger):
                 refs = publish(product, root, key, doc, result, ledger)
                 save(receipt, encode(refs))
     if not receipt.exists():
+        if name == "read_event_study":
+            raise ValueError("study has not run")
         return dict(run_id=key, state="FROZEN", rules=lock["rules"])
     refs = json.loads(receipt.read_bytes())
     exp = experiments.load(product, refs["experiment_id"])
@@ -148,6 +180,17 @@ def execute(product, name, args, ledger):
     data = json.loads(raw)
     idx = args.get("scenario", 0)
     scenario = data["scenarios"][idx]
+    if name == "read_event_study":
+        if data["lock"] != lock or scenario["scenario"] != idx:
+            raise ValueError("scenario identity mismatch")
+        try:
+            source, sha = read_input(inputs, doc["input_id"])
+            pinned = (source, "VERIFIED") if sha == lock["input_sha256"] else (None, "INPUT_CHANGED")
+        except (OSError, ValueError):
+            pinned = (None, "INPUT_UNAVAILABLE")
+        rows = [r for r in data["rows"] if r["scenario"] == idx]
+        return dict(run_id=key, experiment_id=refs["experiment_id"],
+                    **events.prediction(data, lock, rows, pinned, engine(), args))
     rows = [
         r
         for r in data["rows"]
@@ -159,6 +202,9 @@ def execute(product, name, args, ledger):
         state="REGISTERED",
         audit=data["audit"],
         evidence=data["evidence"],
+        entry_rule={k: lock["rules"][k] for k in (
+            "signal", "lead_min", "lead_max", "minimum", "pullback", "min_qty", "min_notional", "wait"
+        ) if k in lock["rules"]},
         scenario_count=len(data["scenarios"]),
         scenario=scenario,
         matched=len(rows),

@@ -1,4 +1,21 @@
-# Myrmeon 2.1.0 for Windows x64
+# Myrmeon 2.1.0 S1 for Windows x64
+
+**[Download Myrmeon 2.1.0 S1 for Windows x64 (ZIP)](https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.0-s1/Myrmeon-2.1.0-s1-windows-x86_64.zip)** · [SHA-256](https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.0-s1/Myrmeon-2.1.0-s1-windows-x86_64.zip.sha256) · [Installation guide](https://github.com/Myrmeon/myrmeon-quant/blob/v2.1.0-s1/INSTALL.md)
+
+### What’s new since r6
+
+- Start your AI research session with less upfront loading. Explore datasets and past studies on demand.
+- Review entries, skipped opportunities and fees alongside the market observations available at each step.
+- Align events across a study to compare timing, outcomes and sample coverage. Historical estimates remain distinct from native Replay fills.
+- Map CSV, JSON and JSONL columns for custom research. Unsupported chart fields stay in the original evidence.
+
+### Install or upgrade
+
+Use the Windows ZIP above and verify its SHA-256. GitHub’s source archives are for developers. For an existing 2.1.0 installation, keep your workspace and install side by side with tag `s1`. Reopen the desktop and reconnect your agent. [Upgrade and rollback](https://github.com/Myrmeon/myrmeon-quant/blob/v2.1.0-s1/docs/MIGRATION.md)
+
+Validation covered local research, historical Replay and Windows package checks. No real-money trading was tested.
+
+## Platform overview
 
 For installation and operating procedures, use [Start here](START-HERE.md), [Install](INSTALL.md), [upgrade and rollback](docs/MIGRATION.md), and [native order parameters](docs/runtime-options.md#lane-preparation-and-exchange-pacing). The package ships an Agent-managed research workspace and native strategy execution. The native single-execution operation uses an exact reviewed contract and durable Journal handoff. It gives at-most-one submission per prepared lane identity. Candidate verification uses loopback, local Paper and isolated controls. Real-venue qualification remains separate. Strategy Operations is bundled and discoverable through MCP. A reviewed exact Live strategy can carry an optional sending expiry. Shared-host access remains local operator trust.
 
@@ -70,3 +87,11 @@ This edition uses Myrmeon format names for Journal, strategy and MCP records. In
 ## r6 research update
 
 Freeze Polymarket cohorts, audit sampling and compare delay, fee and price scenarios from Backtests and experiments or MCP. Inspect per-signal exclusions, free cash, retained profits and total drawdown. Studies export linked Markdown and JSON evidence. Estimates remain separate from native Replay. Existing research records are preserved.
+
+## r7 · Lightweight Agent startup
+
+Say **Myrmeon** for a short interactive readiness check. The Agent loads core rules and the adopted Parent, checks current work and authorized alerts, and waits. Ask to explore a market, inspect a dataset, resume a study or open the desktop when needed. Existing research and trading permissions stay in place. [Upgrading the host entry](docs/MIGRATION.md#agent-entry-upgrade)
+
+## Local preview · Entry review
+
+See what preceded a simulated purchase, why an estimate was skipped and what happened after the signal in [Backtests and experiments](docs/research-workflow.md#reviewing-an-entry). Review verified historical ledger groups separately from native Replay orders and fills. A bare Agent start now offers to open the workbench in the conversation language and waits for an explicit answer.

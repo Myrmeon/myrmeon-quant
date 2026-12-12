@@ -10,6 +10,8 @@ In the tables, required and optional are top-level argument names from the adver
 
 | MCP tool | Purpose | Required | Optional | Scope | Effect |
 | --- | --- | --- | --- | --- | --- |
+| `get_session_context` | Activate Parent and check minimal current state · 进入交互模式 | — | `known_context`, `text_only` | Active grant, scoped projection | Read |
+| `update_research_objective` | Maintain an explicit research pointer · 更新活动目标 | `action`, `objective_id`, `expected_revision` | `title` on activation, `task_ids` | research | Research metadata |
 | `get_local_activity` | Identify the principal and find its recent commands · 查权限与回执 | — | `command_id` | Authenticated principal with an unexpired grant | Read |
 | `status` | Read connected Service status and the task summary · 查系统状态 | — | — | `control` | Read |
 | `system_status` | Compatibility alias for status · 同一状态的兼容名称 | — | — | `control` | Read |
@@ -111,7 +113,7 @@ Service control actions accepted with `--config FILE --action ACTION` are `statu
 
 Replace uppercase sample IDs with identities returned by the installed lane or granted by the operator. A `REQUEST` placeholder denotes the complete JSON object returned by composition, supplied directly as an object. Query [the capabilities manual](../CAPABILITIES.md) for effects, failure conditions and mode-specific setup.
 
-- Discovery and health use `get_local_activity {}`, `status {}` or `system_status {}`, `get_storage_usage {}`, `list_market_sources {}`, `list_datasets {}`, `list_components {}` and `get_strategy_language {}`. `get_local_activity {"command_id":"COMMAND"}` can reopen a recorded receipt. For research methods, use `read_research_method {}` and then the returned catalogue entry's `method` and `revision` with the research grant.
+- Use `get_session_context {}` for entry. Deeper, task-specific diagnostics can use `get_local_activity {}`, `status {}` or `system_status {}`, `get_storage_usage {}`, `list_market_sources {}`, `list_datasets {}`, `list_components {}` and `get_strategy_language {}`. `get_local_activity {"command_id":"COMMAND"}` can reopen a recorded receipt. For research methods, use `read_research_method {}` and then the returned catalogue entry's `method` and `revision` with the research grant.
 - History and availability use `get_market_snapshot {"alias":"spot-book"}`, `get_dataset_quality {"dataset_id":"DATASET"}`, `read_market_history {"dataset_id":"DATASET","offset":0,"limit":100}` and `prepare_backtest_data {"dataset_ids":["DATASET"]}`. Use `discover_polymarket_markets {"limit":20,"closed":false}`, `read_polymarket_book {"market_id":"MARKET","outcome":"Yes"}` and `read_polymarket_trades {"condition_id":"CONDITION","limit":20}` for public prediction data.
 - Strategy work uses `compose_strategy` with the bound scope, full sources and the discovered example program, `get_component_plan {"plan_id":"PLAN"}` and `validate_strategy_manifest {"request":REQUEST}`. List compatible reusable outputs with `list_backtest_versions {"strategy_id":"STRATEGY"}`. Submit with `submit_backtest {"command_id":"EXPERIMENT","request":REQUEST,"target_id":"TARGET","datasets":[{"alias":"spot-book","dataset_id":"DATASET"}],"initial_capital":"100"}`.
 - Task and results use `get_task {"task_id":"TASK"}`, `list_backtest_runs {"limit":20}` and `read_backtest_result {"task_id":"TASK","field":"ledger","offset":0,"limit":4096}`. Read the return envelope and repeat its next offset where present.

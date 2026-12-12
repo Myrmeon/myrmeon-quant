@@ -876,7 +876,7 @@ fn control(
     }
     let durable = rt.journal.durable_prefix();
     if action == "RISK_STATUS" {
-        let mut out = response("OK")
+        let mut out = response("OK").set("responsibilities",responsibility::view_with(rt,target.as_ref(),None,p))
             .set("scope", Json::str(scope))
             .set(
                 "policy",

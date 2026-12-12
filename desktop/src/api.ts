@@ -458,6 +458,11 @@ export async function researchReportCopy(id: string): Promise<{ copied: boolean 
 }
 
 export type LaneRow = {
+  responsibilities?: {
+    as_of_ms: number; fresh: boolean; sending_stopped?: boolean; stop_durable?: boolean | null;
+    orders_state?: string; economic_state?: string; unknown_count?: number; position_count?: number;
+    journal_durable?: number; economic_sequence?: number;
+  } | null;
   lane_id: string;
   mode: "PAPER" | "LIVE" | null;
   principal: string | null;

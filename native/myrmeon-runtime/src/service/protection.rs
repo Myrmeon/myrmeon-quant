@@ -266,6 +266,9 @@ impl Protection {
                 mono.ticks_ns,
             )
     }
+    pub(super) fn uncertain(&self,rt:&Runtime)->bool{
+        self.blocked || self.fence.conflict || self.fence.valid_until.is_some_and(|e|rt.authority.now().ticks_ns>=e)
+    }
     pub(super) fn status(&self, rt: &Runtime) -> Json {
         let now = rt.authority.now().ticks_ns;
         let valid = self.fence.valid_until.is_some_and(|t| now < t);

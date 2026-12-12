@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   laneHistory, laneInstallations, laneLiveHistory, laneStrategy, laneVersions, lanesList,
@@ -34,6 +34,34 @@ function stageLabel(stage: string | null | undefined, language: Language): { tex
   if (running) return { text: t(language, "laneRunning"), running: true };
   if (["STOPPED", "INSTALLED", "WORKER_READY", "STOPPING"].includes(stage)) return { text: t(language, "laneStopped"), running: false };
   return { text: stage, running: false };
+}
+
+function ResponsibilityView({ lane, language, failed }: { lane: LaneRow; language: Language; failed: boolean }) {
+  const row = lane.responsibilities;
+  const zh = language === "zh";
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    if (!row?.fresh) return;
+    const timer = setTimeout(() => refresh(n => n + 1), Math.max(0, row.as_of_ms + 3001 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [row]);
+  if (!row) return null;
+  const time = new Date(row.as_of_ms).toLocaleTimeString();
+  if (failed || !row.fresh || Date.now() - row.as_of_ms > 3000 || Date.now() < row.as_of_ms)
+    return <p className="readonly-strip">{zh ? "责任状态未知 · 上次核对 " : "Obligations unknown · Last observed "}{time}</p>;
+  const flag = (v: boolean | null | undefined) => v == null ? "—" : v ? (zh ? "是" : "Yes") : (zh ? "否" : "No");
+  const state = (v?: string) => zh ? (v === "CLEAR" ? "已核清" : v === "PENDING" ? "待处理" : "未知") : v ?? "UNKNOWN";
+  return <details className="readonly-strip">
+    <summary>{zh ? "停止发送 " : "Sending stopped "}{flag(row.sending_stopped)}
+      {" · "}{zh ? "停机持久确认 " : "STOP durable "}{flag(row.stop_durable)}
+      {" · "}{zh ? "订单 " : "Orders "}{state(row.orders_state)}
+      {" · "}{zh ? "经济责任 " : "Obligations "}{state(row.economic_state)}
+      {" · "}{zh ? "持仓 " : "Positions "}{row.position_count}
+      {" · UNKNOWN "}{row.unknown_count}{" · "}{time}</summary>
+    <p>{zh ? "停机不会撤单或平仓。先核对挂单、成交、账本及持久化进度，再按授权恢复。" :
+      "STOP leaves orders and positions intact. Reconcile obligations and confirm the durable prefix before authorized recovery."}</p>
+    <pre style={{ maxHeight: 320, overflow: "auto", whiteSpace: "pre-wrap" }}>{JSON.stringify(row, null, 2)}</pre>
+  </details>;
 }
 
 export function TradingRecords({ language, mode }: { language: Language; mode: Mode }) {
@@ -205,6 +233,7 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
                 <button className="ghost" onClick={refresh}>{t(language, "refresh")}</button>
               </div>
             </div>
+            <ResponsibilityView lane={activeLane} language={language} failed={lanes.isError} />
             {mode === "LIVE" ? <p className="readonly-strip">{t(language, "liveRecordsReadOnly")}</p> : null}
             <div className="kpi-grid">
               <Metric label={t(language, "kpiCash")} value={assetsRecord.isPending ? "…" : cash == null ? "—" : `${money(cash, 2)} ${quote}`} />

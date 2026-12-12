@@ -853,6 +853,30 @@ def _lane_directory(lane_id):
     return candidate
 
 
+def _responsibility_snapshot(directory, service, principal):
+    """Local read projection only. Stale snapshots cannot assert a clear account."""
+    try:
+        if not principal or _require_lane_reader() != principal:
+            return None
+        source = Path(service["status_file"])
+        if (not source.is_absolute() or source.is_symlink() or source.resolve().parent != directory.resolve()
+                or source.stat().st_size > 2_000_000):
+            return None
+        row = json.loads(source.read_text(encoding="utf-8-sig"))["responsibilities"]
+        if row.get("schema") != "myrmeon-responsibilities/1":
+            return None
+        at = row["as_of_ns"]
+        if not isinstance(at, int) or not 0 <= time.time_ns() - at <= 3_000_000_000:
+            return {"as_of_ms": at // 1_000_000, "fresh": False}
+        allowed = ("sending_stopped", "stop_durable", "orders_state", "economic_state", "unknown_count",
+                   "order_count", "position_count", "terminal_missing", "pending_fills", "pending_installations",
+                   "reserved", "orders", "positions", "strategy_position_limit", "account_position_limit",
+                   "journal_durable", "economic_sequence", "risk", "settlement_pending", "recovery")
+        return {**{k: row.get(k) for k in allowed}, "fresh": True, "as_of_ms": at // 1_000_000}
+    except (OSError, KeyError, AttributeError, ValueError, TypeError, BridgeFault, ImportError):
+        return None
+
+
 def _lane_summary(directory):
     control_path = directory / "control.json"
     if not control_path.is_file():
@@ -935,6 +959,7 @@ def _lane_summary(directory):
                           "modified_at_ns": path.stat().st_mtime_ns})
     return {
         "lane_id": directory.name,
+        "responsibilities": _responsibility_snapshot(directory, service, principal),
         "mode": mode if mode in LANE_MODES else None,
         "principal": principal,
         "generation": generation,

@@ -84,6 +84,9 @@ impl EconomicCore {
     pub fn active_orders(&self) -> impl Iterator<Item = &OrderEntry> {
         self.orders.obligations()
     }
+    pub fn pending_installations(&self) -> usize {
+        self.pending_installs.len()
+    }
     pub fn pending_fill_count(&self) -> usize {
         self.pending_fills.len()
     }

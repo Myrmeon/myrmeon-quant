@@ -95,6 +95,7 @@ mod lifecycle;
 #[path = "service/capital.rs"]
 mod capital;
 mod protection;
+mod responsibility;
 #[path = "service_order_archive.rs"]
 mod order_archive;
 #[path = "paper_view.rs"]
@@ -3842,6 +3843,7 @@ fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
 
 struct Runtime {
     protection: protection::Protection,
+    stop_durability:Option<bool>,
     faults: faults::Context,
     journal_incident: Option<String>,
     journal_wait_since: Option<Instant>,
@@ -4153,7 +4155,7 @@ fn gateway_state(rt: &Runtime) -> &'static str {
 }
 
 fn attach_observability(runtime: &Runtime, status: Json) -> Json {
-    let status = status.set("execution_risk",runtime.protection.status(runtime)).set("gateway_transport", Json::str(gateway_state(runtime)))
+    let status = status.set("responsibilities",responsibility::view(runtime,None,runtime.stop_durability)).set("gateway_transport", Json::str(gateway_state(runtime)))
         .set("restart_recovery_configured", Json::Bool(runtime.config.recovery.is_some()));
     let status = if runtime.config.product == Product::Perpetual {
         status.set("perp_position_mode", Json::str(if runtime.config.perp_hedge_mode { "HEDGE" } else { "ONE_WAY" }))
@@ -5182,6 +5184,7 @@ fn handle_stop(
                         .set("durable_ack", Json::Bool(true))
                         .set("gateway_stopped", Json::Bool(true))
                         .set("send_control", Json::str(runtime.send_control))
+                        .set("responsibilities",responsibility::view(runtime,None,Some(true)))
                         .set("idempotent_replay", Json::Bool(true))
                 } else {
                     control_result(&command.command_id, "BLOCKED", "IDEMPOTENCY_CONFLICT")
@@ -5237,8 +5240,10 @@ fn handle_stop(
         StopRevokeOutcome::MemoryOnly { failure } => (false, 0, failure.clone()),
     };
     // The in-memory gate stays closed on every path (including a failed durable revoke).
+    runtime.stop_durability=Some(durable_ack);
     let ack = protocol::message(protocol::STOP_ACK)
         .set("command_id", Json::str(command.command_id.clone()))
+        .set("responsibilities",responsibility::view(runtime,None,Some(durable_ack)))
         .set("status", Json::str(if durable_ack { "STOPPED" } else { "DEGRADED" }))
         .set("scope", Json::str(scope.to_string()))
         .set("mode", Json::str(runtime.config.mode.as_str()))
@@ -5399,6 +5404,7 @@ fn handle_strategy_stop(
         };
     let ack = protocol::message(protocol::STOP_ACK)
         .set("command_id", Json::str(command.command_id.clone()))
+        .set("responsibilities",responsibility::view(runtime,Some(&strategy),Some(durable_ack)))
         .set("status", Json::str(if durable_ack { "STOPPED" } else { "DEGRADED" }))
         .set("scope", Json::str(scope.to_string()))
         .set("strategy", Json::str(strategy.as_str().to_string()))
@@ -9146,6 +9152,7 @@ fn run_lane(
     });
     let mut runtime = Runtime {
         protection:Default::default(),
+        stop_durability:None,
         faults: faults::Context::beside(&config.status_file, Some(config.mode.as_str()),
             Some(config.scope.as_str()), Some(&config.logical_run)),
         journal_incident: None,

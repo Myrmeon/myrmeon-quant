@@ -145,7 +145,7 @@ impl State {
             || at != row.int_field("at_ns")?
             || cash(row, "quantity")? != qty
             || (count == n + 1
-                && (delta.is_zero() || qty == prior || delta.is_negative() != (qty < prior)))
+                && (delta.is_zero() != (qty == prior) || delta.is_negative() != (qty < prior)))
         {
             return Err(invalid());
         }
@@ -1643,6 +1643,29 @@ mod second_review {
             Some("INCOMPLETE_RISK_PREFIX")
         );
         assert!(book.blocked(999));
+    }
+    #[test]
+    fn zero_transfer_attestation_requires_unchanged_quantity_and_value() {
+        let mut s = State::default();
+        let record = Json::object()
+            .set("asset", Json::str("USDT"))
+            .set("quantity", Json::str("0"))
+            .set("count", Json::int(1))
+            .set("at_ns", Json::int(1))
+            .set("value_delta", Json::str("0"));
+        let actual = (Cash::ZERO, 1, 1);
+        assert!(s
+            .attest_flow(&record.clone().set("value_delta", Json::str("1")), actual)
+            .is_err());
+        assert!(s
+            .attest_flow(
+                &record.clone().set("quantity", Json::str("1")),
+                (Cash::parse("1").unwrap(), 1, 1)
+            )
+            .is_err());
+        s.attest_flow(&record, actual).unwrap();
+        assert!(s.attest_flow(&record, actual).is_err());
+        assert_eq!(s, State::from(&s.json()).unwrap());
     }
     #[test]
     fn delayed_withdrawal_needs_historical_units_before_repricing() {

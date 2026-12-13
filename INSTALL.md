@@ -39,7 +39,7 @@ Get-CimInstance Win32_OperatingSystem | Select-Object BuildNumber, OSArchitectur
 Get-PSDrive -PSProvider FileSystem
 
 $myrHome = Join-Path $env:LOCALAPPDATA 'Myrmeon'
-$myrProgram = Join-Path $myrHome 'installation/2.1.0'
+$myrProgram = Join-Path $myrHome 'installation/2.1.1'
 $myrConfig = Join-Path $myrHome 'config'
 $myrData = Join-Path $myrHome 'data'
 $myrVenv = Join-Path $myrHome 'python312'

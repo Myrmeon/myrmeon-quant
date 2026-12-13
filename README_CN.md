@@ -8,7 +8,7 @@
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>AI 原生量化研究与交易平台</p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.0-s1/Myrmeon-2.1.0-s1-windows-x86_64.zip">下载 Windows x64 · 2.1.0 S1</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1/Myrmeon-2.1.1-windows-x86_64.zip">下载 Windows x64 · 2.1.1</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">最新发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#自主交易与资本管理">自主交易</a> ·
@@ -156,17 +156,13 @@ Rust 原生交易内核将行情采集、策略计算、订单执行与持久化
 
 ## 本机交易性能实测
 
-以下本机受控实验展示了 Rust 原生交易内核在个人计算设备上的执行表现。
+| 市场 | 行情间隔 | 计分订单 | p50 | p95 | p99 | 最大值 |
+|---|---|---:|---:|---:|---:|---:|
+| Binance Spot | 12 ms | 10,032 | 1.445 | 1.645 | 1.971 | 3.832 |
+| Binance Spot | 1–5 ms | 23,408 | 1.282 | 1.846 | 2.714 | 6.744 |
+| Binance USD-M | 1–5 ms | 10,032 | 1.380 | 1.861 | 2.615 | 10.365 |
 
-<p align="center">
-  <img src="assets/05-local-performance-cn.svg" alt="i7-14650HX、16 GB 内存的历史本机模拟基准：固定约 5 ms 输入间隔 p50 为 1.82 ms，随机 1–5 ms 为 2.63 ms；352 笔全部送达，两组分别成交 88 和 244 笔。" width="100%">
-</p>
-
-数据来自 2026 年 12 月 10 日较早开发版 Release 构建的本机 Paper 受控实验，并非最终冻结版 2.1.0 的实测结果。保留常规 Journal 持久化，未启用后台模型训练及可选经济恢复机制。采用隔离实验限速参数，而非正式部署默认值。结果不代表实盘网络延迟、经济事件持久确认时间或性能保证。
-
-随机间隔实验中，20 笔未成交 IOC 订单均因到达模拟交易所时卖一价已高于原买入限价而撤销，而非发送失败或限速拦截。
-
-[实验方法与完整结果](docs/benchmarks/ema-paper-20261210.md) · [固定间隔逐单数据](docs/benchmarks/ema-paper-20261210/fixed-5ms-orders-88.csv) · [随机间隔逐单数据](docs/benchmarks/ema-paper-20261210/scored-orders.csv) · [统计摘要](docs/benchmarks/ema-paper-20261210/summary.json)
+延迟单位为毫秒。2.1.1 候选版在本机使用 EMA(3,8)、启用风控和预热的 TLS 连接，测量从行情中继实际发布到模拟交易所收完订单请求头的时间。12 ms 为固定发流，1–5 ms 为随机发流。数据不含公网传输、交易所确认或成交时间。
 
 ## 未来方向
 

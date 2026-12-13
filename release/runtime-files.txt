@@ -37,6 +37,7 @@ docs/command-reference.md
 docs/cpu-affinity.md
 docs/credentials.md
 docs/lane-operations.md
+docs/execution-protection.md
 docs/fault-observations.md
 docs/research-parameters.md
 docs/research-workflow.md

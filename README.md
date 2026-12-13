@@ -7,7 +7,7 @@
   <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.0-s1/Myrmeon-2.1.0-s1-windows-x86_64.zip">Download Windows x64 · 2.1.0 S1</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1/Myrmeon-2.1.1-windows-x86_64.zip">Download Windows x64 · 2.1.1</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Latest release</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
@@ -157,17 +157,13 @@ See [runtime options and defaults](docs/runtime-options.md) for optional recover
 
 ## Local execution benchmarks
 
-The following benchmarks illustrate how the native engine performs in controlled local trading experiments on personal hardware.
+| Market | Feed interval | Scored orders | p50 | p95 | p99 | Max |
+|---|---|---:|---:|---:|---:|---:|
+| Binance Spot | 12 ms | 10,032 | 1.445 | 1.645 | 1.971 | 3.832 |
+| Binance Spot | 1–5 ms | 23,408 | 1.282 | 1.846 | 2.714 | 6.744 |
+| Binance USD-M | 1–5 ms | 10,032 | 1.380 | 1.861 | 2.615 | 10.365 |
 
-<p align="center">
-  <img src="assets/05-local-performance.svg" alt="Local Paper benchmarks on an i7-14650HX with 16 GB RAM. Median latency was 1.82 ms at a fixed input interval of approximately 5 ms, and 2.63 ms at random intervals of 1–5 ms. All 352 scored orders reached the simulated exchange." width="100%">
-</p>
-
-These local Paper benchmarks were recorded on December 10, 2026, with an earlier development build, not the final 2.1.0 build. Journal persistence was enabled; background training and optional economic recovery features were off. The tests used their own rate limits. The figures measure latency to the first report from a local simulated exchange, not live-exchange latency or durable settlement time, and are not performance guarantees.
-
-In the random-cadence test, all 20 unfilled IOC orders were canceled because the best ask had risen above the original buy limit by the time the orders reached the simulated exchange. None were lost in transit or blocked by rate limits.
-
-[Benchmark methodology and results](docs/benchmarks/ema-paper-20261210.md) · [Fixed-interval order data](docs/benchmarks/ema-paper-20261210/fixed-5ms-orders-88.csv) · [Random-interval order data](docs/benchmarks/ema-paper-20261210/scored-orders.csv) · [Machine-readable summary](docs/benchmarks/ema-paper-20261210/summary.json)
+Latency in milliseconds, measured on a local 2.1.1 candidate with EMA(3,8), risk controls enabled and warmed TLS connections. Timing starts at market data relay and ends when the simulated venue receives the full order request headers. Feed intervals were fixed at 12 ms or randomized over 1–5 ms. Figures exclude public network latency, exchange acknowledgement and fills.
 
 ## Future directions
 

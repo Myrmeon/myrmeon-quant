@@ -54,7 +54,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_release.ps1 `
   -DesktopExe desktop\src-tauri\target\release\app.exe
 ```
 
-Do not pass `-Version`: the version comes from the build record (`candidate_version`, 2.1.0).
+Do not pass `-Version`: the version comes from the build record (`candidate_version`, 2.1.1).
 The command stages the allowlisted runtime files (`release/runtime-files.txt`), package
 documentation, config templates, SQL schema and SBOM into `mcp/build/package`, verifies the
 8 native binaries against the build record, ships `LICENSE` and `THIRD-PARTY-NOTICES.md`,

@@ -467,7 +467,9 @@ DESCRIPTIONS["get_session_context"] = (
 )
 DESCRIPTIONS["update_research_objective"] = (
     "Maintain one explicit ongoing research pointer for this principal and workspace. "
-    "Use objective_revision as expected_revision. Never use on bare entry."
+    "Use objective_revision as expected_revision. Never use on bare entry. "
+    "Activation returns research_workspace. Reuse it for updates, set new_run for another "
+    "experiment or resume_run_id to reopen a retained local run."
 )
 TOOL_ORDER = ("get_session_context", "update_research_objective", *TOOL_ORDER)
 SCHEMAS["get_local_activity"] = product.schema({"command_id": _COMMAND_ID})

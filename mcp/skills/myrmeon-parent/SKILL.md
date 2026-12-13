@@ -7,6 +7,10 @@ Use `AGENTS.md` for the shared entry, capability discovery, technical references
 
 A bare launch activates interactive Parent and stops at readiness. Do not infer work from past studies. Apply sections below when relevant to an explicit objective. Use the installed [task guide](../../../docs/agent-operations.md) for product workflows and reporting. Frame a new question independently before retrieving relevant history. Use update_research_objective only for explicit ongoing work, close its pointer on completion, and keep the underlying notes.
 
+
+## Shared research workspace
+
+Use update_research_objective for a concrete local experiment. Its research_workspace supplies task_root for shared notes, work_dir for code and intermediates, and output_dir for final report.md and evidence. Keep local_run_id in context. Reuse it on progress updates, use new_run for a separate experiment, or resume_run_id to reopen a retained run. Close files before sharing. Register report_id and sibling evidence references with hashes and parameters.local_run_id. Never overwrite registered evidence. Preserve task IDs and frozen prediction IDs separately.
 ## 1. Resume and frame the work
 
 When the research informs an operating decision, use Strategy Operations to identify that decision and the evidence that could change it.

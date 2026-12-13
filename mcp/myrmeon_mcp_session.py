@@ -3,6 +3,8 @@ import json
 from functools import lru_cache
 import re
 import time
+import uuid
+from pathlib import Path
 
 import myrmeon_rsi as rsi
 from myrmeon_mcp_ledger import (
@@ -20,6 +22,7 @@ CONTEXT = {
     "properties": {"known_context": {"oneOf": [DIGEST, {"type": "null"}]},
                    "text_only": {"type": "boolean"}},
 }
+RUN_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
 UPDATE = {
     "type": "object", "additionalProperties": False,
     "required": ["action", "objective_id", "expected_revision"],
@@ -28,6 +31,8 @@ UPDATE = {
         "objective_id": ID,
         "expected_revision": {"type": "integer", "minimum": 0},
         "title": {"type": "string", "minLength": 1, "maxLength": 160},
+        "new_run": {"type": "boolean"},
+        "resume_run_id": RUN_ID,
         "task_ids": {"type": "array", "maxItems": 8, "items": ID},
     },
 }
@@ -58,13 +63,57 @@ def objective(path):
         validate(UPDATE, {"action": "activate", "expected_revision": 0,
                           "title": row["title"], "objective_id": row["objective_id"],
                           "task_ids": row["task_ids"]})
-        if set(row) != {"objective_id", "title", "task_ids", "updated_at_ns"}:
+        if "local_run_id" in row:
+            validate(RUN_ID, row["local_run_id"])
+        if set(row) - {"local_run_id"} != {"objective_id", "title", "task_ids", "updated_at_ns"}:
             raise ValueError("invalid objective fields")
     return item
 
 
 def workspace_id(data_root, config):
     return sha256_text(canonical_json([str(data_root.resolve()), str(config.resolve())]))
+
+
+def research_workspace(data_root, objective_id, run_id=None):
+    """Allocate once on activation. Reopening a run is read-only."""
+    if (not re.fullmatch(ID["pattern"], objective_id) or objective_id.endswith(".")
+            or Path(objective_id).is_reserved()):
+        raise ValueError("Invalid objective directory")
+    create = run_id is None
+    if create:
+        run_id = uuid.uuid4().hex
+    if not re.fullmatch(RUN_ID["pattern"], run_id):
+        raise ValueError("Invalid local run")
+
+    root = data_root.resolve(strict=True)
+
+    def directory(*parts):
+        current = root
+        for i, part in enumerate(parts):
+            current /= part
+            if current.is_symlink() or current.is_junction():
+                raise ValueError("Unexpected workspace link")
+            if create:
+                current.mkdir(exist_ok=i != len(parts)-1)
+            if not current.is_dir() or current.resolve(strict=True) != current:
+                raise ValueError("Unexpected workspace location")
+        return current
+
+    work = directory("research-memory", "work", objective_id, "runs", run_id)
+    output = directory("research-reports", "runs", objective_id, run_id)
+    record = work / "run.json"
+    info = dict(objective_id=objective_id, local_run_id=run_id,
+                work=work.relative_to(root).as_posix(), output=output.relative_to(root).as_posix(),
+                report_id=(output / "report.md").relative_to(root / "research-reports").as_posix())
+    if create:
+        atomic_write_text(record, canonical_json(info))
+    else:
+        if record.is_symlink() or not record.is_file() or record.stat().st_size > 8192:
+            raise ValueError("Invalid run manifest")
+        saved = json.loads(record.read_bytes())
+        if not isinstance(saved, dict) or any(saved.get(k) != v for k, v in info.items()):
+            raise ValueError("Run manifest mismatch")
+    return dict(**info, task_root=str(work.parent.parent), work_dir=str(work), output_dir=str(output))
 
 
 def update(instance, data_root, config, args):
@@ -77,16 +126,25 @@ def update(instance, data_root, config, args):
                 or (old and old["objective_id"] != args["objective_id"])):
             raise ValueError("Refresh the objective before changing it")
         active = None
+        workspace = None
+        if ("new_run" in args or "resume_run_id" in args) and args["action"] != "activate":
+            raise ValueError("Run selection requires activation")
         if args["action"] == "activate":
             if not args.get("title", "").strip():
                 raise ValueError("Supply an explicit objective title")
-            active = dict(objective_id=args["objective_id"], title=args["title"],
+            run = args.get("resume_run_id")
+            if args.get("new_run") and run:
+                raise ValueError("Choose either a new run or an existing one")
+            if not args.get("new_run") and run is None and old:
+                run = old.get("local_run_id")
+            workspace = research_workspace(data_root, args["objective_id"], run)
+            active = dict(local_run_id=workspace["local_run_id"], objective_id=args["objective_id"], title=args["title"],
                           task_ids=args.get("task_ids", []), updated_at_ns=time.time_ns())
         elif not old:
             raise ValueError("No matching active objective")
         result = dict(revision=current["revision"] + 1, active=active)
         atomic_write_text(path, canonical_json(result))
-        return result
+        return dict(result, research_workspace=workspace)
 
 
 @lru_cache(maxsize=12)
@@ -184,7 +242,8 @@ def session(instance, args, data_root, config, control_path, principal):
         except (OSError, ValueError, KeyError, TypeError):
             alerts.add("INSTALL_IDENTITY_UNVERIFIED")
     if allowed(instance, "research"):
-        info.update(data_root=str(data_root), research_memory_root=str(data_root / "research-memory"))
+        info.update(data_root=str(data_root), research_memory_root=str(data_root / "research-memory"),
+                    research_workspace_root=str(data_root / "research-memory" / "work"))
         try:
             info.update(core_documents(data_root, identity, args.get("known_context")))
             info["parent_ready"] = not alerts
@@ -192,7 +251,14 @@ def session(instance, args, data_root, config, control_path, principal):
             alerts.add("CORE_DOCUMENT_UNAVAILABLE")
         try:
             state = objective(objective_file(instance, workspace))
-            info.update(active_objective=state["active"], objective_revision=state["revision"])
+            active = state["active"]
+            info.update(active_objective=active, objective_revision=state["revision"])
+            if active and active.get("local_run_id"):
+                try:
+                    info["research_workspace"] = research_workspace(
+                        data_root, active["objective_id"], active["local_run_id"])
+                except (ValueError, OSError):
+                    alerts.add("RESEARCH_WORKSPACE_UNAVAILABLE")
         except (OSError, ValueError, KeyError, TypeError):
             alerts.add("OBJECTIVE_UNAVAILABLE")
     else:

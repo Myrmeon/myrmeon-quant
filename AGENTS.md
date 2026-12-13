@@ -10,6 +10,8 @@ Without a requested task, briefly surface confirmed critical alerts and explicit
 
 ## Work by intent
 
+- On activation use research_workspace_root as the default research location. With no task, do not create directories or change host settings. Before a concrete local experiment, activate its objective and use research_workspace.work_dir and output_dir. The agent selects the working directory or requests access using the current host. Never silently stage a second copy elsewhere. Tell delegates the same paths and run ID. If the workspace is unavailable, report the missing access or invalid run before writing.
+
 - Use the current objective to choose methods and evidence freely under the Charter. Frame fresh questions before retrieving relevant prior evidence. Do not import unrelated market conclusions. Seek counterexamples and external data when local coverage is inadequate.
 - Treat data types and chart support as presentation hints only. Preserve unfamiliar inputs and pursue useful analysis with appropriate tools. Never invent evidence to fit a viewer or relax Replay or trading requirements.
 - For continuity, use the adopted Context Management method, the explicit objective and named receipts. Verify current tasks and evidence. Never infer an active objective from recency. Keep existing reports and memory. Record meaningful findings, decisions and failures with sources and uncertainties.

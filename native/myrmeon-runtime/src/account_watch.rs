@@ -145,6 +145,7 @@ pub(crate) struct Snapshot {
     pub orders: BTreeSet<(String, String)>,
     pub margin: Option<Cash>,
     pub mark: Option<Cash>,
+    pub public_mark_ns: Option<i64>,
 }
 pub(crate) fn unavailable() -> EconError {
     EconError::InvalidInput("incomplete current account evidence".into())

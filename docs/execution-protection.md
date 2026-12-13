@@ -27,6 +27,8 @@ Existing committed obligations survive rejection. Investigate unknown or incompl
 
 ## Account observation and loss protection
 
+For USD-M, set the quote age longer than the account refresh interval. When a flat wallet has no position row the background observer also requests the configured symbol’s public mark once per observation. Its original timestamp limits how long it can value a newly opened position. A missing or expired mark prevents protected additions while exposure cannot be valued. The mark supplies no account or trading authority. No order waits for a price query.
+
 A lane can opt in through the following top-level Service block. The example enables the observer, account statistics and two synthetic thresholds. Omit the block for no new monitoring on an unconfigured lane. Omitting a committed threshold does not remove it.
 
 ```json

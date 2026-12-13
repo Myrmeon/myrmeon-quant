@@ -19,19 +19,66 @@ impl BinanceTransport {
     pub(crate) fn watch(self: &Arc<Self>, cfg: &ServiceConfig) -> Read {
         let client = Arc::downgrade(&self.client);
         let assets = crate::account_watch::account_assets(cfg);
+        let symbol = cfg.instrument.clone();
         Box::new(move || {
             let client = client.upgrade().ok_or_else(unavailable)?;
             if let Some(lease) = &client.credential {
                 lease.confirm(&client.verified_account()?)?;
             }
             client.verify_position_mode()?;
-            observe(&client.scope, &assets, |path| client.read_query(get(path)))
+            let mut snap = observe(&client.scope, &assets, &symbol, |path| {
+                client.read_query(get(path))
+            })?;
+            // A flat wallet has no positionRisk row. Prime valuation on the
+            // existing background poll, never on a placement or fill. A public
+            // price cannot attest balances or resolve an account difference.
+            if client.scope.product == Product::Perpetual && snap.mark.is_none() {
+                if let Some((price, at)) = public_mark(&client, &symbol) {
+                    snap.mark = Some(price);
+                    snap.public_mark_ns = Some(at);
+                }
+            }
+            Ok(snap)
         })
     }
 }
+fn parse_mark(body: &Json, symbol: &str, received: i64) -> Option<(Cash, i64)> {
+    let at = body.int_field("time").ok()?.checked_mul(1_000_000)?;
+    let price = decimal(body, "markPrice").ok()?;
+    (body.str_field("symbol").ok()? == symbol && price.is_positive() && at > 0 && at <= received)
+        .then_some((price, at))
+}
+
+fn public_mark(client: &Client, symbol: &str) -> Option<(Cash, i64)> {
+    if client.paused() {
+        return None;
+    }
+    let target = format!(
+        "/fapi/v1/premiumIndex?symbol={}",
+        utf8_percent_encode(symbol, NON_ALPHANUMERIC)
+    );
+    // No API key, signed parameters or order connection on this public GET.
+    let session = client.http.connect().ok()?;
+    if client.paused() {
+        return None;
+    }
+    let response = client
+        .http
+        .send_application(session, Method::GET, &target, &[], &[], None)
+        .ok()?
+        .read()
+        .ok()?;
+    client.rate_response(&response);
+    if response.status != 200 {
+        return None;
+    }
+    parse_mark(&response.body, symbol, jsonutil::now_ns())
+}
+
 fn observe(
     scope: &Scope,
     assets: &BTreeSet<String>,
+    requested: &str,
     mut query: impl FnMut(&'static str) -> Result<Json>,
 ) -> Result<Snapshot> {
     let mut snap = Snapshot::default();
@@ -93,7 +140,10 @@ fn observe(
             {
                 return Err(unavailable());
             }
-            if scope.instruments.iter().any(|v| v.as_str() == symbol) {
+            if symbol == requested && scope.instruments.iter().any(|v| v.as_str() == symbol) {
+                if snap.mark.is_some_and(|p| p != price) {
+                    return Err(unavailable());
+                }
                 snap.mark = Some(price);
             }
         }
@@ -120,4 +170,26 @@ fn observe(
         }
     }
     Ok(snap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_wallet_mark_is_symbol_bound_positive_and_not_future() {
+        let row = Json::object()
+            .set("symbol", Json::str("BTCUSDT"))
+            .set("markPrice", Json::str("103.01"))
+            .set("time", Json::int(10));
+        let parse = |r| parse_mark(r, "BTCUSDT", 10_000_000);
+        assert_eq!(
+            parse(&row),
+            Some((Cash::parse("103.01").unwrap(), 10_000_000))
+        );
+        assert_eq!(parse(&row.clone().set("time", Json::int(11))), None);
+        assert_eq!(parse(&row.clone().set("time", Json::int(i64::MAX))), None);
+        assert_eq!(parse(&row.clone().set("markPrice", Json::str("0"))), None);
+        assert_eq!(parse(&row.set("symbol", Json::str("ETHUSDT"))), None);
+    }
 }

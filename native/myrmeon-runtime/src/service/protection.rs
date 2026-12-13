@@ -43,6 +43,7 @@ struct Watch {
     suspect: Option<(String, u64)>,
     coverage: Json,
     mark: Option<Cash>,
+    public_mark_ns: Option<i64>,
 }
 impl Watch {
     fn spawn(read: Read, interval: i64, ttl: i64) -> Result<Self> {
@@ -71,6 +72,7 @@ impl Watch {
             suspect: None,
             coverage: Json::Null,
             mark: None,
+            public_mark_ns: None,
         })
     }
     fn retry(&mut self, now: i64, reason: &'static str) {
@@ -137,6 +139,7 @@ impl Watch {
                 self.suspect = None;
                 self.outcome = "MATCHED";
                 self.mark = snapshot.mark;
+                self.public_mark_ns = snapshot.public_mark_ns;
                 fence.valid_until = Some(cut.start.saturating_add(self.ttl));
                 fence.proof_generation = Some(cut.generation);
             }

@@ -443,7 +443,15 @@ impl Exposure {
                 let _ = o;
                 let w = watch.ok_or_else(invalid)?;
                 let evidence = w.verified.ok_or_else(invalid)?;
-                let until = evidence.start.saturating_add(w.ttl.min(ttl));
+                // Public quotes may predate the account read. Never reset
+                // their age, even across a wall-clock adjustment.
+                let mut until = evidence.start.saturating_add(w.ttl.min(ttl));
+                if let Some(at) = w.public_mark_ns {
+                    if at > now.wall { return Err(invalid()); }
+                    let expires = at.saturating_add(ttl);
+                    until = until.min(now.start.saturating_add(expires.saturating_sub(now.wall)))
+                        .min(evidence.start.saturating_add(expires.saturating_sub(evidence.wall)));
+                }
                 if evidence.generation != now.generation {
                     return Err(invalid());
                 }

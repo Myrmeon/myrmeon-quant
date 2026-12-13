@@ -182,7 +182,7 @@ mod tests {
             .set("symbol", Json::str("BTCUSDT"))
             .set("markPrice", Json::str("103.01"))
             .set("time", Json::int(10));
-        let parse = |r| parse_mark(r, "BTCUSDT", 10_000_000);
+        let parse = |r: &Json| parse_mark(r, "BTCUSDT", 10_000_000);
         assert_eq!(
             parse(&row),
             Some((Cash::parse("103.01").unwrap(), 10_000_000))

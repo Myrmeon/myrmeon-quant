@@ -399,6 +399,27 @@ struct Exposure {
     flow: Cash,
     perp_deadline: Option<i64>,
 }
+// A later response with the same timestamp cannot move the monotonic
+// deadline past its original service-clock horizon after a wall rollback.
+fn public_mark_deadline(at: i64, ttl: i64, boot: (i64, i64), evidence: Cut, now: Cut) -> Result<i64> {
+    let observed = boot.1.saturating_add(now.start.saturating_sub(boot.0));
+    if at > now.wall || at > observed {
+        return Err(invalid());
+    }
+    let expires = at.checked_add(ttl).ok_or_else(invalid)?;
+    Ok(boot.0.saturating_add(expires.saturating_sub(boot.1))
+        .min(now.start.saturating_add(expires.saturating_sub(now.wall)))
+        .min(evidence.start.saturating_add(expires.saturating_sub(evidence.wall))))
+}
+
+#[test]
+fn same_public_mark_cannot_regain_lifetime_after_clock_rollback() {
+    let cut = |start, wall| Cut { epoch: 1, generation: 1, sequence: 0, start, wall };
+    assert_eq!(public_mark_deadline(100, 10, (0,100), cut(1,101), cut(2,102)).unwrap(), 10);
+    assert_eq!(public_mark_deadline(100, 10, (0,100), cut(11,106), cut(13,108)).unwrap(), 10);
+    assert!(public_mark_deadline(114, 10, (0,100), cut(11,116), cut(13,118)).is_err());
+}
+
 impl Exposure {
     fn book(
         &mut self,
@@ -447,10 +468,9 @@ impl Exposure {
                 // their age, even across a wall-clock adjustment.
                 let mut until = evidence.start.saturating_add(w.ttl.min(ttl));
                 if let Some(at) = w.public_mark_ns {
-                    if at > now.wall { return Err(invalid()); }
-                    let expires = at.saturating_add(ttl);
-                    until = until.min(now.start.saturating_add(expires.saturating_sub(now.wall)))
-                        .min(evidence.start.saturating_add(expires.saturating_sub(evidence.wall)));
+                    until = until.min(public_mark_deadline(
+                        at, ttl, (rt.start_mono, rt.start_wall), evidence, now,
+                    )?);
                 }
                 if evidence.generation != now.generation {
                     return Err(invalid());

@@ -134,6 +134,10 @@ release/runtime/myrmeon_release_fixture.py => scripts/myrmeon_release_fixture.py
 release/templates/paper-install-request.schema.json => interfaces/paper-install-request.schema.json
 release/templates/paper-install-request.example.json => interfaces/paper-install-request.example.json
 mcp/skills/myrmeon-parent/SKILL.md
+mcp/skills/myrmeon-parent/references/prediction.md
+mcp/skills/myrmeon-parent/references/workspace.md
+mcp/skills/myrmeon-parent/templates/reviewer-activation.json
+mcp/skills/myrmeon-parent/templates/reviewer-update.json
 mcp/templates/research-report.md
 desktop/bridge/workbench_bridge.py => desktop/bridge/workbench_bridge.py
 release/runtime/Start-Myrmeon-Desktop.ps1 => scripts/Start-Myrmeon-Desktop.ps1

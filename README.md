@@ -7,7 +7,7 @@
   <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi1.1/Myrmeon-2.1.1-rsi1.1-windows-x86_64.zip">Download Windows x64 · 2.1.1-rsi1.1</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi2/Myrmeon-2.1.1-rsi2-windows-x86_64.zip">Download Windows x64 · 2.1.1-rsi2</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Latest release</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
@@ -73,10 +73,12 @@ Use a fresh ConfigRoot for this edition and a fresh dedicated database for conne
 **Research should build up knowledge, not just a collection of backtest results.**
 
 <p align="center">
-  <img src="assets/02-continuous-improvement.svg" alt="The Parent sets research questions and evaluates findings. After the first round of ongoing research, an independent Reviewer follows the evidence and can flag concerns. Agents reuse shared tools and test changes to their methods." width="100%">
+  <img src="assets/02-continuous-improvement.svg" alt="The Parent sets research questions and evaluates findings. After the first round of ongoing research, an independent Meta-Researcher follows the evidence and can flag concerns. Agents reuse shared tools and test changes to their methods." width="100%">
 </p>
 
-The **Parent** coordinates research and decides what to test next. For ongoing work on hosts that support delegation, the Parent brings in an independent **Reviewer** after the first substantive round. The Reviewer chooses which evidence to read, tracks key decisions and offers feedback when it matters. Research continues without waiting for review.
+The **Parent** coordinates research and loads experiment guides and handoff templates on demand. After the first round of ongoing work, hosts that support delegation can launch an independent **Meta-Researcher**. It chooses what to investigate, traces why decisions changed and offers advice without holding up research.
+
+Before building a tool, agents check relevant platform capabilities and the shared tool index. Existing workspaces can [compare and adopt the new methods](RSI-WORKSPACE.md#independent-observation-and-reuse) while retaining local revisions.
 
 **Context Management** helps agents resume relevant work. **Strategy Operations** guides deployment and strategy management.
 

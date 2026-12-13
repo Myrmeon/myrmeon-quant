@@ -8,7 +8,7 @@
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>AI 原生量化研究与交易平台</p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi1.1/Myrmeon-2.1.1-rsi1.1-windows-x86_64.zip">下载 Windows x64 · 2.1.1-rsi1.1</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi2/Myrmeon-2.1.1-rsi2-windows-x86_64.zip">下载 Windows x64 · 2.1.1-rsi2</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">最新发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#自主交易与资本管理">自主交易</a> ·
@@ -72,10 +72,12 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 **量化研究应该不断积累知识，而不仅仅是积累回测结果。**
 
 <p align="center">
-  <img src="assets/02-continuous-improvement-cn.svg" alt="主代理组织研究并评估结果。持续研究完成首轮实质性分析后，独立观察者按需查阅证据、记录研究轨迹并在必要时提醒主代理。各代理可复用工作区工具并验证方法改进。" width="100%">
+  <img src="assets/02-continuous-improvement-cn.svg" alt="主代理组织研究并评估结果。持续研究完成首轮实质性分析后，元研究员按需查阅证据、记录决策路径并在必要时提醒主代理。各代理可复用工作区工具并验证方法改进。" width="100%">
 </p>
 
-**Parent** 协调研究并决定下一步。对于持续性研究，首轮实质性分析完成后，Parent 会在支持委派的宿主中邀请 **Reviewer** 独立观察。Reviewer 自行决定查阅哪些证据、记录哪些决策，以及何时提出建议。研究可以继续推进，无需等待审查。
+**Parent** 协调研究，按需加载实验指南和协作模板。持续研究完成首轮分析后，支持委派的宿主可启动独立的 **Meta-Researcher（元研究员）**。它自主选择证据，记录研究方向为何改变，并在有帮助时提出建议。研究无需等待回复。
+
+开发新工具前，代理会先查看相关平台能力和共享工具索引。已有工作区可[比较并采用新版方法](RSI-WORKSPACE.md#independent-observation-and-reuse)，保留自定义版本。
 
 **Context Management** 帮助代理恢复相关工作，**Strategy Operations** 指导策略运行与管理。
 

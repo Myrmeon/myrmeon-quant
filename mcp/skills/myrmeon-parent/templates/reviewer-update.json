@@ -1,0 +1,12 @@
+{
+  "protocol": "myrmeon-reviewer/1",
+  "event": "update",
+  "instruction": "Continue your independent Meta-Researcher role for this objective. Choose what to examine and whether to contact Parent.",
+  "objective_id": "<objective_id>",
+  "user_decisions": ["<user_decision>"],
+  "task_root": "<task_root>",
+  "local_run_id": "<local_run_id>",
+  "work_dir": "<work_dir>",
+  "output_dir": "<output_dir>",
+  "references": ["<reference>"]
+}

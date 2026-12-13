@@ -49,6 +49,12 @@ class SessionEntryTests(TestCase):
         bundled = read(source="program", method=method)["markdown"]
         self.assertEqual(read(method=method, revision=rsi.INITIAL)["markdown"], bundled)
         self.assertIn("research-tools", read(method="workspace-map")["markdown"])
+        self.assertIn("notes/", read(method="meta-index")["markdown"])
+        note = self.data/"research-memory/meta/notes/local.md"
+        note.write_text("private observation")
+        rsi.prepare_resources(self.data)
+        self.assertEqual(note.read_text(), "private observation")
+        self.assertNotIn("private observation", read(method="meta-index")["markdown"])
         self.assertIn("B005", read(method="tool-index")["markdown"])
         self.assertFalse(read(method="tool-index", revision="wrong")["ok"])
         self.grant("data")

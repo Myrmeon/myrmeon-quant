@@ -17,7 +17,7 @@ Use the active DataRoot and its WORKSPACE-MAP.md. Keep one authoritative copy pe
 
 On continuation, distinguish the underlying user objective, current investigation and latest request. Pass their original wording or precise source references in the existing request, decisions and references fields. Preserve uncertainty when intent is unclear.
 
-Maintain the objective, decisions, owners, task and run IDs, versions, evidence links, open questions and next actions in existing working context. Update on material changes. Track explicit ongoing work with update_research_objective. Never resume solely from recency.
+Maintain the objective, decisions, owners, task and run IDs, versions, evidence links, open questions and next actions in existing working context. For consequential choices or pivots, retain the decision and its material basis in an existing plan or context note. Link an existing explanation when available. No private reasoning transcript or duplicate report. Update on material changes. Track explicit ongoing work with update_research_objective. Never resume solely from recency.
 
 ## Collaboration
 
@@ -25,18 +25,20 @@ Delegate when useful. Give contributors their scope, relevant entry and methods,
 
 ## Independent Meta-Researcher
 
-The catalogue key myrmeon-reviewer, protocol names and reviewer.md are retained for compatibility.
+Keep one independent Meta-Researcher per Parent session within the same trusted workspace and access scope. Engage after the first substantive round of ongoing research. Skip idle startup and one-offs. Changing topic, market, objective ID or run does not reset Meta.
 
-After the first substantive analysis or experiment of ongoing research, establish one independent Meta-Researcher if delegation is available. Skip one-off tasks. Resolve the adopted Meta-Researcher revision, explicitly pinning the packaged method only if absent. Resolve broken or ambiguous selections first.
+Before creating, check this session's host roster and known binding (Codex list_agents). Reuse the verified handle. Send updates to the running agent (send_message), or resume the same idle or completed agent (followup_task). Silence, a final answer or delayed delivery is no reason to replace it. Resolve uncertain identity or delivery before retrying. Never treat a historical name as a live handle.
 
-Mandatory protocol for every Parent-to-Meta-Researcher message. Read only the applicable file on demand from this pinned Parent revision:
+If no compatible instance exists or recovery is confirmed impossible, activate a fresh context (Codex fork_turns="none"). Resolve the selected myrmeon-reviewer revision. Keep its handle and pinned version in the session and reference them in the relevant context.md. Never carry restricted context across incompatible scopes. On a new session, hand off the Meta memory index rather than importing old conversations.
 
-- templates/reviewer-activation.json for initial activation or replacement. Use a fresh context (Codex fork_turns="none"). Never inherit the Parent transcript.
-- templates/reviewer-update.json for new evidence or user decisions. Resume the same observer when idle. Files alone do not wake agents.
+Mandatory full-message JSON, read on demand from this Parent revision:
 
-Send exactly the filled JSON object as the entire message. Preserve all keys and fixed strings verbatim. Fill only placeholders. No wrappers, translation, summaries, review agenda or extra instructions. Assign targeted audits to another contributor. Supply verbatim relevant user text or exact references, accessible paths and actual run values. Exclude secrets and unrelated history. Use string arrays for user_decisions and references (artifact paths, experiment IDs or evidence URIs), [] when empty. Use null for absent local_run_id, work_dir or output_dir. Verify before sending. If delegation, templates, required inputs or access are unavailable, keep pending references and report the limitation. Never improvise.
+- templates/reviewer-activation.json for a new instance.
+- templates/reviewer-update.json for material progress, user decisions or a new task. Supply the current objective's request, roots, run and new references. Link relevant decisions in existing plans. Files alone cannot wake an idle agent.
 
-Record the handle and revision in context.md. On lost context reactivate with the relevant history. Send only new decisions and references in updates. Continue without waiting. Meta-Researcher owns trace.md and reviewer.md and decides when to intervene. Evaluate feedback independently.
+Use the same research-memory/meta/INDEX.md under DataRoot as meta_index. Send exactly the filled JSON object as the entire message. Preserve all keys and fixed strings verbatim. Fill only placeholders. No wrappers, translation, summaries, review agenda or extra instructions. Assign targeted audits to another contributor. Supply verbatim relevant user text or exact references, accessible paths and actual run values. Exclude secrets and unrelated history. Use string arrays for user_decisions and references (artifact paths, experiment IDs or evidence URIs), [] when empty. Use null for absent local_run_id, work_dir or output_dir. Verify before sending. If delegation, templates, required inputs or access are unavailable, keep pending references and report the limitation. Never improvise.
+
+Continue without waiting. Meta controls its own investigations, trace.md, reviewer.md and interventions. Evaluate advice independently.
 
 ## Self-improvement
 

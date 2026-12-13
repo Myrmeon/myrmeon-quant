@@ -1,12 +1,18 @@
 {
-  "protocol": "myrmeon-reviewer/1",
+  "protocol": "myrmeon-meta/2",
   "event": "update",
-  "instruction": "Continue your independent Meta-Researcher role for this objective. Choose what to examine and whether to contact Parent.",
+  "instruction": "Continue as the same independent Meta-Researcher. Keep your inquiry across tasks as useful. Apply this request and these paths only to the named objective. Decide what to pursue and whether to contact Parent.",
   "objective_id": "<objective_id>",
-  "user_decisions": ["<user_decision>"],
+  "user_decisions": [
+    "<user_decision>"
+  ],
   "task_root": "<task_root>",
   "local_run_id": "<local_run_id>",
   "work_dir": "<work_dir>",
   "output_dir": "<output_dir>",
-  "references": ["<reference>"]
+  "references": [
+    "<reference>"
+  ],
+  "meta_index": "<meta_index>",
+  "original_request": "<original_request>"
 }

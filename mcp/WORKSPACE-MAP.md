@@ -6,7 +6,8 @@ Resolve `<ProgramRoot>` and `<DataRoot>` from get_session_context for this works
 | --- | --- |
 | `<DataRoot>/skills/INDEX.md` | Selected methods and retained revisions under skills/ |
 | `<DataRoot>/research-memory/` | General knowledge, markets/ and strategies/ with supporting artifacts |
-| `<DataRoot>/research-memory/work/<objective_id>/` | Parent context.md, Reviewer trace.md and reviewer.md |
+| `<DataRoot>/research-memory/work/<objective_id>/` | Parent context.md, Meta-Researcher trace.md and reviewer.md |
+| `<DataRoot>/research-memory/meta/INDEX.md` | Independent cross-task research on research methods and decisions, with links to original evidence |
 | `<DataRoot>/research-reports/` | Reports and evidence references |
 | `<DataRoot>/research-tools/INDEX.md` | Shared scripts, libraries, archive and references |
 | `<ProgramRoot>/tools/research/README.md` | Built-in utilities |

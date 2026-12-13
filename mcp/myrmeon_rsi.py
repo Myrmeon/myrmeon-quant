@@ -7,20 +7,22 @@ from pathlib import Path
 
 
 METHODS = ('myrmeon-parent', 'myrmeon-context-management', 'myrmeon-strategy-operations', 'myrmeon-reviewer')
-INITIAL = 'meta-research-2'
+INITIAL = 'meta-continuity-2'
 PROGRAM_ROOT = Path(__file__).resolve().parent.parent
 REVISION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
 MAX_DOCUMENT = 256 * 1024
 
 
-GUIDES = {'workspace-map': ('WORKSPACE-MAP.md', 'WORKSPACE-MAP.md'),
+GUIDES = {'meta-index': ('META-INDEX.md', 'research-memory/meta/INDEX.md'),
+          'workspace-map': ('WORKSPACE-MAP.md', 'WORKSPACE-MAP.md'),
           'tool-index': ('RESEARCH-TOOLS.md', 'research-tools/INDEX.md')}
 
 
 def prepare_resources(data_root: Path):
     """Setup only. Never overwrite adopted documents or follow redirected paths."""
     root = data_root.resolve()
-    for name in ('research-memory', 'research-memory/work', 'research-tools',
+    for name in ('research-memory', 'research-memory/work', 'research-memory/meta',
+                 'research-memory/meta/notes', 'research-tools',
                  'research-tools/scripts', 'research-tools/libraries', 'research-tools/archive'):
         folder = root / name
         if folder.resolve() != folder or folder.is_symlink():

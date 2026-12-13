@@ -22,7 +22,7 @@
 <text x="1230" y="57" fill="#505354" font-size="18" font-weight="600" text-anchor="end">RSI   /   02</text>
 <path fill="none" stroke="#dcdcdc" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M50 88H1230" />
 <text x="50" y="141" fill="#191918" font-size="39" font-weight="700" text-anchor="start">How recursive self-improvement works</text>
-<text x="50" y="180" fill="#505354" font-size="24" font-weight="400" text-anchor="start">You set the goal and limits. For ongoing research, the Parent brings in a Meta-Researcher after the first round.</text>
+<text x="50" y="180" fill="#505354" font-size="24" font-weight="400" text-anchor="start">One Meta-Researcher can follow several tasks. New sessions can pick up earlier questions from notes.</text>
 <rect x="50" y="215" width="450" height="150" rx="16" fill="#191918" stroke="#191918" stroke-width="1.6"/>
 <g transform="translate(75 236) scale(1.45)">
 <path fill="none" stroke="#ff883e" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 2a10 10 0 1 0 .01 0 M16.7 7.3l-3.1 6.3-6.3 3.1 3.1-6.3z" />
@@ -42,15 +42,15 @@
 <path fill="none" stroke="#d65305" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M2 12Q12-4 22 12Q12 28 2 12ZM8.5 12a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0" />
 </g>
 <text x="125" y="563" fill="#191918" font-size="28" font-weight="700" text-anchor="start">Meta-Researcher</text>
-<text x="76" y="606" fill="#505354" font-size="22" font-weight="400" text-anchor="start">Traces why decisions changed and</text>
-<text x="76" y="637" fill="#505354" font-size="22" font-weight="400" text-anchor="start">explores better ways to investigate.</text>
+<text x="76" y="606" fill="#505354" font-size="22" font-weight="400" text-anchor="start">Studies how agents make decisions</text>
+<text x="76" y="637" fill="#505354" font-size="22" font-weight="400" text-anchor="start">and learn across tasks.</text>
 <rect x="780" y="515" width="450" height="150" rx="16" fill="#f8f9f9" stroke="#d7dada" stroke-width="1.6"/>
 <g transform="translate(805 536) scale(1.45)">
 <path fill="none" stroke="#d65305" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M2 7V4h8l3 3h9v13H2ZM2 10h20" />
 </g>
 <text x="855" y="563" fill="#191918" font-size="28" font-weight="700" text-anchor="start">Shared workspace</text>
-<text x="806" y="606" fill="#505354" font-size="22" font-weight="400" text-anchor="start">Agents use the workspace map to find</text>
-<text x="806" y="637" fill="#505354" font-size="22" font-weight="400" text-anchor="start">tools, Skills, reports and past findings.</text>
+<text x="806" y="606" fill="#505354" font-size="22" font-weight="400" text-anchor="start">Tools, reports and Meta notes link</text>
+<text x="806" y="637" fill="#505354" font-size="22" font-weight="400" text-anchor="start">new questions to past evidence.</text>
 <text x="640" y="246" fill="#505354" font-size="20" font-weight="600" text-anchor="middle">Questions</text>
 <path fill="none" stroke="#747777" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M506 262H774" marker-end="url(#tip)"/>
 <path fill="none" stroke="#747777" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M774 316H506" marker-end="url(#tip)"/>
@@ -67,10 +67,10 @@
 <path fill="none" stroke="#747777" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M1005 476V511" marker-end="url(#tip)"/>
 <text x="1005" y="432" fill="#505354" font-size="20" font-weight="600" text-anchor="middle">Save evidence</text>
 <text x="1005" y="457" fill="#505354" font-size="20" font-weight="600" text-anchor="middle">and reuse tools</text>
-<text x="640" y="547" fill="#505354" font-size="20" font-weight="600" text-anchor="middle">Decision history</text>
+<text x="640" y="547" fill="#505354" font-size="20" font-weight="600" text-anchor="middle">Decisions and evidence</text>
 <path fill="none" stroke="#747777" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M506 563H774" marker-end="url(#tip)"/>
 <path fill="none" stroke="#747777" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M774 617H506" marker-end="url(#tip)"/>
-<text x="640" y="647" fill="#505354" font-size="20" font-weight="600" text-anchor="middle">Selected evidence</text>
+<text x="640" y="647" fill="#505354" font-size="20" font-weight="600" text-anchor="middle">Prior inquiries</text>
 <path fill="none" stroke="#dcdcdc" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M50 704H1230" />
 <g transform="translate(51 740) scale(1.45)">
 <path fill="none" stroke="#d65305" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M3 10a9 9 0 0 1 16-4l2 3M21 3v6h-6M21 14a9 9 0 0 1-16 4l-2-3M3 21v-6h6" />

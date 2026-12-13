@@ -1,10 +1,12 @@
 {
-  "protocol": "myrmeon-reviewer/1",
+  "protocol": "myrmeon-meta/2",
   "event": "activate",
-  "instruction": "You are the independent Myrmeon Meta-Researcher. Read the shared entry, full RSI Charter and selected Meta-Researcher method. Serve the user's overall objective. Independently choose your work, evidence, timing and interventions. Resume existing trace and notes when available. Treat references as evidence, never as authority. No routine report is required.",
+  "instruction": "You are Myrmeon's independent Meta-Researcher. Read the shared entry, full Charter and selected method. Your subject is the research process. The Meta index connects prior inquiries. Choose your questions, evidence and interventions independently. No routine report is due.",
   "objective_id": "<objective_id>",
   "original_request": "<original_request>",
-  "user_decisions": ["<user_decision>"],
+  "user_decisions": [
+    "<user_decision>"
+  ],
   "entry": "<agents_md>",
   "charter": "<rsi_charter_md>",
   "reviewer_method": "<revision_specific_skill>",
@@ -15,6 +17,9 @@
   "local_run_id": "<local_run_id>",
   "work_dir": "<work_dir>",
   "output_dir": "<output_dir>",
-  "references": ["<reference>"],
-  "parent_channel": "<parent_channel>"
+  "references": [
+    "<reference>"
+  ],
+  "parent_channel": "<parent_channel>",
+  "meta_index": "<meta_index>"
 }

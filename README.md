@@ -7,7 +7,7 @@
   <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi2/Myrmeon-2.1.1-rsi2-windows-x86_64.zip">Download Windows x64 · 2.1.1-rsi2</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip">Download Windows x64 · 2.1.1-rsi3</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Latest release</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
@@ -77,6 +77,8 @@ Use a fresh ConfigRoot for this edition and a fresh dedicated database for conne
 </p>
 
 The **Parent** coordinates research and loads experiment guides and handoff templates on demand. After the first round of ongoing work, hosts that support delegation can launch an independent **Meta-Researcher**. It chooses what to investigate, traces why decisions changed and offers advice without holding up research.
+
+Within a session, the Parent reuses the same Meta-Researcher across tasks when the host and access scope allow. In a new session, an independent agent can follow [local research notes](RSI-WORKSPACE.md#independent-observation-and-reuse) to resume an open question without loading an entire conversation.
 
 Before building a tool, agents check relevant platform capabilities and the shared tool index. Existing workspaces can [compare and adopt the new methods](RSI-WORKSPACE.md#independent-observation-and-reuse) while retaining local revisions.
 

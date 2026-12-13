@@ -8,7 +8,7 @@
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>AI 原生量化研究与交易平台</p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi2/Myrmeon-2.1.1-rsi2-windows-x86_64.zip">下载 Windows x64 · 2.1.1-rsi2</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip">下载 Windows x64 · 2.1.1-rsi3</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">最新发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#自主交易与资本管理">自主交易</a> ·
@@ -76,6 +76,8 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 </p>
 
 **Parent** 协调研究，按需加载实验指南和协作模板。持续研究完成首轮分析后，支持委派的宿主可启动独立的 **Meta-Researcher（元研究员）**。它自主选择证据，记录研究方向为何改变，并在有帮助时提出建议。研究无需等待回复。
+
+同一会话切换任务时，只要宿主和权限范围允许，主代理会复用同一位元研究员。新会话可以通过[本地元研究笔记](RSI-WORKSPACE.md#independent-observation-and-reuse)继续探索此前的问题，无需加载完整对话。
 
 开发新工具前，代理会先查看相关平台能力和共享工具索引。已有工作区可[比较并采用新版方法](RSI-WORKSPACE.md#independent-observation-and-reuse)，保留自定义版本。
 

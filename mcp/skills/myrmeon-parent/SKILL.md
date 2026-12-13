@@ -44,7 +44,13 @@ When the research informs an operating decision, use Strategy Operations to iden
 
 Use known host delivery and access behavior; resolve uncertainty before relying on inheritance or file access. Recheck when the host, delegation mode or relevant access changes. Arrange delivery of the common entry and required method content when inheritance is not assured; an inaccessible path alone is insufficient. Let the delegate retrieve further relevant material. A delegated task does not acquire the Parent role merely because Parent text is present; assign coordination explicitly when needed.
 
-**3.4** Ask for the contribution, its supporting artifacts and unresolved limitations. Ask for a next step when a decision remains to be resolved. Reuse a sufficient existing output. When repeated work is discovered, determine whether it adds new evidence or reflects a coordination or retrieval problem. Capture that distinction in the existing task outcome or research note. Use current assignments and relevant linked outcomes to investigate overlaps, expanding to older work when the issue warrants it.
+**3.4** For assigned research contributors, excluding the independent Reviewer, ask for the contribution, its supporting artifacts and unresolved limitations. Ask for a next step when a decision remains to be resolved. Reuse a sufficient existing output. When repeated work is discovered, determine whether it adds new evidence or reflects a coordination or retrieval problem. Capture that distinction in the existing task outcome or research note. Use current assignments and relevant linked outcomes to investigate overlaps, expanding to older work when the issue warrants it.
+
+### Independent observation
+
+For an ongoing research objective, after its first substantive analysis or experiment establish one independent Reviewer when the host permits delegation. Skip this for launch, simple queries and one-off execution. Resolve myrmeon-reviewer from the adopted catalogue, or explicitly pin its packaged method for this task if no entry exists. Resolve ambiguous or broken selections before delegation. Give a fresh context the shared entry, full Charter and Reviewer method, original request and objective ID, relevant user updates and constraints, ProgramRoot, DataRoot, TaskRoot, WORKSPACE-MAP.md location, a neutral description of current work, relevant artifact and experiment references and a channel back to Parent. Omit the parent transcript, unrelated history and suggested findings.
+
+Keep the handle and selected revision in the existing objective context. Send new references to that same observer as work develops, resuming it when idle. Files alone do not wake agents. If the handle expires, reconnect a fresh observer to its retained notes. If delegation is unavailable, preserve the references and state the limitation. Continue without waiting for routine replies. Decide independently how to act on material observations. Parent owns context.md and ordinary outputs. Reviewer owns trace.md and reviewer.md. No duplicate summaries are required.
 
 ## 4. Evaluate evidence and choose a conclusion
 
@@ -79,6 +85,8 @@ Use known host delivery and access behavior; resolve uncertainty before relying 
 **6.1** Integrate the useful contributions into the authored analysis required by `AGENTS.md`. Identify who will complete the objective-level report. Reuse adequate delegated analysis and linked evidence rather than rewriting it mechanically. One report may cover several experiments and contributions; a separately completed research objective may have its own report. Include negative findings, competing explanations and unresolved limitations.
 
 **6.2** Add the concise memory entry with the finding, relevant conditions and report link. Keep earlier evidence and distinguish revised conclusions. Preserve enough current state for unfinished work: active tasks or lanes, the versions in use, pending observations, outstanding responsibility and the next action. Research completion or a method revision does not itself stop a lane or activate a strategy version. Distinguish native execution and data collection from continued agent reasoning, polling and notifications. Describe the follow-up actually arranged; continued agent work requires an active host or configured scheduler.
+
+At closeout consider whether an implementation deserves reuse independently of review. Consult research-tools/INDEX.md when relevant. Retain an original, share a checked numbered script, improve a library or method, propose integration, or keep nothing extra as appropriate.
 
 ## Prediction studies
 

@@ -37,6 +37,49 @@ class SessionEntryTests(TestCase):
         validate(server.SCHEMAS["get_session_context"], args)
         return server.dispatch_tool("get_session_context", args).structured_content
 
+    def test_optional_reviewer_and_navigation(self):
+        rsi.prepare_resources(self.data)
+        info = self.session()
+        method = "myrmeon-reviewer"
+        self.assertEqual(info["effective_methods"][method], rsi.INITIAL)
+        self.assertEqual(set(info["documents"]), {"agents", "charter", "parent"})
+        def read(**args):
+            validate(server.SCHEMAS["read_research_method"], args)
+            return server.dispatch_tool("read_research_method", args).structured_content
+        bundled = read(source="program", method=method)["markdown"]
+        self.assertEqual(read(method=method, revision=rsi.INITIAL)["markdown"], bundled)
+        self.assertIn("research-tools", read(method="workspace-map")["markdown"])
+        self.assertIn("B005", read(method="tool-index")["markdown"])
+        self.assertFalse(read(method="tool-index", revision="wrong")["ok"])
+        self.grant("data")
+        with self.assertRaises(PolicyError):
+            read(method="workspace-map")
+
+    def test_existing_workspace_and_reviewer_rollback(self):
+        catalogue = self.data/"skills/INDEX.md"
+        original = catalogue.read_bytes()
+        legacy = b"".join(x for x in original.splitlines(True) if b"myrmeon-reviewer" not in x)
+        catalogue.write_bytes(legacy)
+        rsi.stage_candidates(self.data)
+        local = catalogue.parent/"myrmeon-reviewer/candidates"/rsi.INITIAL/"SKILL.md"
+        self.assertTrue(local.is_file())
+        local.write_text("edited")
+        with self.assertRaises(FileExistsError):
+            rsi.stage_candidates(self.data)
+        self.assertEqual(local.read_text(), "edited")
+        rsi.prepare_resources(self.data)
+        index = self.data/"research-tools/INDEX.md"
+        index.write_bytes(b"local tools")
+        rsi.prepare_resources(self.data)
+        self.assertEqual(index.read_bytes(), b"local tools")
+        self.assertFalse(rsi.initialize(self.data))
+        self.assertEqual(catalogue.read_bytes(), legacy)
+        self.assertNotIn("myrmeon-reviewer", self.session()["effective_methods"])
+        catalogue.write_bytes(original)
+        self.assertIn("myrmeon-reviewer", self.session()["effective_methods"])
+        catalogue.write_bytes(legacy)
+        self.assertTrue(self.session()["parent_ready"])
+
     def test_first_entry_and_offline_no_control(self):
         with patch.object(self.api, "_trusted_status", side_effect=AssertionError):
             info = self.session(known_context=None)

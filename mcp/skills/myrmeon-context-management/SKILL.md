@@ -68,3 +68,7 @@ When an operating decision matters for future work, retain its basis, the action
 ## Prediction studies
 
 When retaining prediction studies, store run ID, source commitment, experiment ID, evidence type, exclusion set and prospective or retrospective status. Keep failed cases and distinguish proxy observations from native executions.
+
+## Selective recovery
+
+Use DataRoot/WORKSPACE-MAP.md to locate resources as needed. For the objective at hand recover relevant context and evidence. Consult prior traces, tools or historical findings selectively. Treat past observations as conditional. Parent maintains working context and the independent Reviewer maintains its own trace and notes. Avoid duplicate summaries and startup inventories.

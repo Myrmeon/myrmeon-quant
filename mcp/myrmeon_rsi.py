@@ -6,11 +6,53 @@ import tempfile
 from pathlib import Path
 
 
-METHODS = ('myrmeon-parent', 'myrmeon-context-management', 'myrmeon-strategy-operations')
-INITIAL = '2.1.0-r7'
+METHODS = ('myrmeon-parent', 'myrmeon-context-management', 'myrmeon-strategy-operations', 'myrmeon-reviewer')
+INITIAL = 'rsi-review-1'
 PROGRAM_ROOT = Path(__file__).resolve().parent.parent
 REVISION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
 MAX_DOCUMENT = 256 * 1024
+
+
+GUIDES = {'workspace-map': ('WORKSPACE-MAP.md', 'WORKSPACE-MAP.md'),
+          'tool-index': ('RESEARCH-TOOLS.md', 'research-tools/INDEX.md')}
+
+
+def prepare_resources(data_root: Path):
+    """Setup only. Never overwrite adopted documents or follow redirected paths."""
+    root = data_root.resolve()
+    for name in ('research-memory', 'research-memory/work', 'research-tools',
+                 'research-tools/scripts', 'research-tools/libraries', 'research-tools/archive'):
+        folder = root / name
+        if folder.resolve() != folder or folder.is_symlink():
+            raise ValueError('Redirected workspace directory')
+        folder.mkdir(exist_ok=True, parents=True)
+    for template, dest in GUIDES.values():
+        target = root / dest
+        if target.is_symlink() or target.resolve() != target:
+            raise ValueError('Redirected workspace document')
+        if not target.exists():
+            content = Path(__file__).with_name(template).read_bytes()
+            try:
+                with target.open('xb') as out:
+                    out.write(content)
+            except FileExistsError:
+                pass
+
+
+def stage_candidates(data_root: Path):
+    """Prepare optional review methods without selecting or updating a revision."""
+    root = data_root.resolve(strict=True)
+    for name in ("myrmeon-parent", "myrmeon-context-management", "myrmeon-reviewer"):
+        target = root / "skills" / name / "candidates" / INITIAL
+        if target.resolve() != target or target.is_symlink():
+            raise ValueError("Redirected candidate path")
+        if target.exists():
+            raise FileExistsError(f"Preserve or move the existing candidate first: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            staged = Path(tmp) / name
+            shutil.copytree(Path(__file__).parent / "skills" / name, staged)
+            staged.rename(target)
 
 
 def initialize(data_root: Path) -> bool:
@@ -40,7 +82,10 @@ def initialize(data_root: Path) -> bool:
 def read_document(data_root: Path, method: str | None = None, revision: str | None = None,
                   source: str = 'workspace') -> dict:
     """Read an adopted catalogue, retained revision, or explicitly selected program document."""
-    if source == 'program':
+    if source == 'workspace' and method in GUIDES and revision is None:
+        root = data_root.resolve(strict=True)
+        relative = Path(GUIDES[method][1])
+    elif source == 'program':
         if revision is not None or (method is not None and method not in (*METHODS, "charter")):
             raise ValueError('Specify a packaged method without a retained revision, or omit it for AGENTS.md.')
         root = PROGRAM_ROOT
@@ -75,4 +120,13 @@ def read_document(data_root: Path, method: str | None = None, revision: str | No
 
 
 if __name__ == '__main__':
-    initialize(Path(sys.argv[1]))
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("data_root", type=Path)
+    parser.add_argument("--stage", action="store_true", help="Stage optional candidate methods without adoption")
+    args = parser.parse_args()
+    prepare_resources(args.data_root)
+    if args.stage:
+        stage_candidates(args.data_root)
+    else:
+        initialize(args.data_root)

@@ -20,6 +20,9 @@ assets/04-system-architecture-cn.svg
 assets/05-local-performance.svg
 assets/05-local-performance-cn.svg
 mcp/myrmeon_rsi.py
+mcp/WORKSPACE-MAP.md
+mcp/RESEARCH-TOOLS.md
+mcp/skills/myrmeon-reviewer/SKILL.md
 mcp/myrmeon_mcp_session.py
 docs/agent-operations.md
 mcp/skills/myrmeon-context-management/SKILL.md

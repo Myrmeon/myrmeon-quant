@@ -488,7 +488,7 @@ SCHEMAS["read_research_method"] = {
 }
 DESCRIPTIONS["read_research_method"] = (
     "Read the external adopted research method catalogue, or one explicit retained method revision. "
-    "Use method and revision together for workspace selections. With source=program, omit method "
+    "Use method and revision together for workspace selections. For workspace-map or tool-index use method alone. With source=program, omit method "
     "for AGENTS.md, use charter for the complete RSI Charter or name a packaged method. Requires the research grant."
 )
 TOOL_SCOPES["read_research_method"] = ("research",)

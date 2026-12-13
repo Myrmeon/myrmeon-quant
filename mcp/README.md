@@ -170,3 +170,7 @@ Only research-authorized clients receive methods and objective metadata. A princ
 Send `{"known_context":"<previous digest>"}` only while the actual texts remain loaded. Empty documents with a matching digest mean reuse. Reconnect after an upgrade. Never assume context survived a new thread. To fetch the complete Charter separately use `read_research_method {"source":"program","method":"charter"}`.
 
 Use `update_research_objective {"action":"activate","objective_id":"study-1","title":"Check book coverage","task_ids":[],"expected_revision":0}` only for explicit ongoing work. Supply the actual objective_revision. Use the same ID and the returned revision to update, pause, complete or cancel. Refresh after a conflict. The pointer cannot authorize financial operations. [Workspace contract](../RSI-WORKSPACE.md#lightweight-entry-and-continuity)
+
+### On-demand workspace navigation
+
+With research access use `read_research_method` with `{"method":"workspace-map"}` or `{"method":"tool-index"}`. For independent observation read the selected revision, for example `{"method":"myrmeon-reviewer","revision":"rsi-review-1"}`. Use the actual catalogue revision. When no Reviewer has been adopted, explicitly select `{"source":"program","method":"myrmeon-reviewer"}`. Pass the method to the delegated observer. None of these reads is required for idle startup. The host supplies collaboration and permitted file access. See [adoption and rollback](../RSI-WORKSPACE.md#independent-observation-and-reuse).

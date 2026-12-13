@@ -355,7 +355,7 @@ impl EconomicCore {
             | CapitalManagementInstalled => true,
         };
         if let Some(records)=self.risk_records.as_mut(){
-            if matches!(event.event_type,FillApplied|RecoveryObserved|CapitalManagementInstalled|ReconciliationInstalled|ConflictObserved){
+            if event.changes_valuation() {
                 records.pnl_cut=event.sequence;
             }
         }

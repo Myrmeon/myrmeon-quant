@@ -474,6 +474,38 @@ fn native_order_transaction_and_verified_trade_time_survive_replay_without_reboo
 }
 
 #[test]
+fn verified_timestamp_is_durable_without_advancing_the_loss_cut() {
+    let mut f = spot_core();
+    let a = strategy("s1");
+    f.core.allocate(&a, &asset("USDT"), c("200")).unwrap();
+    let opening = f.core.to_state_json();
+    f.core.change_risk("loss/account", 0, "operator", "test", None, Json::object(),
+        &f.logical, &f.mono).unwrap();
+    let p = make_proposal(&f, &a, 1, Side::Buy, "100", "1", Product::Spot, "BTCUSDT");
+    let order = f.core.admit(&p, &f.logical, &f.mono, None).unwrap().order_refs[0].clone();
+    let mut fill = fill_report(&f, &order, VenueReportKind::Filled, "1", "100", "0.1", "time-8", "BTCUSDT");
+    fill.provenance = "binance:spot-full:order-transact-time".into();
+    fill.time.ticks_ns = 950;
+    f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+    let cut = f.core.pnl_cut();
+    let evidence = f.core.evidence_sequence();
+    assert!(cut > 0);
+    fill.provenance = "binance:myTrades:trade-time".into();
+    fill.time.ticks_ns = 946;
+    f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+    assert_eq!(f.core.pnl_cut(), cut);
+    assert!(f.core.evidence_sequence() > evidence);
+    let rows = f.core.drain_events();
+    assert_eq!(rows.iter().filter(|e| e.changes_valuation()).count(), 1);
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&rows).unwrap();
+    assert_eq!(replay.pnl_cut(), cut);
+    assert_eq!(replay.semantic_digest(), f.core.semantic_digest());
+    assert_eq!(replay.order(&order.logical_order_id).unwrap().fills[0].trade_occurrence_ns, Some(946));
+    assert_eq!(replay.ledger().strategy(&a).unwrap().fees_paid, c("0.1"));
+}
+
+#[test]
 fn exact_cost_survives_partial_reductions_both_directions_reordering_and_arithmetic_failure() {
     use myrmeon_core::ids::InstrumentId;
     use myrmeon_core::perp::{PerpLedger, PerpMarginParams};

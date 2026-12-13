@@ -988,7 +988,7 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
             use myrmeon_core::event::DomainEventType::*;
             let mut changed = None;
             let mut full = false;
-            for e in rows {
+            for e in rows.iter().filter(|e| e.changes_valuation()) {
                 match e.event_type {
                     FillApplied => {
                         let o = e
@@ -1088,18 +1088,7 @@ pub(in crate::service) fn price(rt: &mut Runtime, id: &InstrumentId) {
     }
 }
 pub(in crate::service) fn financial(rt: &mut Runtime, rows: &[DomainEvent]) {
-    if rt.protection.limits.active()
-        && rows.iter().any(|e| {
-            matches!(
-                e.event_type,
-                myrmeon_core::event::DomainEventType::FillApplied
-                    | myrmeon_core::event::DomainEventType::CapitalManagementInstalled
-                    | myrmeon_core::event::DomainEventType::RecoveryObserved
-                    | myrmeon_core::event::DomainEventType::ReconciliationInstalled
-                    | myrmeon_core::event::DomainEventType::ConflictObserved
-            )
-        })
-    {
+    if rt.protection.limits.active() && rows.iter().any(DomainEvent::changes_valuation) {
         run(rt, Refresh::Events(rows), false);
     }
 }

@@ -1022,6 +1022,18 @@ pub struct DomainEvent {
 }
 
 impl DomainEvent {
+    /// Supplemental time for an already verified fill changes neither inventory
+    /// nor cash. Keep the event for audit, reconciliation and replay, without
+    /// opening another valuation cut for that same economic fill.
+    pub fn changes_valuation(&self) -> bool {
+        use DomainEventType::*;
+        match self.event_type {
+            RecoveryObserved => self.payload.str_field("disposition") != Ok("FILL_TIME_EVIDENCE"),
+            FillApplied | CapitalManagementInstalled | ReconciliationInstalled | ConflictObserved => true,
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         domain_id: RiskDomainId,

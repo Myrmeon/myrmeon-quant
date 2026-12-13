@@ -7,7 +7,7 @@
   <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1/Myrmeon-2.1.1-windows-x86_64.zip">Download Windows x64 · 2.1.1</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi1/Myrmeon-2.1.1-rsi1-windows-x86_64.zip">Download Windows x64 · 2.1.1 RSI 1</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Latest release</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
@@ -73,10 +73,12 @@ Use a fresh ConfigRoot for this edition and a fresh dedicated database for conne
 **Research should build up knowledge, not just a collection of backtest results.**
 
 <p align="center">
-  <img src="assets/02-continuous-improvement.svg" alt="Three ways to improve: persistent research memory, versioned agent skills, and online learning within strategy models." width="100%">
+  <img src="assets/02-continuous-improvement.svg" alt="The Parent sets research questions and evaluates findings. After the first round of ongoing research, an independent Reviewer follows the evidence and can flag concerns. Agents reuse shared tools and test changes to their methods." width="100%">
 </p>
 
-The bundled **Parent**, **Context Management**, and **Strategy Operations** Skills give agents a starting point for organizing research, retaining context, and managing strategies. They are designed to evolve rather than enforce a fixed workflow.
+The **Parent** coordinates research and decides what to test next. For ongoing work on hosts that support delegation, the Parent brings in an independent **Reviewer** after the first substantive round. The Reviewer chooses which evidence to read, tracks key decisions and offers feedback when it matters. Research continues without waiting for review.
+
+**Context Management** helps agents resume relevant work. **Strategy Operations** guides deployment and strategy management.
 
 The current RSI framework gives agents a starting point for improving their research methods: they can use experimental feedback to revise their Skills, compare approaches, and retain earlier versions. Supported strategy models can learn incrementally from new market observations while they run.
 

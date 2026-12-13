@@ -8,7 +8,7 @@
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>AI 原生量化研究与交易平台</p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1/Myrmeon-2.1.1-windows-x86_64.zip">下载 Windows x64 · 2.1.1</a></strong> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi1/Myrmeon-2.1.1-rsi1-windows-x86_64.zip">下载 Windows x64 · 2.1.1 RSI 1</a></strong> ·
     <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">最新发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#自主交易与资本管理">自主交易</a> ·
@@ -72,10 +72,12 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 **量化研究应该不断积累知识，而不仅仅是积累回测结果。**
 
 <p align="center">
-  <img src="assets/02-continuous-improvement-cn.svg" alt="三个层面的持续改进：积累研究知识、演进研究方法与 Skills，以及策略模型的在线学习。" width="100%">
+  <img src="assets/02-continuous-improvement-cn.svg" alt="主代理组织研究并评估结果。持续研究完成首轮实质性分析后，独立观察者按需查阅证据、记录研究轨迹并在必要时提醒主代理。各代理可复用工作区工具并验证方法改进。" width="100%">
 </p>
 
-随包提供 **Parent、Context Management 和 Strategy Operations** 三种初始 Skills，帮助 Agent 协调研究、管理上下文及运营策略。它们是研究方法的起点，而不是固定流程。
+**Parent** 协调研究并决定下一步。对于持续性研究，首轮实质性分析完成后，Parent 会在支持委派的宿主中邀请 **Reviewer** 独立观察。Reviewer 自行决定查阅哪些证据、记录哪些决策，以及何时提出建议。研究可以继续推进，无需等待审查。
+
+**Context Management** 帮助代理恢复相关工作，**Strategy Operations** 指导策略运行与管理。
 
 现有的 RSI 框架为研究方法的持续改进提供了一个起点：Agent 可以根据实验反馈调整 Skills、比较不同方法，并保留过去的版本。受支持的策略模型也可以在运行过程中，根据新的市场观测进行增量学习。
 

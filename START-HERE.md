@@ -1,4 +1,6 @@
-# Start here with Myrmeon 2.1.0
+# Start here with Myrmeon
+
+Use the Windows x64 ZIP and its matching SHA-256 from the [latest release](https://github.com/Myrmeon/myrmeon-quant/releases/latest). Follow the instructions in that ZIP for your installed version. GitHub shows the last change to each file in the repository listing. The release tag and the package manifest identify the build.
 
 Already installed? Say **Myrmeon** in your connected Agent. Ask separately to open the desktop, inspect data or resume a study. [Agent entry](AGENTS.md)
 

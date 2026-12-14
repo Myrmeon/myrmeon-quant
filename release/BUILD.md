@@ -54,7 +54,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_release.ps1 `
   -DesktopExe desktop\src-tauri\target\release\app.exe
 ```
 
-Do not pass `-Version`: the version comes from the build record (`candidate_version`, 2.1.1).
+Omit `-Version` to use `candidate_version` from the native build record.
+Use one product version for the Git tag `v<version>`, Windows ZIP `Myrmeon-<version>-windows-x86_64.zip` and corresponding `.zip.sha256`. Keep method revisions and historical performance measurements separately identified.
 The command stages the allowlisted runtime files (`release/runtime-files.txt`), package
 documentation, config templates, SQL schema and SBOM into `mcp/build/package`, verifies the
 8 native binaries against the build record, ships `LICENSE` and `THIRD-PARTY-NOTICES.md`,

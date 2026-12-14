@@ -1,4 +1,4 @@
-# Myrmeon 2.1.1 RSI 3 for Windows x64
+# Myrmeon 2.1.1-rsi3 for Windows x64
 
 **[Download Windows x64](https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip)** · [SHA-256](https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip.sha256) · [Install](https://github.com/Myrmeon/myrmeon-quant/blob/v2.1.1-rsi3/INSTALL.md)
 

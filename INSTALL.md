@@ -39,11 +39,11 @@ Get-CimInstance Win32_OperatingSystem | Select-Object BuildNumber, OSArchitectur
 Get-PSDrive -PSProvider FileSystem
 
 $myrHome = Join-Path $env:LOCALAPPDATA 'Myrmeon'
-$myrProgram = Join-Path $myrHome 'installation/2.1.1'
 $myrConfig = Join-Path $myrHome 'config'
 $myrData = Join-Path $myrHome 'data'
 $myrVenv = Join-Path $myrHome 'python312'
 $myrZip = (Get-Item -LiteralPath (Read-Host 'Full path to the downloaded Myrmeon ZIP')).FullName
+$myrProgram = Join-Path (Join-Path $myrHome 'installation') ([IO.Path]::GetFileNameWithoutExtension($myrZip))
 Get-FileHash -LiteralPath $myrZip -Algorithm SHA256
 ```
 
@@ -52,6 +52,13 @@ Compare that hash with the checksum for the same ZIP on [GitHub Releases](https:
 ```powershell
 if (Test-Path -LiteralPath $myrProgram) { throw 'Choose a new program directory' }
 Expand-Archive -LiteralPath $myrZip -DestinationPath $myrProgram
+if (-not (Test-Path -LiteralPath "$myrProgram/RELEASE-MANIFEST.json")) {
+    $roots = @(Get-ChildItem -Directory -LiteralPath $myrProgram | Where-Object {
+        Test-Path -LiteralPath (Join-Path $_.FullName 'RELEASE-MANIFEST.json') -PathType Leaf
+    })
+    if ($roots.Count -ne 1) { throw 'Expected one Myrmeon package root' }
+    $myrProgram = $roots[0].FullName
+}
 if (Test-Path -LiteralPath "$myrProgram/SHA256SUMS") {
     foreach ($line in Get-Content -LiteralPath "$myrProgram/SHA256SUMS") {
         $expected, $relative = $line -split '  ', 2

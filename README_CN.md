@@ -8,8 +8,8 @@
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>AI 原生量化研究与交易平台</p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip">下载 Windows x64 · 2.1.1-rsi3</a></strong> ·
-    <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">最新发行说明</a> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">下载 Windows x64</a></strong> ·
+    <a href="RELEASE-NOTES.md">发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#自主交易与资本管理">自主交易</a> ·
     <a href="#系统架构">系统架构</a> ·

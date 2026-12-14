@@ -7,8 +7,8 @@
   <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip">Download Windows x64 · 2.1.1-rsi3</a></strong> ·
-    <a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Latest release</a> ·
+    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Download Windows x64</a></strong> ·
+    <a href="RELEASE-NOTES.md">Release notes</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
     <a href="#architecture">Architecture</a> ·

@@ -1,4 +1,4 @@
-# Myrmeon 2.1.0 capability manual
+# Myrmeon capability manual
 
 Use [Start here](START-HERE.md) and [Install](INSTALL.md) for first deployment, [AGENTS.md](AGENTS.md) for workflows and [Release notes](RELEASE-NOTES.md) for this package's evidence and limits.
 

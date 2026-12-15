@@ -1,5 +1,9 @@
 # Strategy composition and learning
 
+An optional `first_match` list gives group priority after confirmation and limits the plan to a single attempt per session. See [interval series](../interval-series.md).
+
+The optional [interval research graph](../interval.md) supports fixed-time, multi-source replay and read-only shadow decisions. Look for the separate interval capability before use. With the matching development binaries, use run_interval_backtest on registered sources and read_interval_result for evidence. Only an explicit execution block creates a simulated account in that tool. A separate [loopback Paper harness](../interval.md#controlled-paper) exercises one fixed-share FAK attempt with a pinned Service, two Readers, a Worker, a local venue and a Journal. It has no MCP deployment entry.
+
 Use `list_components` and `get_strategy_language` with `research`. Exact capability, ports, units, algorithms, backend and state versions are in the installed registry. Use `compose_strategy` with `research` plus `data`, passing a strategy ID/version, exact execution scope, all source bindings, triggers, program and a new or saved component plan. A research strategy can have no components, or combine several markets and components. A financially executable action targets the one declared instrument. [Capabilities](../../CAPABILITIES.md) · [Schemas](../command-reference.md)
 
 ## Registered components in the CPU distribution

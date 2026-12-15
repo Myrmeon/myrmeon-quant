@@ -1,0 +1,204 @@
+{
+  "action": "interval_portfolio",
+  "schema": "interval-portfolio/1",
+  "account": "sample",
+  "venue": "demo",
+  "condition": "binary",
+  "outcomes": [
+    "yes",
+    "no"
+  ],
+  "payout": "1",
+  "capital": "10",
+  "max_loss": "10",
+  "fee_model": "prediction-taker/1",
+  "fee_bps": 0,
+  "tick": "0.01",
+  "minimum": "1",
+  "close_ns": 500000000,
+  "through_ns": 500000000,
+  "strategies": [
+    {
+      "id": "pair",
+      "priority": 1,
+      "max_unhedged": "5",
+      "entry": {
+        "tif": "FOK",
+        "sizing": "ORDER",
+        "delay_ns": 10000000,
+        "deadline_ns": 200000000,
+        "plan": {
+          "schema": "myrmeon-interval/1",
+          "session": "pair-demo",
+          "clock": {
+            "start_ns": 100000000,
+            "end_ns": 500000000,
+            "period_ns": 100000000,
+            "phase_ns": 0,
+            "visibility": "lt",
+            "late_budget_ns": 100000000
+          },
+          "sources": {
+            "yes": {
+              "binding": "demo/PREDICTION_CLAIM/yes/BOOK",
+              "unit": "pUSD",
+              "axis": "event",
+              "role": "target",
+              "max_age_ns": 800000000,
+              "retention_ns": 2000000000,
+              "capacity": 32,
+              "late_ns": 0,
+              "skew_ns": 0
+            }
+          },
+          "nodes": [
+            {
+              "id": "ask",
+              "op": "asof",
+              "input": "yes",
+              "bound": "lt"
+            },
+            {
+              "id": "cap",
+              "op": "const",
+              "value": "0.48",
+              "unit": "pUSD"
+            },
+            {
+              "id": "ok",
+              "op": "ge",
+              "args": [
+                "cap",
+                "ask"
+              ]
+            }
+          ],
+          "outputs": [
+            "ask",
+            "cap",
+            "ok"
+          ],
+          "actions": [
+            {
+              "group": "open",
+              "target": "yes",
+              "condition": "ok",
+              "limit": "cap",
+              "confirm": 1,
+              "cooldown_ns": 0,
+              "attempts": 1,
+              "shares": "10"
+            }
+          ]
+        }
+      },
+      "hedge": {
+        "tif": "FOK",
+        "sizing": "MATCH_FIRST",
+        "delay_ns": 10000000,
+        "deadline_ns": 200000000,
+        "plan": {
+          "schema": "myrmeon-interval/1",
+          "session": "pair-demo",
+          "clock": {
+            "start_ns": 100000000,
+            "end_ns": 500000000,
+            "period_ns": 100000000,
+            "phase_ns": 0,
+            "visibility": "lt",
+            "late_budget_ns": 100000000
+          },
+          "sources": {
+            "no": {
+              "binding": "demo/PREDICTION_CLAIM/no/BOOK",
+              "unit": "pUSD",
+              "axis": "event",
+              "role": "target",
+              "max_age_ns": 800000000,
+              "retention_ns": 2000000000,
+              "capacity": 32,
+              "late_ns": 0,
+              "skew_ns": 0
+            }
+          },
+          "nodes": [
+            {
+              "id": "ask",
+              "op": "asof",
+              "input": "no",
+              "bound": "lt"
+            },
+            {
+              "id": "cap",
+              "op": "const",
+              "value": "0.48",
+              "unit": "pUSD"
+            },
+            {
+              "id": "ok",
+              "op": "ge",
+              "args": [
+                "cap",
+                "ask"
+              ]
+            }
+          ],
+          "outputs": [
+            "ask",
+            "cap",
+            "ok"
+          ],
+          "actions": [
+            {
+              "group": "open",
+              "target": "no",
+              "condition": "ok",
+              "limit": "cap",
+              "confirm": 1,
+              "cooldown_ns": 0,
+              "attempts": 1,
+              "shares": "10"
+            }
+          ]
+        }
+      },
+      "pair_cap": "0.96"
+    }
+  ],
+  "tape": [
+    {
+      "event": {
+        "id": "no-1",
+        "seq": 1,
+        "source": "no",
+        "occurred_at_ns": 1,
+        "received_at_ns": 1,
+        "available_at_ns": 1,
+        "value": "0.48"
+      },
+      "asks": [
+        [
+          "0.48",
+          "10"
+        ]
+      ]
+    },
+    {
+      "event": {
+        "id": "yes-1",
+        "seq": 1,
+        "source": "yes",
+        "occurred_at_ns": 1,
+        "received_at_ns": 1,
+        "available_at_ns": 1,
+        "value": "0.48"
+      },
+      "asks": [
+        [
+          "0.48",
+          "10"
+        ]
+      ]
+    }
+  ]
+}

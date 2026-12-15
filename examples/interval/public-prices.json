@@ -1,0 +1,149 @@
+{
+  "schema": "interval-series/1",
+  "mode": "SHADOW",
+  "calendar": {
+    "schema": "interval-rollover/1",
+    "duration_ns": 300000000000,
+    "preload_ns": 300000000000,
+    "family": "btc-updown-5m-",
+    "outcomes": {
+      "y": "Up"
+    },
+    "references": {
+      "last": "public-1",
+      "mid": "public-1",
+      "micro": "public-1",
+      "agg": "public-1",
+      "bbo": "public-1"
+    },
+    "template": {
+      "schema": "myrmeon-interval/1",
+      "session": "sample",
+      "clock": {
+        "start_ns": 4000000000,
+        "end_ns": 5000000000,
+        "period_ns": 100000000,
+        "phase_ns": 0,
+        "visibility": "lt",
+        "late_budget_ns": 100000000
+      },
+      "sources": {
+        "y": {
+          "binding": "market/ask",
+          "unit": "pUSD",
+          "axis": "event",
+          "role": "target",
+          "max_age_ns": 2000000000,
+          "retention_ns": 5000000000,
+          "late_ns": 3000000000,
+          "capacity": 50000,
+          "skew_ns": 100000000
+        },
+        "last": {
+          "binding": "binance-spot/SPOT/BTCUSDT/INDIVIDUAL_TRADE",
+          "unit": "USDT",
+          "axis": "event",
+          "role": "read_only",
+          "max_age_ns": 2000000000,
+          "retention_ns": 5000000000,
+          "late_ns": 3000000000,
+          "capacity": 50000,
+          "skew_ns": 100000000
+        },
+        "mid": {
+          "binding": "binance-spot/SPOT/BTCUSDT/QUOTE_LOCAL/MID",
+          "unit": "USDT",
+          "axis": "available",
+          "role": "read_only",
+          "max_age_ns": 2000000000,
+          "retention_ns": 5000000000,
+          "late_ns": 3000000000,
+          "capacity": 50000,
+          "skew_ns": 100000000
+        },
+        "micro": {
+          "binding": "binance-spot/SPOT/BTCUSDT/QUOTE_LOCAL/MICROPRICE",
+          "unit": "USDT",
+          "axis": "available",
+          "role": "read_only",
+          "max_age_ns": 2000000000,
+          "retention_ns": 5000000000,
+          "late_ns": 3000000000,
+          "capacity": 50000,
+          "skew_ns": 100000000
+        },
+        "agg": {
+          "binding": "binance-usdm/PERP/BTCUSDT/TRADE",
+          "unit": "USDT",
+          "axis": "event",
+          "role": "read_only",
+          "max_age_ns": 2000000000,
+          "retention_ns": 5000000000,
+          "late_ns": 3000000000,
+          "capacity": 50000,
+          "skew_ns": 100000000
+        },
+        "bbo": {
+          "binding": "binance-usdm/PERP/BTCUSDT/QUOTE/MID",
+          "unit": "USDT",
+          "axis": "event",
+          "role": "read_only",
+          "max_age_ns": 2000000000,
+          "retention_ns": 5000000000,
+          "late_ns": 3000000000,
+          "capacity": 50000,
+          "skew_ns": 100000000
+        }
+      },
+      "nodes": [
+        {
+          "id": "y",
+          "op": "asof",
+          "args": [],
+          "input": "y",
+          "bound": "lt"
+        },
+        {
+          "id": "last",
+          "op": "asof",
+          "input": "last",
+          "bound": "lt"
+        },
+        {
+          "id": "mid",
+          "op": "asof",
+          "input": "mid",
+          "bound": "lt"
+        },
+        {
+          "id": "micro",
+          "op": "asof",
+          "input": "micro",
+          "bound": "lt"
+        },
+        {
+          "id": "agg",
+          "op": "asof",
+          "input": "agg",
+          "bound": "lt"
+        },
+        {
+          "id": "bbo",
+          "op": "asof",
+          "input": "bbo",
+          "bound": "lt"
+        }
+      ],
+      "outputs": [
+        "y",
+        "last",
+        "mid",
+        "micro",
+        "agg",
+        "bbo"
+      ],
+      "actions": []
+    }
+  },
+  "spot_routes": "first_arrival"
+}

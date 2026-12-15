@@ -20,7 +20,7 @@ impl BinanceTransport {
         let client = Arc::downgrade(&self.client);
         let assets = crate::account_watch::account_assets(cfg);
         let symbol = cfg.instrument.clone();
-        Box::new(move || {
+        Box::new(move |_| {
             let client = client.upgrade().ok_or_else(unavailable)?;
             if let Some(lease) = &client.credential {
                 lease.confirm(&client.verified_account()?)?;

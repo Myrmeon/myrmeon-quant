@@ -1289,6 +1289,16 @@ impl MultiDomain {
             .and_then(|entry| entry.get(strategy))
     }
 
+    /// Extend only the owner bound to the confirmed pair.
+    pub fn extend_controlled_pair(&mut self,domain:&RiskDomainId,strategy:&StrategyId, pair:&crate::core::IntervalPair)->Result<()> {
+        if !self.core(domain).is_some_and(|c|c.registered_for(strategy,pair)){
+            return Err(EconError::Unsupported("unconfirmed rolling extension"));
+        }
+        let a=self.authorizations.get_mut(domain).and_then(|rows|rows.get_mut(strategy))
+            .filter(|a|!a.instruments.is_empty()).ok_or(EconError::Unsupported("missing scoped rolling authorization"))?;
+        a.instruments.extend(pair.instruments.iter().cloned());
+        Ok(())
+    }
     /// Strategies explicitly authorized to trade in one domain.
     pub fn authorized_strategies(&self, domain: &RiskDomainId) -> Vec<StrategyId> {
         self.authorizations

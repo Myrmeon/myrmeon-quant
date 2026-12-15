@@ -572,6 +572,15 @@ impl StrategyManifest {
     }
 
     /// Strict install validation against this engine build.
+    /// A simulated projection cannot establish Worker or Service execution authority,
+    /// even when an operator supplies a matching digest and deadline.
+    pub fn check_service_eligibility(&self) -> Result<()> {
+        if self.authorized_capabilities.iter().any(|c| c == crate::native_order::NativeOrder::PREDICTION_REPLAY) {
+            return Err(EconError::Unsupported("prediction immediate projection is Backtest-only"));
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<()> {
         if self.schema_version == COMPONENT_MANIFEST_SCHEMA {
             return self.verify_component_plan();
@@ -699,7 +708,7 @@ impl StrategyManifest {
         }
         for capability in &self.authorized_capabilities {
             match capability.as_str() {
-                crate::native_order::NativeOrder::CAPABILITY | "PREDICTION_BUDGET_BUY" | "PREDICTION_IOC" | "SPOT_IOC" | "PERP_IOC" | "READ_MARKET" | "READ_ACCOUNT_VIEW" => {}
+                crate::native_order::NativeOrder::CAPABILITY | crate::native_order::NativeOrder::PREDICTION_REPLAY | "PREDICTION_BUDGET_BUY" | "PREDICTION_IOC" | "SPOT_IOC" | "PERP_IOC" | "READ_MARKET" | "READ_ACCOUNT_VIEW" => {}
                 Self::MANAGED_ORDERED_CANDLE if self.native_program_digest.is_some()
                     && plan.instances.iter().any(Self::is_ordered_cpu_candle) => {}
                 other => {
@@ -716,6 +725,14 @@ impl StrategyManifest {
             }
         }
         let native_capability = self.authorized_capabilities.iter().any(|cap| cap == crate::native_order::NativeOrder::CAPABILITY);
+        if self.authorized_capabilities.iter().any(|c| c == crate::native_order::NativeOrder::PREDICTION_REPLAY) {
+            if native_capability || self.mode_compat != ["BACKTEST"] || self.product_compat != [Product::PredictionClaim]
+                || self.native_program_digest.is_none() || self.order_deadline_ns.is_none()
+            {
+                return Err(EconError::InvalidInput("prediction immediate replay requires an exclusive Backtest manifest, pinned program and deadline".into()));
+            }
+            return Ok(());
+        }
         if native_capability != self.native_program_digest.is_some()
             || native_capability && (self.order_deadline_ns.is_none()
                 || self.mode_compat.is_empty()
@@ -2114,3 +2131,6 @@ mod tests {
         assert!(program.verify(&manifest()).is_err());
     }
 }
+
+#[cfg(feature = "interval")]
+pub mod interval;

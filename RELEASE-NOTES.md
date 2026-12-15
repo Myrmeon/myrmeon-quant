@@ -1,4 +1,15 @@
-# Myrmeon 2.1.1-rsi3 for Windows x64
+# Myrmeon 2.2.0 for Windows x64
+
+- Choose trade prices, best quotes or derived prices from Binance, OKX and Bybit public feeds. Compare source age, timing and gaps.
+- Run a strategy on a fixed clock in Replay or Shadow. Compare simulated delays, fees and slippage using the same signal.
+- Follow a Polymarket series across markets in Shadow or Paper. Rolling execution requires separate authorization for the series, outcomes, time range and budget.
+- Optionally restart failed components. A replacement Worker can rejoin an eligible running Service for future windows after account and order checks.
+
+Download **Myrmeon-2.2.0-windows-x86_64.zip** and verify it against the attached SHA-256 file. See [Installation and upgrades](https://github.com/Myrmeon/myrmeon-quant/blob/v2.2.0/INSTALL.md) and [Continuous markets](https://github.com/Myrmeon/myrmeon-quant/blob/v2.2.0/docs/interval-series.md).
+
+Automatic restart is off by default. Recovery was tested with a simulated venue and isolated accounts. Real-money execution was not tested.
+
+## Myrmeon 2.1.1-rsi3 for Windows x64
 
 **[Download Windows x64](https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip)** · [SHA-256](https://github.com/Myrmeon/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip.sha256) · [Install](https://github.com/Myrmeon/myrmeon-quant/blob/v2.1.1-rsi3/INSTALL.md)
 

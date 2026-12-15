@@ -80,7 +80,26 @@ CAPITAL_ACTIONS = {"risk_select":"RISK_SELECT", "risk_status":"RISK_STATUS", "ca
                    "capital_set_profit_policy": "SET_PROFIT_POLICY",
                    "capital_settle_profit": "SETTLE_PROFIT", "capital_activate_contract": "ACTIVATE_CONTRACT",
                    "capital_preflight_contract": "PREFLIGHT", "capital_status": "STATUS"}
+INTERVAL_EXECUTION = {
+    "target": ID, "base": ID, "quote": ID, "fee_bps": {**INT, "maximum": 10000},
+    "send_delay_ns": INT, "fill_visibility_ns": INT, "deadline_ns": POSITIVE_INT,
+    "time_in_force": {"enum": ["FAK", "FOK"]},
+    **{key: {"type": "string", "pattern": "^[0-9]{1,18}(?:[.][0-9]{1,8})?$"}
+       for key in ("capital", "tick", "step", "min_qty", "min_notional", "max_order_notional")},
+}
+
 SCHEMAS = {
+    "run_interval_series": schema({"spec":OBJ, "seconds":{"type":"integer","minimum":1,"maximum":86400},
+        "command_id":ID}, ("spec","seconds","command_id")),
+    "read_interval_series": schema({"run_id":DIGEST}, ("run_id",)),
+    "run_interval_portfolio": schema({"spec": OBJ}, ("spec",)),
+    "run_interval_backtest": schema({"plan_id": DIGEST, "datasets": array(schema(
+        {"dataset_id": ID, "alias": ID, "sha256": DIGEST, "delta_dataset_id": ID, "delta_sha256": DIGEST}, ("dataset_id", "alias")), 1),
+        "execution": schema({**INTERVAL_EXECUTION, "max_position_notional": INTERVAL_EXECUTION["capital"],
+            "max_account_position_notional": INTERVAL_EXECUTION["capital"],
+            "confirmed_position_basis": {"enum": ["SPOT_REFERENCE", "OUTCOME_FIFO_PUSD"]}}, INTERVAL_EXECUTION)}, ("plan_id", "datasets")),
+    "read_interval_result": schema({"run_id": DIGEST, "section": {"enum": ["trace", "receipts", "orders", "fills", "events"]},
+        "offset": INT, "limit": LIMIT}, ("run_id", "section")),
     "discover_polymarket_markets": schema({"cursor": {"type":"string"}, "limit": LIMIT, "closed": {"type":"boolean"},
                                           "query": {"type":"string", "minLength":1, "maxLength":200}}),
     "read_polymarket_book": schema({"market_id": ID, "outcome": {"type":"string","minLength":1}}, ("market_id","outcome")),
@@ -113,13 +132,13 @@ SCHEMAS = {
     "capital_preflight_contract": schema(CAPITAL_PREFLIGHT, (*CAPITAL_COMMAND, *CAPITAL_CONTRACT_IDENTITY, "kind", "strategy_request")),
     "capital_activate_contract": capital_activation("CONTINUOUS"),
     "get_strategy_language": schema({}),
-    "compose_strategy": schema({
+    "compose_strategy": {"type": "object", "oneOf": [schema({"interval": OBJ}, ("interval",)), schema({
         "strategy_id": ID, "strategy_version": ID, "execution_scope": schema({"venue": ID, "product": {"enum": ["SPOT", "PERP", "PREDICTION_CLAIM"]}, "instrument": ID}, ("venue", "product", "instrument")),
         "source_bindings": array(OBJ, 1), "component_plan": OBJ, "plan_id": DIGEST, "program": OBJ,
-        "decision_triggers": array(ID, 1), "order_deadline_ns": {"type":"integer","minimum":1,"maximum":2**63-1},
+        "decision_triggers": array(ID, 1), "prediction_immediate_replay": {"type": "boolean"}, "order_deadline_ns": {"type":"integer","minimum":1,"maximum":2**63-1},
         "resource_limits": schema({**{k: {"type":"integer","minimum":1,"maximum":2**63-1} for k in ("max_state_bytes","max_memory_bytes","max_event_work")},
                                    "max_actions":{"type":"integer","minimum":1,"maximum":16}}),
-    }, ("strategy_id", "strategy_version", "execution_scope", "source_bindings", "program", "decision_triggers")),
+    }, ("strategy_id", "strategy_version", "execution_scope", "source_bindings", "program", "decision_triggers"))]},
     "get_component_plan": schema({"plan_id": DIGEST}, ("plan_id",)),
     "get_paper_strategy": schema({"strategy_id": ID, "strategy_version": ID, "section": {"type":"string","enum": VIEWS}, "offset": INT, "limit": LIMIT}, ("strategy_id", "section")),
     "request_paper_activation": schema({"task_id":{"type":"string","pattern":"^task-[0-9a-f]{24}$"},
@@ -132,6 +151,9 @@ SCHEMAS = {
     "read_backtest_result": schema({"task_id": {"type":"string","pattern":"task-[0-9a-f]{24}"}, "field": ID, "offset": INT, "limit": {"type":"integer","minimum":1,"maximum":98304}}, ("task_id",)),
 }
 SCOPES = {
+    "run_interval_series": ("research","data"), "read_interval_series": ("research","data"),
+    "run_interval_portfolio": ("research", "data"),
+    "run_interval_backtest": ("research", "data"), "read_interval_result": ("research", "data"),
     "discover_polymarket_markets": ("data",), "read_polymarket_book": ("data",), "read_polymarket_trades": ("data",),
     "list_datasets": ("data",), "get_dataset_quality": ("data",), "read_market_history": ("data",), "get_market_snapshot": ("data",),
     "list_market_captures": ("data",), "read_market_capture": ("data",), "read_recent_market": ("data",),
@@ -145,6 +167,11 @@ SCOPES = {
     "list_backtest_versions": ("research", "data"), "list_backtest_runs": ("research", "data"), "prepare_backtest_data": ("data",),
 }
 DESCRIPTIONS = {
+    "run_interval_series": "[ANALYSIS] Start a public interval-series/1 SHADOW or isolated simulated PAPER run on request. Use a unique command_id per experiment. Reuse it unchanged for retries. Optional book_sources selects stream_only, freshest or snapshot_only per venue. No venue orders. See docs/interval-series.md.",
+    "read_interval_series": "[ANALYSIS] Read status, observed coverage and cost comparison for your interval series run.",
+    "run_interval_backtest": "[BACKTEST] Replay a saved interval plan on registered datasets. Map each source name via alias. Optional execution simulates share FAK/FOK or prediction total_pusd FAK/FOK buys in one virtual account. No live orders. Requires interval-enabled binaries. The isolated Paper process check in docs/interval.md is CLI-only and cannot be started by this tool.",
+    "run_interval_portfolio": "[BACKTEST] Simulate a shared binary-outcome portfolio on an inline interval-portfolio/1 snapshot tape (examples/interval/portfolio.json). Returns a summary and run_id. Caller-provided simulation evidence only. No account or venue access.",
+    "read_interval_result": "[BACKTEST] Read verified pages of decisions, risk receipts, simulated orders, fills or portfolio events for this principal's interval run.",
     "discover_polymarket_markets": "Browse or search public Polymarket markets and outcome assets. Use query for a market or event name, and keep the same filters when following next_cursor.",
     "read_polymarket_book": "Read the public order book for an exact Gamma market and outcome, including the source identity and receive time.",
     "read_polymarket_trades": "Read a Data API v2 page of reported historical trades for one condition. The origin identifies when the page became observable.",
@@ -168,7 +195,7 @@ DESCRIPTIONS = {
     "capital_preflight_contract": "Check a composed strategy, exact market and existing allocation for a continuous or single execution under capital_use. Returns the exact arguments for activation or submission. Preflight consumes no principal.",
     "capital_activate_contract": "Activate a preflighted continuous contract using its exact arguments and stable command ID under capital_use. Inspect worker and order status separately.",
     "get_strategy_language": "Learn the rule IR, manifest composition, configurable windows, source bindings, restoration and reviewed native component extension workflow.",
-    "compose_strategy": "Build and validate a versioned native strategy from typed bindings, rules, optional order deadline and an inline or saved plan. An empty instance array runs zero indicators. Valid plans are saved by digest for reuse.",
+    "compose_strategy": "For read-only interval plans pass only interval (see get_strategy_language). Otherwise build and validate a versioned native strategy from typed bindings, rules, optional order deadline and an inline or saved plan. An empty instance array runs zero indicators. Valid plans are saved by digest for reuse.",
     "get_component_plan": "Retrieve your validated, immutable reusable calculation plan by its SHA-256 identifier.",
     "get_paper_strategy": "Read native strategy assets, positions, orders, fills, fees, risk, performance, exceptions or decision traces. Performance reports gross_realized_pnl, realized_fees, funding_cashflow and net_realized_pnl in quote_asset. fees_paid_by_asset includes open inventory. Read unavailable_reasons when a net amount is null. Orders and fills page by row. Decisions accept a byte cursor.",
     "request_paper_activation": "Activate a previously installed Paper task after the actual Worker is ready. The existing external install approval, exact artifact, expected generation and command identity are checked by the native service.",
@@ -225,7 +252,7 @@ LANGUAGE = {
     "decision_triggers": "List channel kinds, such as BOOK_SNAPSHOT or BOOK_DELTA, from the bound sources. A trigger determines when the program evaluates. RAW_FIELD operands select data by alias and field.",
     "rolling_components": "Use rolling@1 with one declared SOURCE_FIELD port plus window_ns (EVENT or AVAILABLE time) or window_events. COUNT uses visible source observations after the aggressor filter. Combine named rolling outputs with CALC and AND/OR. Use list_components for operations, resource limits and source fields. Time-based outputs advance at subsequent evaluation times even on another source's trigger.",
     "prediction_budget": "BUY_FAK_BUDGET(total_pusd, price_offset_bps) explicitly caps quote spend including fees. For 5% of available cash use CALC MUL(CASH_FREE, CONST 0.05), not CONST 5 (fixed pUSD) or TARGET_POSITION_IOC (shares). Replay rounds the total down to micro-pUSD. A declared min_notional applies to funded principal, min_qty at the limit; qty_step and max_qty are unsupported for budget Replay. On improved prices a larger number of outcome shares may be filled. Requires a funded prediction-claim manifest.",
-    "native_execution": "PLACE_NATIVE requires an order_deadline_ns, a native adapter and independent strategy execution authorization. The deadline governs dispatch. An accepted resting or conditional order remains at the venue. Backtest and simulated Paper have no native order model. Use state or an occurrence-specific condition to avoid submitting a new order at each trigger.",
+    "native_execution": "PLACE_NATIVE requires an order_deadline_ns, a native adapter and independent strategy execution authorization. The deadline governs dispatch. An accepted resting or conditional order remains at the venue. For prediction Backtest, opt into prediction_immediate_replay during composition for a separate BACKTEST-only FAK/FOK projection. Include an explicit price_tick on the research target. Use total_pusd on buys and quantity on sells. No resting-order simulation. Use state or an occurrence-specific condition to avoid submitting a new order at each trigger.",
     "native_order_eligibility": {
         "binance-spot": {
             "order_types": ["LIMIT", "LIMIT_MAKER", "MARKET", "STOP_LOSS", "STOP_LOSS_LIMIT", "TAKE_PROFIT", "TAKE_PROFIT_LIMIT", "OCO", "OTO", "OTOCO"],
@@ -560,7 +587,164 @@ class Product:
                       extra={"control_reply": reply})
         return result
 
+    def interval(self, plan=None):
+        binary = self.bridge.components_bin.with_name("interval" + self.bridge.components_bin.suffix)
+        if plan is None and not binary.is_file():
+            return {"available": False, "requires": "interval example with feature interval"}
+        mode = "catalog" if plan is None else "compile"
+        content = None if plan is None else canonical_json(plan)
+        if content and len(content.encode("utf-8")) > 1_000_000:
+            raise BridgeError("INTERVAL_SIZE", "Interval plan exceeds 1000000 bytes")
+        result = self.bridge.run_json(binary, [mode], content,
+                                      label="interval " + mode)["json"]
+        if result.get("schema") != "myrmeon-interval/1" or result.get("send") is not False:
+            raise BridgeError("INTERVAL_SCHEMA", "Unexpected interval binary")
+        return result
+
+    def _interval_run(self, args, ledger):
+        saved = self.call("get_component_plan", {"plan_id": args["plan_id"]}, ledger)
+        plan = saved.get("interval")
+        if not plan:
+            raise BridgeError("INTERVAL_PLAN_REQUIRED", args["plan_id"])
+        selected = {v["alias"]: v for v in args["datasets"]}
+        if len(selected) != len(args["datasets"]) or selected.keys() != plan["sources"].keys():
+            raise BridgeError("INTERVAL_BINDING", "Supply exactly one dataset per plan source")
+        feeds, inputs = {}, {}
+        def resolve(dataset_id, expected):
+            item = self._find("datasets", dataset_id)
+            path, digest = self._snapshot(item)
+            if expected is not None and expected != digest:
+                raise BridgeError("DATASET_SEAL_MISMATCH", item["id"])
+            quality = self._archive(item, path)
+            if quality.get("integrity", "COMPLETE") != "COMPLETE" or quality.get("complete") is False:
+                raise BridgeError("DATA_QUALITY_NOT_ACCEPTED", item["id"])
+            info = {"dataset_id": item["id"], "sha256": digest,
+                             "archive": quality.get("integrity", quality.get("status"))}
+            feed = {"feed": {**item["feed"], "binding": item["binding"], "path": str(path)},
+                            **{k: item[k] for k in ("expected_interval_ns", "archive_visibility_delay_ns") if k in item}}
+            return feed, info
+
+        for alias, choice in selected.items():
+            feeds[alias], inputs[alias] = resolve(choice["dataset_id"], choice.get("sha256"))
+            if "delta_dataset_id" in choice:
+                feeds[alias]["delta"], inputs[alias]["delta"] = resolve(choice["delta_dataset_id"], choice.get("delta_sha256"))
+            elif "delta_sha256" in choice:
+                raise BridgeError("INTERVAL_BINDING", "delta_sha256 needs a delta dataset")
+        request = {"feeds": feeds, "plan": plan}
+        if "execution" in args:
+            request["execution"] = args["execution"]
+        binary = sha256_file(self.bridge.replay_bin)
+        result = self._native("interval", request)
+        if result.get("schema") != "myrmeon-interval-replay/1" or sha256_file(self.bridge.replay_bin) != binary:
+            raise BridgeError("INTERVAL_IDENTITY", "Unexpected replay output or changed binary")
+        result.update(inputs=inputs, plan_id=args["plan_id"], replay_sha256=binary)
+        text = canonical_json(result)
+        run_id = sha256_text(text)
+        atomic_write_text(self.state/"interval-runs"/(run_id+".json"), text)
+        sim = result.get("simulation", {})
+        return {"run_id": run_id, "plan_id": args["plan_id"], "datasets": inputs, "ticks": result["ticks"],
+                "quality": result["quality"], "mode": "SIMULATION" if sim else "SIGNALS_ONLY",
+                "execution": result.get("execution"), "receipts": len(result["receipts"]),
+                "orders": len(sim.get("orders", [])), "summary": sim.get("summary"), "fees": sim.get("fees"),
+                "ledger": sim.get("ledger"), "replay_sha256": binary}
+
+    def _interval_portfolio(self, args):
+        spec = args["spec"]
+        if (spec.get("schema") != "interval-portfolio/1"
+                or spec.get("action", "interval_portfolio") != "interval_portfolio"):
+            raise BridgeError("INTERVAL_SCHEMA", "Expected an inline interval-portfolio/1 simulation")
+        spec = {**spec, "action": "interval_portfolio"}
+        if len(canonical_json(spec).encode("utf-8")) > 2_000_000:
+            raise BridgeError("INTERVAL_CAPACITY", "Inline portfolio exceeds 2,000,000 bytes")
+        binary = sha256_file(self.bridge.replay_bin)
+        result = self._native("interval_portfolio", spec)
+        if (result.get("schema") != "interval-portfolio-result/1"
+                or result.get("simulation_only") is not True or not isinstance(result.get("events"), list)
+                or sha256_file(self.bridge.replay_bin) != binary):
+            raise BridgeError("INTERVAL_IDENTITY", "Unexpected portfolio output or changed binary")
+        result.update(replay_sha256=binary, evidence="CALLER_SUPPLIED_SIMULATION", request=spec)
+        text = canonical_json(result)
+        identity = sha256_text(text)
+        atomic_write_text(self.state/"interval-runs"/(identity+".json"), text)
+        return {**{k: v for k, v in result.items() if k not in ("events", "request")},
+                "run_id": identity, "event_count": len(result["events"])}
+
+    def _interval_page(self, args):
+        identity = args["run_id"]
+        if not re.fullmatch("[a-f0-9]{64}", identity):
+            raise BridgeError("INTERVAL_IDENTITY", "Expected SHA-256")
+        try:
+            text = (self.state/"interval-runs"/(identity+".json")).read_text(encoding="utf-8")
+        except OSError as error:
+            raise BridgeError("INTERVAL_RUN_NOT_FOUND", identity) from error
+        if sha256_text(text) != identity:
+            raise BridgeError("INTERVAL_RESULT_CHANGED", identity)
+        doc = json.loads(text)
+        section = args["section"]
+        portfolio = doc.get("schema") == "interval-portfolio-result/1"
+        if portfolio != (section == "events"):
+            raise BridgeError("INTERVAL_SECTION", "Use events only for portfolio runs")
+        rows = (doc if section in ("receipts", "trace", "events") else doc.get("simulation", {})).get(section)
+        if rows is None:
+            raise BridgeError("SIGNALS_ONLY", "This run did not simulate orders")
+        start = args.get("offset", 0)
+        end = start + args.get("limit", 10)
+        return {"run_id": identity, "section": section, "total": len(rows), "rows": rows[start:end],
+                "next_offset": end if end < len(rows) else None}
+
+    def _public_series(self, args):
+        import subprocess
+        import sys
+        owner = sha256_text(self.principal)
+        root = self.state / "public-series" / owner
+        if "command_id" in args:
+            spec = args["spec"]
+            seconds = args["seconds"]
+            if (spec.get("schema") != "interval-series/1" or spec.get("mode") not in ("SHADOW", "PAPER")
+                    or type(seconds) is not int or not 1 <= seconds <= 86400
+                    or any(k in spec for k in ("series_authority", "venue", "token", "credentials", "execution_authorizations"))):
+                raise BridgeError("INTERVAL_SCOPE", "Only public SHADOW or simulated PAPER")
+            body = canonical_json(args)
+            if len(body.encode()) > 1000000:
+                raise BridgeError("INTERVAL_SIZE", "Series request exceeds 1000000 bytes")
+            identity = sha256_text(args["command_id"])
+            folder = root / identity
+            binary = self.bridge.components_bin.with_name("myrmeon-strategy-worker" + self.bridge.components_bin.suffix)
+            helper = Path(__file__).resolve().parents[1]/"tools"/"research"/"interval_summary.py"
+            if not binary.is_file() or not helper.is_file():
+                raise BridgeError("INTERVAL_UNAVAILABLE", "Missing interval runner or summary utility")
+            try:
+                folder.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                if not (folder/"request.json").is_file() or (folder/"request.json").read_text(encoding="utf-8") != body:
+                    raise BridgeError("INTERVAL_CONFLICT", "Command ID already reserved or payload changed")
+            else:
+                atomic_write_text(folder/"request.json", body)
+                atomic_write_text(folder/"spec.json", canonical_json(spec))
+                with (folder/"runner.log").open("wb") as log:
+                    subprocess.Popen([sys.executable, "-I", str(helper), "--run-public", str(binary.resolve()),
+                                      str(folder.resolve()), str(seconds)], stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=log, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        else:
+            identity=args["run_id"]
+            if not re.fullmatch("[a-f0-9]{64}",identity):
+                raise BridgeError("INTERVAL_IDENTITY","Expected SHA-256")
+            folder=root/identity
+        if not (folder/"request.json").is_file():
+            raise BridgeError("INTERVAL_RUN_NOT_FOUND",identity)
+        result=folder/"result.json"
+        return {"run_id":identity,"directory":str(folder), **(json.loads(result.read_text(encoding="utf-8"))
+                if result.is_file() else {"status":"PENDING_OR_INTERRUPTED"})}
+
     def call(self, name, args, ledger):
+        if name in ("run_interval_series","read_interval_series"):
+            return self._public_series(args)
+        if name == "run_interval_portfolio":
+            return self._interval_portfolio(args)
+        if name == "run_interval_backtest":
+            return self._interval_run(args, ledger)
+        if name == "read_interval_result":
+            return self._interval_page(args)
         for module in (experiments, segments, studies):
             if name in module.SCHEMAS:
                 return module.call(self, name, args, ledger)
@@ -572,7 +756,8 @@ class Product:
             cat=self._catalog()
             return {"datasets":[{"dataset_id":i["id"],"label":i.get("label",i["id"]),"binding":i["binding"],"format":i["feed"]["format"],"provenance":i["feed"]["provenance"],"availability":self._source_status(i)} for i in cat["datasets"]],
                     "targets":[{"target_id":t["id"],"execution_scope":t["execution_scope"],"mode":"BACKTEST","base":t["base"],
-                                "quote":t["quote"],"default_capital":t["allocation"]["amount"],"capital_cap":t["allocation"]["amount"]} for t in cat["targets"]]}
+                                "quote":t["quote"],"default_capital":t["allocation"]["amount"],"capital_cap":t["allocation"]["amount"],
+                                **{k:t[k] for k in ("price_tick","min_qty","min_notional") if k in t}} for t in cat["targets"]]}
         if name=="list_backtest_versions":
             versions=[]
             for ref,(request,provenance,digest) in self._backtest_artifacts(ledger).items():
@@ -608,7 +793,7 @@ class Product:
         if name=="read_market_history":
             return self._history(args)
         if name=="get_strategy_language":
-            return LANGUAGE
+            return {**LANGUAGE, "interval": self.interval()}
         if name=="get_market_snapshot":
             return self._view({"section":"market",**args})
         if name=="get_paper_strategy" and args["section"]=="decisions":
@@ -654,12 +839,24 @@ class Product:
                 raise BridgeError("VERSION_QUERY_FAILED",reply.get("reason","service unavailable"))
             return reply
         if name=="get_component_plan":
+            saved = self.state / "interval-plans" / (args["plan_id"]+".json")
+            if saved.is_file():
+                plan = json.loads(saved.read_text(encoding="utf-8"))
+                result = self.interval(plan)
+                if result["plan_id"] != args["plan_id"]:
+                    raise BridgeError("PLAN_DIGEST", "Interval plan changed")
+                return {"interval": plan, **result}
             path=self.state/"plans"/(args["plan_id"]+".json")
             try:
                 return {"plan_id":args["plan_id"],"component_plan":json.loads(path.read_text(encoding="utf-8"))}
             except FileNotFoundError as error:
                 raise BridgeError("PLAN_NOT_FOUND",args["plan_id"]) from error
         if name=="compose_strategy":
+            if "interval" in args:
+                plan = args["interval"]
+                result = self.interval(plan)
+                atomic_write_text(self.state/"interval-plans"/(result["plan_id"]+".json"), canonical_json(plan))
+                return {"ok": True, **result}
             if ("plan_id" in args)==("component_plan" in args):
                 raise BridgeError("INVALID_PLAN_SELECTION","Supply one component_plan or plan_id")
             if "plan_id" in args:
@@ -745,11 +942,17 @@ class Product:
         if request.get("execution_scope")!=target["execution_scope"] or "BACKTEST" not in manifest.get("mode_compat",[]):
             raise BridgeError("RESEARCH_TARGET_MISMATCH",args["target_id"])
         if target["execution_scope"].get("product") == "PREDICTION_CLAIM":
-            actions = {rule["action"]["kind"] for rule in request.get("program", {}).get("rules", [])}
-            if "PLACE_NATIVE" in actions:
-                raise BridgeError("REPLAY_ORDER_UNSUPPORTED", "Prediction Replay accepts IOC or BUY_FAK_BUDGET, not PLACE_NATIVE")
-            if "BUY_FAK_BUDGET" in actions and any(k in target for k in ("qty_step", "max_qty")):
-                raise BridgeError("REPLAY_BUDGET_FILTER_UNSUPPORTED", "BUY_FAK_BUDGET cannot apply qty_step or max_qty")
+            actions = [r["action"] for r in request.get("program", {}).get("rules", [])]
+            native = [a for a in actions if a["kind"] == "PLACE_NATIVE"]
+            if native:
+                if (manifest.get("mode_compat") != ["BACKTEST"]
+                        or "PREDICTION_IMMEDIATE_REPLAY" not in manifest.get("authorized_capabilities", [])
+                        or any(a.get("native_order", {}).get("order_type") not in ("FAK", "FOK") for a in native)):
+                    raise BridgeError("REPLAY_ORDER_UNSUPPORTED", "Compose an explicit prediction_immediate_replay FAK/FOK plan")
+                if not target.get("price_tick"):
+                    raise BridgeError("REPLAY_TICK_REQUIRED", "Set price_tick on the prediction replay target")
+            if any(a["kind"] == "BUY_FAK_BUDGET" or "total_pusd" in a for a in actions) and any(k in target for k in ("qty_step", "max_qty")):
+                raise BridgeError("REPLAY_BUDGET_FILTER_UNSUPPORTED", "Budget buys cannot apply qty_step or max_qty")
         bindings=manifest["source_bindings"]
         provided = args.get("datasets", [])
         selections = {item["alias"]: item for item in provided}

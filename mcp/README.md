@@ -1,5 +1,7 @@
 # Myrmeon local MCP product
 
+Use the CLI for public Shadow, local series Paper and bounded authority previews. Interval backtest tools never start a trading lane. See [interval series](../docs/interval-series.md).
+
 Begin with [installation](../INSTALL.md), the [capability manual](../CAPABILITIES.md) and the [agent guide](../AGENTS.md) to find tools, run a backtest, interpret results or look up a Paper strategy.
 
 An MCP host can discover markets, compose a strategy, run historical research, manage approved Paper strategies and use a scoped capital grant through the local stdio server. It uses the official MCP Python SDK and the same Rust manifest validator, component registry, replay engine and Worker as the native product.
@@ -86,6 +88,7 @@ Use `rolling@1` for source-bound time or count statistics and an optional BUY/SE
 | Goal | Tools and returned information |
 | --- | --- |
 | Discover feeds, symbols and fields | `list_market_sources` lists compiled adapters, typed channels and field meanings. `list_datasets` returns allowed recorded bindings and simulated execution targets. `get_market_snapshot` reads current Reader facts, timestamps and continuity from the connected Service. |
+| Replay a fixed-clock research plan | See [interval plans](../docs/interval.md). Use `compose_strategy` with `interval`, then `run_interval_backtest` with the saved plan ID and registered dataset aliases. Read decisions, risk receipts, orders and fills with `read_interval_result`. Requires the optional interval development build and research and data access. |
 | Choose a historical interval | `get_dataset_quality` returns actual adapter coverage, gap samples, unknown fields, depth and input identity. `read_market_history` supports inclusive `start_ns`/`end_ns` in observation-availability time and `offset`/`limit` pagination. |
 | Reuse an existing Reader capture | `list_market_captures` shows captures under the configured DataRoot. `read_recent_market` queries active written frames by local availability. `read_market_capture` reads a verified finalized archive by venue occurrence time. Both archive reads run outside the Reader and Service. [Capture, snapshots and current limits](../docs/capabilities/Market-data.md#research-without-an-installed-strategy) |
 | Submit one prepared native contract | `submit_single_contract` requires `execute_once`, the existing authorized Service and the exact ID and digests printed by `prepare`. Repeat the same inputs to inspect the original execution. [Single-execution procedure](../docs/lane-operations.md#submit-a-prepared-single-execution-contract) |
@@ -131,7 +134,7 @@ The local tools discover outcomes by market version, read public books and trade
 
 Set `MYRMEON_STORAGE_CONFIG` to a local configuration file, or use `storage.json` in the MCP configuration directory. Configure disjoint absolute directories for the data classes being measured. For example:
 
-    {"roots":{"raw":"D:/Myrmeon/raw","normalized":"D:/Myrmeon/history"},"retention_principals":["local-parent"]}
+    {"roots":{"raw":"<DataRoot>/raw","normalized":"<DataRoot>/history"},"retention_principals":["local-parent"]}
 
 The MCP data grant permits `get_storage_usage`. The result reports file bytes, count, free volume space, and net change per second since that principal's preceding measurement. The first reading has no rate. Inventory measures files on the local filesystem. PostgreSQL tables are managed by PostgreSQL.
 
@@ -139,7 +142,7 @@ Retention starts disabled. Set `retention_days` by class in local configuration,
 
 Stage closed files that have been released by all readers and removed from research catalogs in the corresponding root's `retired` directory. Age is measured from the file modification time. The maintenance command lists eligible files by default. Schedule it as a separate process, for example:
 
-    python mcp/myrmeon_storage.py --config D:/Myrmeon/storage.json --apply --interval-seconds 3600
+    python mcp/myrmeon_storage.py --config <DataRoot>/storage.json --apply --interval-seconds 3600
 
 Only regular retired .zst or .parquet files in the matching archive class are eligible. All existing historical files elsewhere remain available. Original JSONL archives are still readable. New Reader acquisitions produce separate checksummed Zstandard streams; the completed Reader report records the archive filename.
 

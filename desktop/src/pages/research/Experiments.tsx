@@ -1,3 +1,4 @@
+import { SeriesResult } from "./SeriesResult";
 import { EventStudy } from "./EventStudy";
 import { Study, LinkedStudy } from "./Study";
 import { ArchivedEntries } from "./ArchivedEntries";
@@ -71,6 +72,7 @@ export function ExperimentList({language, selected, onRun, onSelect, onReport}: 
   const verified=detail.data?.integrity.report==="VERIFIED" && detail.data.integrity.evidence.every(x=>x==="VERIFIED");
   const run=record?.parameter_version==="external-cohort/1" && record.parameters.run_id;
   return <>
+    <SeriesResult zh={zh} />
     <Study language={language} onSelect={onSelect} />
     <div className="tabs">
       {(Object.keys(sources) as (keyof typeof sources)[]).map(key =>

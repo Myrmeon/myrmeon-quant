@@ -31,7 +31,29 @@ enum Source {
     },
 }
 
+// Managed readers share a single subscription and reception timestamp. Failure
+// of either decoder retires the pair. Recovery always creates fresh cursors.
+type Frame = (String, i64, i64);
+pub(crate) enum PairLink {
+    Socket([String; 2], std::sync::mpsc::SyncSender<Frame>),
+    Mirror(std::sync::mpsc::Receiver<Frame>),
+}
+pub(crate) struct PairInput {
+    pub link: PairLink,
+    pub refresh: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub generation:u64,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub end_ns: i64,
+}
+impl PairInput {
+    fn done(&self) -> bool {
+        self.refresh.load(std::sync::atomic::Ordering::Acquire)!=self.generation ||
+            self.cancel.load(std::sync::atomic::Ordering::Acquire) || crate::jsonutil::now_ns() >= self.end_ns
+    }
+}
+
 pub struct Feed {
+    pub(crate) pair: Option<PairInput>,
     claim: OutcomeAsset,
     siblings: BTreeSet<String>,
     capability: AdapterCapability,
@@ -40,6 +62,7 @@ pub struct Feed {
     timeline: TimelineId,
     generation: u64,
     sequence: u64,
+    cursor: super::nex::Cursor,
     have_baseline: bool,
     rules: String,
     pending: VecDeque<NormalizedMarketEvent>,
@@ -93,6 +116,7 @@ impl Feed {
             _ => return Err(invalid("unsupported market transport")),
         };
         Ok(Self {
+            pair: None,
             claim,
             siblings: outcomes.into_iter().map(|o| o.asset_id).collect(),
             capability,
@@ -101,6 +125,7 @@ impl Feed {
             timeline: TimelineId::new(&c.timeline)?,
             generation: c.source_generation,
             sequence: c.start_sequence.saturating_sub(1),
+            cursor: Default::default(),
             have_baseline: false,
             rules: Digest::of_json(market).hex(),
             pending: VecDeque::new(),
@@ -110,6 +135,7 @@ impl Feed {
     }
 
     pub(crate) fn restart_book_stream(&mut self) -> Result<bool> {
+        if self.pair.is_some() {return Err(invalid("managed book gap requires paired resubscription"));}
         let Source::Socket { socket, reconnects_left, .. } = &mut self.source else {
             return Ok(false);
         };
@@ -120,6 +146,7 @@ impl Feed {
             .ok_or(EconError::Overflow("Polymarket source counter"))?;
         *socket = None;
         *reconnects_left -= 1;
+        self.cursor = Default::default();
         self.have_baseline = false;
         self.pending.clear();
         Ok(true)
@@ -196,6 +223,7 @@ impl Feed {
         available: i64,
         id: String,
     ) -> Result<()> {
+        self.cursor = Default::default();
         self.have_baseline = false;
         self.push(
             ChannelKind::BookDelta,
@@ -263,6 +291,7 @@ impl Feed {
             let mut bids = Vec::new();
             let mut asks = Vec::new();
             let mut own_changes = Vec::new();
+            let mut cursor = self.cursor.clone();
             let changes = row
                 .get("price_changes")
                 .and_then(Json::as_array)
@@ -274,6 +303,13 @@ impl Feed {
                 }
                 if token != self.claim.asset_id {
                     continue;
+                }
+                if self.have_baseline {
+                    match cursor.accept(change, false) {
+                        Ok(false) => continue,
+                        Err(reason) => return self.gap(reason, t, recv, avail, id),
+                        Ok(true) => {}
+                    }
                 }
                 own_changes.push(change.clone());
                 let level = level(change, true)?;
@@ -295,6 +331,7 @@ impl Feed {
             if !self.have_baseline {
                 return self.gap("POLYMARKET_BOOK_SNAPSHOT_REQUIRED", t, recv, avail, id);
             }
+            self.cursor = cursor;
             return self.push(
                 ChannelKind::BookDelta,
                 MarketPayload::Book {
@@ -335,6 +372,12 @@ impl Feed {
                 asks.sort_by_key(|level| level.price);
                 if bids.windows(2).chain(asks.windows(2)).any(|pair| pair[0].price == pair[1].price) {
                     return Err(invalid("snapshot contains a duplicate price level"));
+                }
+                // Reader validates the complete ladder and emits a typed gap on a crossed book.
+                match self.cursor.accept(row, true) {
+                    Ok(false) => return Ok(()),
+                    Err(reason) => return self.gap(reason, t, recv, avail, id),
+                    Ok(true) => {}
                 }
                 self.have_baseline = true;
                 MarketPayload::Book {
@@ -413,7 +456,7 @@ impl Feed {
         self.push(payload.channel(), payload, id, t, recv, avail, None)
     }
 
-    fn next_input(&mut self) -> Result<Option<(String, i64, i64)>> {
+    fn next_input(&mut self, assets: Option<&[String]>) -> Result<Option<(String, i64, i64)>> {
         match &mut self.source {
             Source::Recorded(reader) => {
                 let mut line = String::new();
@@ -462,7 +505,7 @@ impl Feed {
                         .set("type", Json::str("market"))
                         .set(
                             "assets_ids",
-                            Json::array(vec![Json::str(&self.claim.asset_id)]),
+                            Json::array(match assets {Some(ids)=>ids.iter().map(|v|Json::str(v)).collect(),None=>vec![Json::str(&self.claim.asset_id)]}),
                         )
                         .set("custom_feature_enabled", Json::Bool(true));
                     ws.send(Message::Text(subscription.canonical_string().into()))
@@ -471,6 +514,9 @@ impl Feed {
                     *socket = Some(Box::new(ws));
                 }
                 let ws = socket.as_mut().unwrap();
+                // A half-open link can accept PING indefinitely. Incoming data or
+                // a heartbeat must prove liveness within two heartbeat intervals.
+                let mut inbound = Instant::now();
                 loop {
                     if let Some(end) = self.capture_end {
                         let remaining = timeout(end);
@@ -489,8 +535,15 @@ impl Feed {
                             .map_err(|e| invalid(&e.to_string()))?;
                         *last_ping = Instant::now();
                     }
+                    if let Some(pair) = &self.pair {
+                        if pair.done() { return Ok(None); }
+                        if inbound.elapsed() >= Duration::from_secs(16) {
+                            return Err(invalid("managed subscription lost heartbeat"));
+                        }
+                    }
                     let msg = ws.read();
                     let received = crate::jsonutil::now_ns();
+                    if msg.is_ok() && self.pair.is_some() { inbound = Instant::now(); }
                     match msg {
                         Ok(Message::Text(s)) => {
                             return Ok(Some((s.to_string(), received, received)))
@@ -565,23 +618,26 @@ impl MarketDataAdapter for Feed {
             if let Some(event) = self.pending.pop_front() {
                 return Ok(Some(event));
             }
-            let Some((text, received, available)) = self.next_input()? else {
+            let input = match self.pair.as_ref() {
+                None => self.next_input(None)?,
+                Some(link) if link.done() => return Ok(None),
+                Some(PairInput { link: PairLink::Mirror(rx), .. }) => rx.recv().ok(),
+                Some(PairInput { link: PairLink::Socket(ids, tx), .. }) => {
+                    let (ids,tx) = (ids.clone(),tx.clone());
+                    let frame = self.next_input(Some(&ids))?;
+                    if let Some(item) = &frame {
+                        tx.try_send(item.clone()).map_err(|_| invalid("paired Reader unavailable or full"))?;
+                    }
+                    frame
+                }
+            };
+            let Some((text, received, available)) = input else {
                 return Ok(None);
             };
             if text.is_empty() {
                 continue;
             }
-            self.raw.append(
-                &Json::object()
-                    .set("schema", Json::str("myrmeon-raw-wire/1"))
-                    .set("protocol", Json::str("polymarket"))
-                    .set("source", Json::str(self.transport()))
-                    .set("instrument", Json::str(self.claim.instrument.as_str()))
-                    .set("generation", Json::int(self.generation as i64))
-                    .set("received_at_ns", Json::int(received))
-                    .set("text", Json::str(&text))
-                    .set("wire_sha256", Json::str(Digest::of(text.as_bytes()).hex())),
-            )?;
+            self.archive(&text,received)?;
             if text == "PONG" {
                 continue;
             }
@@ -591,13 +647,76 @@ impl MarketDataAdapter for Feed {
             } else {
                 available
             };
+            self.ingest_doc(&doc,received,avail)?;
+        }
+    }
+}
+
+impl Feed {
+    fn archive(&mut self,text:&str,received:i64)->Result<()> {
+            self.raw.append(
+                &Json::object()
+                    .set("schema", Json::str("myrmeon-raw-wire/1"))
+                    .set("protocol", Json::str("polymarket"))
+                    .set("source", Json::str(self.transport()))
+                    .set("instrument", Json::str(self.claim.instrument.as_str()))
+                    .set("generation", Json::int(self.generation as i64))
+                    .set("received_at_ns", Json::int(received))
+                    .set("text", Json::str(text))
+                    .set("wire_sha256", Json::str(Digest::of(text.as_bytes()).hex())),
+            )?;
+        Ok(())
+    }
+    #[cfg(feature="interval")]
+    pub(crate) fn rest_snapshot(&mut self, doc:&Json, recv:i64, available:i64)->Result<NormalizedMarketEvent>{
+        self.pending.clear();
+        self.decode(doc,recv,available)?;
+        let mut e=self.pending.pop_front().ok_or_else(||invalid("missing REST outcome"))?;
+        if !matches!(&e.payload,MarketPayload::Book{is_snapshot:true,..}) || !self.pending.is_empty(){
+            return Err(invalid("invalid REST snapshot"))
+        }
+        e.provenance=format!("polymarket-rest:{}", self.claim.condition);
+        Ok(e)
+    }
+    fn ingest_doc(&mut self,doc:&Json,recv:i64,avail:i64)->Result<()> {
             for row in doc
                 .as_array()
                 .map(Vec::as_slice)
-                .unwrap_or_else(|| std::slice::from_ref(&doc))
+                .unwrap_or_else(|| std::slice::from_ref(doc))
             {
-                self.decode(row, received, avail)?;
-            }
+            self.decode(row,recv,avail)?;
         }
+        Ok(())
     }
+
+    // One reader owns the socket. Each asset retains its own cursor, snapshot
+    // requirement and archive. Drain a whole frame before advancing the clock.
+    #[cfg(feature="interval")]
+    #[cfg(test)]
+    pub(crate) fn read_group(feeds:&mut [Self],assets:&[String])->Result<bool>{
+        let Some(frame)=feeds.first_mut().ok_or_else(||invalid("empty subscription"))?.receive_frame(assets)? else{return Ok(false)};
+        Self::process_frame(feeds,assets,frame)?;
+        Ok(true)
+    }
+    #[cfg(feature="interval")]
+    pub(crate) fn receive_frame(&mut self,assets:&[String])->Result<Option<(String,i64,i64)>>{
+        self.next_input(Some(assets))
+    }
+    #[cfg(feature="interval")]
+    pub(crate) fn process_frame(feeds:&mut [Self],assets:&[String],frame:(String,i64,i64))->Result<()>{
+        if feeds.is_empty() || feeds.len()!=assets.len() || feeds.iter().zip(assets).any(|(f,id)| f.claim.asset_id!=*id || f.claim.condition!=feeds[0].claim.condition || !f.pending.is_empty()) {
+            return Err(invalid("inconsistent outcome subscription"));
+        }
+        let (text,recv,available)=frame;
+        if text.is_empty(){return Ok(())}
+        for f in feeds.iter_mut(){ f.archive(&text,recv)?; }
+        if text!="PONG" {
+            let doc=Json::parse(&text)?;
+            let at=if matches!(feeds[0].source,Source::Socket{..}){crate::jsonutil::now_ns()}else{available};
+            for f in feeds {f.ingest_doc(&doc,recv,at)?;}
+        }
+        Ok(())
+    }
+    #[cfg(feature="interval")]
+    pub(crate) fn drain_frame(&mut self)->impl Iterator<Item=NormalizedMarketEvent>+'_ { self.pending.drain(..) }
 }

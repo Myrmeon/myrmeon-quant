@@ -713,6 +713,38 @@ impl Disposition {
 pub struct BuyBudget { pub total: Cash, pub max_principal: Cash }
 
 impl BuyBudget {
+    /// Apply the same exact maker/counter grid as the prediction venue adapter.
+    /// Keep the original fee-inclusive reservation. Only reduce the executable principal.
+    pub fn on_prediction_grid(self, limit: Price, tick: Price) -> Result<Self> {
+        let units = Self::maker_units(self.max_principal, limit, tick)?;
+        Ok(Self { total: self.total, max_principal: Cash::from_raw(units * 100) })
+    }
+
+    pub fn counter_unit(tick: Price) -> Result<i128> {
+        let mut digits = tick.raw();
+        if digits <= 0 { return Err(EconError::InvalidInput("non-positive prediction tick".into())); }
+        let mut frac = 8;
+        while frac > 0 && digits % 10 == 0 { frac -= 1; digits /= 10; }
+        Ok(10_i128.pow(6 - (frac + 2).min(6)))
+    }
+
+    pub fn maker_units(principal: Cash, limit: Price, tick: Price) -> Result<i128> {
+        use crate::fixed::SCALE;
+        let (p, step) = (i128::from(limit.raw()), i128::from(tick.raw()));
+        if step <= 0 || p < step || p > SCALE - step || p % step != 0 ||
+            !principal.is_positive() || principal.raw() % 100 != 0 {
+            return Err(EconError::InvalidInput("prediction price or principal outside grid".into()));
+        }
+        let divisor = p * Self::counter_unit(tick)?;
+        let (mut a, mut b) = (divisor, SCALE);
+        while b != 0 { (a,b) = (b,a % b); }
+        let increment = divisor / a;
+        let units = principal.raw() / 100;
+        let maker = units - units % increment;
+        if maker == 0 { return Err(EconError::InvalidInput("budget below prediction grid".into())); }
+        Ok(maker)
+    }
+
     pub fn fund(total: Cash, fee_bps: crate::fixed::Bps) -> Result<Self> {
         crate::fixed::Bps::new(fee_bps.0)?;
         if !total.is_positive() || total.raw()%100!=0 {
@@ -949,6 +981,7 @@ pub enum DomainEventType {
     RecoveryObserved,
     CapitalManagementInstalled,
     RiskProtectionChanged,
+    IntervalPairRegistered,
 }
 
 impl DomainEventType {
@@ -969,6 +1002,7 @@ impl DomainEventType {
             DomainEventType::StopEffective => "STOP_EFFECTIVE",
             DomainEventType::NoOrderRecorded => "NO_ORDER_RECORDED",
             DomainEventType::RecoveryObserved => "RECOVERY_OBSERVED",
+            DomainEventType::IntervalPairRegistered => "INTERVAL_PAIR_REGISTERED",
             DomainEventType::RiskProtectionChanged => "RISK_PROTECTION_CHANGED",
             DomainEventType::CapitalManagementInstalled => "CAPITAL_MANAGEMENT_INSTALLED",
         }
@@ -991,6 +1025,7 @@ impl DomainEventType {
             "STOP_EFFECTIVE" => DomainEventType::StopEffective,
             "NO_ORDER_RECORDED" => DomainEventType::NoOrderRecorded,
             "RECOVERY_OBSERVED" => DomainEventType::RecoveryObserved,
+            "INTERVAL_PAIR_REGISTERED" => DomainEventType::IntervalPairRegistered,
             "RISK_PROTECTION_CHANGED" => DomainEventType::RiskProtectionChanged,
             "CAPITAL_MANAGEMENT_INSTALLED" => DomainEventType::CapitalManagementInstalled,
             other => return Err(EconError::InvalidInput(format!("unknown event type {other}"))),

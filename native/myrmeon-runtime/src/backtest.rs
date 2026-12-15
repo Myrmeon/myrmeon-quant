@@ -13,6 +13,9 @@ mod report_rows;
 use report_rows::{Array, Capture, Rows, Spills};
 #[path = "backtest_execution.rs"]
 mod execution;
+#[cfg(feature = "interval")]
+#[path = "interval_replay.rs"]
+pub mod interval;
 use execution::ReplayExecution;
 
 use crate::historical_adapter::{
@@ -185,6 +188,17 @@ pub struct BacktestRiskConfig {
 }
 
 impl BacktestRiskConfig {
+    fn validate_position_basis(&self, product:Product)->Result<()> {
+        let basis=match product {Product::Spot=>"SPOT_REFERENCE",Product::PredictionClaim=>"OUTCOME_FIFO_PUSD",Product::Perpetual=>"GROSS_PERP"};
+        if self.confirmed_position_basis.as_deref().is_some_and(|b|b!=basis)
+            || self.risk_contract_version==myrmeon_core::core::POSITION_RISK_VERSION
+            && (self.max_position_notional.is_positive() || self.max_account_position_notional.is_positive())
+            && self.confirmed_position_basis.as_deref()!=Some(basis) {
+            return Err(EconError::InvalidInput(format!("POSITION_LIMIT_RECONFIRM_REQUIRED: {basis}")));
+        }
+        Ok(())
+    }
+
     pub fn from_json(value: &Json) -> Result<BacktestRiskConfig> {
         value.config_fields("replay.risk",&["capital","limits","order_deadline_ns","risk_contract_version"])?;
         let limits = jsonutil::object(value, "limits")?;
@@ -767,7 +781,13 @@ impl BacktestConfig {
             }).transpose()
         };
         if product == Product::PredictionClaim && program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::PlaceNative{..})) {
-            return Err(EconError::Unsupported("prediction Replay supports IOC and BUY_FAK_BUDGET, not PLACE_NATIVE"));
+            if component_plan.is_none() || domain.str_field("venue")? != "polymarket"
+                || !manifest.authorized_capabilities.iter().any(|c| c == myrmeon_core::native_order::NativeOrder::PREDICTION_REPLAY)
+            {
+                return Err(EconError::Unsupported("prediction PLACE_NATIVE requires explicit Backtest-only immediate replay composition"));
+            }
+            manifest.verify()?;
+            program.verify(&manifest)?;
         }
         let declared_filters = if ["qty_step","price_tick","min_qty","max_qty","min_notional"].iter().any(|key|value.get(key).is_some()) {
             let filters=crate::market_adapter::SymbolRules {
@@ -779,7 +799,7 @@ impl BacktestConfig {
             if let (Some(min),Some(max))=(&filters.min_qty,&filters.max_qty) {
                 if Cash::parse(min)? > Cash::parse(max)? {return Err(EconError::InvalidInput("min_qty exceeds max_qty".into()));}
             }
-            if program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::BuyFakBudget{..})) &&
+            if program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::BuyFakBudget{..} | myrmeon_core::strategy::RuleAction::PlaceNative{total_pusd:Some(_),..})) &&
                 (filters.qty_step.is_some() || filters.max_qty.is_some()) {
                 return Err(EconError::Unsupported("BUY_FAK_BUDGET does not support qty_step or max_qty in Replay"));
             }
@@ -821,13 +841,7 @@ impl BacktestConfig {
         }
         let risk=value.config_object("risk")?.map(BacktestRiskConfig::from_json).transpose()?;
         if let Some(r)=&risk {
-            let basis=match product {Product::Spot=>"SPOT_REFERENCE",Product::PredictionClaim=>"OUTCOME_FIFO_PUSD",Product::Perpetual=>"GROSS_PERP"};
-            if r.confirmed_position_basis.as_deref().is_some_and(|b|b!=basis)
-                || r.risk_contract_version==myrmeon_core::core::POSITION_RISK_VERSION
-                && (r.max_position_notional.is_positive() || r.max_account_position_notional.is_positive())
-                && r.confirmed_position_basis.as_deref()!=Some(basis) {
-                return Err(EconError::InvalidInput(format!("POSITION_LIMIT_RECONFIRM_REQUIRED: {basis}")));
-            }
+            r.validate_position_basis(product)?;
         }
         Ok(BacktestConfig {
             archive_quality_issues,
@@ -1725,6 +1739,39 @@ fn plan_component_calls(
         )
 }
 
+fn replay_violation(rules: Option<&crate::market_adapter::SymbolRules>, order: &myrmeon_core::event::ApprovedOrderRef) -> Result<Option<&'static str>> {
+    match rules {
+        Some(rules) if order.product == Product::PredictionClaim && order.buy_budget.is_some() => {
+            let budget = order.buy_budget.unwrap();
+            let principal = match rules.price_tick.as_deref() {
+                Some(raw) => {
+                    let tick = Price::parse(raw)?;
+                    if tick.raw() <= 0 || order.price.raw() % tick.raw() != 0 {
+                        return Ok(Some("PRICE_TICK"));
+                    }
+                    match budget.on_prediction_grid(order.price, tick) {
+                        Ok(b) => b.max_principal,
+                        Err(_) => return Ok(Some("PREDICTION_BUDGET_GRID")),
+                    }
+                }
+                None => budget.max_principal,
+            };
+            let minimum = rules.min_notional.as_deref().map(Cash::parse).transpose()?;
+            if minimum.is_some_and(|min| principal < min) {
+                return Ok(Some("MINIMUM_NOTIONAL"));
+            }
+            // Submitted size at the limit, before improvement or partial execution.
+            let units = myrmeon_core::fixed::scale_ratio(Cash::from_raw(principal.raw() / 100),
+                myrmeon_core::fixed::SCALE, i128::from(order.price.raw()), false)?.raw();
+            let mut share_rules = rules.clone();
+            share_rules.min_notional = None;
+            share_rules.order_violation(order.price, Qty::from_raw(u64::try_from(units.saturating_mul(100)).unwrap_or(u64::MAX)))
+        }
+        Some(rules) => rules.order_violation(order.price, order.qty),
+        None => Ok(None),
+    }
+}
+
 fn plan_disposition_tag(receipt: &myrmeon_core::event::DecisionReceipt) -> String {
     use myrmeon_core::event::Disposition;
     match &receipt.disposition {
@@ -2207,6 +2254,13 @@ fn run_plan_inner(
     retain_summary_trace: bool,
     capture: Capture,
 ) -> Result<(PlanSemanticSummary, Spills)> {
+    let project_prediction = config.manifest.authorized_capabilities.iter()
+        .any(|c| c == myrmeon_core::native_order::NativeOrder::PREDICTION_REPLAY);
+    if project_prediction && (mode != Mode::Backtest || execution != PlanExecutionModel::SimulatedIoc
+        || boundary != PlanDriverBoundary::Backtest || config.product != Product::PredictionClaim
+        || config.venue != "polymarket") {
+        return Err(EconError::Unsupported("prediction projection is restricted to Backtest matching"));
+    }
     let mut settlement_at = None;
     if let Some(settlement) = &config.prediction_settlement {
         settlement.config_fields("prediction_settlement", &["available_at_ns", "payout_per_share", "evidence"])?;
@@ -2256,8 +2310,11 @@ fn run_plan_inner(
     );
     let recorded_rules=stream.execution_rules(&config.venue,config.product,&config.instrument,&config.base,&config.quote)?;
     let execution_rules=config.effective_execution_rules(recorded_rules)?;
+    if project_prediction && execution_rules.as_ref().and_then(|r| r.price_tick.as_ref()).is_none() {
+        return Err(EconError::Unsupported("prediction projection requires a price_tick"));
+    }
     if execution_rules.as_ref().is_some_and(|r| r.qty_step.is_some() || r.max_qty.is_some())
-        && config.program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::BuyFakBudget{..})) {
+        && config.program.rules.iter().any(|r|matches!(r.action,myrmeon_core::strategy::RuleAction::BuyFakBudget{..} | myrmeon_core::strategy::RuleAction::PlaceNative{total_pusd:Some(_),..})) {
         return Err(EconError::Unsupported("BUY_FAK_BUDGET does not support qty_step or max_qty in Replay"));
     }
     let source_bounds = stream.recorded_bounds().to_vec();
@@ -2300,6 +2357,7 @@ fn run_plan_inner(
     let mut state = WorkerState::new(state_schema);
     let mut driver = ReplayDriver::through(&stream, timeline.clone(), config.max_events, horizon, config.cut_deadline_ns)?;
     let mut venue = ReplayExecution::new(config, horizon, market_horizon, capture)?;
+    venue.use_prediction_rules(execution_rules.as_ref())?;
     // The baseline archive models bounded book reconstructions as research inputs and
     // reports their recorded depth and partial continuity. Native feeds cannot opt in
     // by using the same reason string on a partial transport fact.
@@ -2448,23 +2506,7 @@ fn run_plan_inner(
             let book_available = book.is_some();
             let before = venue.fills;
             venue.dispatch(driver.scheduler(), &scheduled, &at, &mut core, book_available, |order| {
-                match &execution_rules {
-                    Some(rules) if order.product == Product::PredictionClaim && order.buy_budget.is_some() => {
-                        let principal = order.buy_budget.unwrap().max_principal;
-                        let minimum = rules.min_notional.as_deref().map(Cash::parse).transpose()?;
-                        if minimum.is_some_and(|min| principal < min) {
-                            return Ok(Some("MINIMUM_NOTIONAL"));
-                        }
-                        // Submitted size at the limit, before improvement or partial execution.
-                        let units = myrmeon_core::fixed::scale_ratio(Cash::from_raw(principal.raw() / 100),
-                            myrmeon_core::fixed::SCALE, i128::from(order.price.raw()), false)?.raw();
-                        let mut share_rules = rules.clone();
-                        share_rules.min_notional = None;
-                        share_rules.order_violation(order.price, Qty::from_raw(u64::try_from(units.saturating_mul(100)).unwrap_or(u64::MAX)))
-                    }
-                    Some(rules) => rules.order_violation(order.price, order.qty),
-                    None => Ok(None),
-                }
+                replay_violation(execution_rules.as_ref(),order)
             })?;
             if venue.fills != before {
                 equity.observe(&core, valuation, at.ticks_ns)?;
@@ -2709,6 +2751,27 @@ fn run_plan_inner(
             predecessor_revision: account_view.economic_revision,
             decision_slot: DecisionSlot(1),
         };
+        // Preserve the source action in the trace. Core only sees a simulated
+        // budget or share IOC. The virtual venue binds TIF to each order below.
+        let mut actions = draft.actions.clone();
+        if project_prediction {
+            use myrmeon_core::event::Action;
+            for action in &mut actions {
+                if let Action::PlaceNative { venue, instrument, product, side, price, qty, total_pusd, reduce_only, native_order } = action {
+                    native_order.validate(venue, *product, *side, total_pusd.is_some(), *reduce_only)?;
+                    if !matches!(native_order.order_type.as_str(), "FAK" | "FOK") || *reduce_only {
+                        return Err(EconError::Unsupported("no resting order simulation in prediction Replay"));
+                    }
+                    *action = match (*side, *total_pusd) {
+                        (myrmeon_core::ids::Side::Buy, Some(total)) if qty.is_zero() => Action::BuyFakBudget {
+                            venue: venue.clone(), instrument: instrument.clone(), product: *product, price: *price, total },
+                        (myrmeon_core::ids::Side::Sell, None) if qty.is_positive() => Action::PlaceIoc {
+                            venue: venue.clone(), instrument: instrument.clone(), product: *product, price: *price, side: *side, qty: *qty },
+                        _ => return Err(EconError::Unsupported("invalid prediction immediate size")),
+                    };
+                }
+            }
+        }
         let proposal = DecisionProposal {
             position_guard: draft.position_guard.clone(),
             perp_options: Vec::new(),
@@ -2718,9 +2781,9 @@ fn run_plan_inner(
             predecessor_revision: account_view.economic_revision,
             state_before_ref: draft.state_before,
             proposed_state_after_ref: draft.state_after,
-            dependencies: execution_cut.filter(|_| draft.actions.iter().any(myrmeon_core::event::Action::is_place_ioc))
+            dependencies: execution_cut.filter(|_| actions.iter().any(myrmeon_core::event::Action::is_place_ioc))
                 .map(|book| vec![crate::protocol::execution_price_ref(book,config.product)]).unwrap_or_default(),
-            actions: draft.actions.clone(),
+            actions,
             strategy_instance: strategy.clone(),
             logical_run: logical_run.clone(),
             auth_generation: 1,
@@ -2787,7 +2850,11 @@ fn run_plan_inner(
         if execution == PlanExecutionModel::SimulatedIoc && !receipt.order_refs.is_empty() && execution_cut.is_none() {
             return Err(EconError::InvalidInput("accepted order lacks a priced execution cut".into()));
         }
-        venue.admit(driver.scheduler(), &scheduled, &receipt, execution == PlanExecutionModel::SimulatedIoc)?;
+        if project_prediction {
+            venue.admit_prediction(driver.scheduler(), &scheduled, &receipt, &draft.actions)?;
+        } else {
+            venue.admit(driver.scheduler(), &scheduled, &receipt, execution == PlanExecutionModel::SimulatedIoc)?;
+        }
         if boundary == PlanDriverBoundary::PaperPersisted {
             // Paper-style session persistence: snapshot/restore must not change semantics.
             let bytes = StrategyEngine::snapshot(&engine, &state);

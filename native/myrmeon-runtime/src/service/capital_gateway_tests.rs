@@ -68,6 +68,78 @@ fn approved(strategy: &StrategyId, name: &str) -> ApprovedOrderRef {
     }
 }
 
+#[cfg(feature = "interval")]
+#[test]
+fn interval_book_gap_stops_before_first_byte() {
+    interval_series_fence(false);
+}
+
+#[cfg(feature = "interval")]
+#[test]
+fn interval_old_window_uncertainty_invalidates_queued_and_waiting_orders() {
+    interval_series_fence(true);
+}
+
+#[cfg(feature = "interval")]
+fn interval_series_fence(uncertain: bool) {
+    let strategy = StrategyId::new("pair").unwrap();
+    let old = approved(&strategy, "old");
+    let (paused_tx, paused) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let config = GatewayWriterConfig::new(
+        "gw-capital-boundary",
+        Mode::LiveControlled,
+        "acct",
+        "controlled-writer",
+    )
+    .with_test_barrier(Arc::new(PauseFirst {
+        id: old.logical_order_id,
+        paused: paused_tx,
+        release: Mutex::new(release_rx),
+    }));
+    let venue = Arc::new(CountWrites(AtomicUsize::new(0)));
+    let (events_tx, events) = mpsc::channel();
+    let clock = AuthorityClockHandle::new("capital-boundary");
+    let writer = GatewayWriter::spawn(
+        config,
+        venue.clone(),
+        clock,
+        Box::new(move |event| {
+            let _ = events_tx.send(event);
+        }),
+    );
+    assert_eq!(writer.submit_with_capital_lease(old.clone(), None, 0, None),
+        SubmitAttemptOutcome::PendingHandoff);
+    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    let waiting = approved(&strategy, "next-window");
+    if uncertain {
+        writer.fence_series_risk(&strategy, std::iter::once(waiting.logical_order_id));
+    } else {
+        writer.invalidate_series_order(old.logical_order_id);
+    }
+    release.send(()).unwrap();
+    let GatewayEvent::Fact(fact) = events.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("missing interval disposition");
+    };
+    assert_eq!(fact.kind, TransportKind::ProvenNotSent);
+    let reason = if uncertain { NotSentReason::RiskRestricted } else { NotSentReason::IntervalBookInvalidated };
+    assert_eq!(fact.wire_digest, reason.wire_digest());
+    if uncertain {
+        assert_eq!(writer.submit_with_capital_lease(waiting.clone(), None, 0, None),
+            SubmitAttemptOutcome::PendingHandoff);
+        let GatewayEvent::Fact(next) = events.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("missing decision after ACK");
+        };
+        assert_eq!(next.logical_order_id, waiting.logical_order_id);
+        assert_eq!(next.kind, TransportKind::ProvenNotSent);
+        assert_eq!(next.wire_digest, NotSentReason::RiskRestricted.wire_digest());
+    }
+    assert_eq!(venue.0.load(Ordering::Relaxed), 0);
+    let gate = writer.lock_gate();
+    assert_eq!(gate.authority_blocker(&old, &writer.lane(), 1, gate.grant_for(&strategy),
+        None, true, &writer.clock.now()), None);
+}
+
 #[test]
 fn replaced_capital_lease_is_fenced_inside_first_write() {
     let strategy = StrategyId::new("stable-book").unwrap();
@@ -337,6 +409,19 @@ fn panic_after_prefix_closes_queue_and_keeps_the_possible_send() {
 
 #[test]
 fn risk_change_and_recovery_do_not_revive_queued_authority() {
+    blocked_after_queue(None)
+}
+#[cfg(feature="interval")]
+#[test]
+fn interval_opposite_reader_eof_precedes_priority_ack_and_first_write(){
+    blocked_after_queue(Some(1))
+}
+#[cfg(feature="interval")]
+#[test]
+fn interval_worker_eof_precedes_priority_ack_and_first_write(){
+    blocked_after_queue(Some(2))
+}
+fn blocked_after_queue(eof:Option<usize>){
     let strategy = StrategyId::new("stable-book").unwrap();
     let old = approved(&strategy, "old");
     let new = approved(&strategy, "new");
@@ -368,12 +453,25 @@ fn risk_change_and_recovery_do_not_revive_queued_authority() {
     );
 
     let send = |o|assert_eq!(writer.submit_with_capital_lease(o,None,0,None),SubmitAttemptOutcome::PendingHandoff);
+    let closed=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(feature="interval")]
+    if let Some(index)=eof {
+        let mut sessions=[Arc::default(),Arc::default(),Arc::default()];
+        sessions[index]=closed.clone();
+        writer.bind_series_sessions(old.logical_order_id,sessions);
+    }
     send(old.clone());
     paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    if eof.is_some() {
+        closed.store(true,Ordering::Release);
+        #[cfg(feature="interval")]
+        writer.bind_series_sessions(old.logical_order_id,[Arc::default(),Arc::default(),Arc::default()]);
+    }else{
     let mut fence=crate::account_watch::Fence::default();
     fence.strategies.insert(strategy.clone());
     writer.set_risk_fence(fence);
     writer.set_risk_fence(Default::default());
+    }
     release.send(()).unwrap();
     send(new.clone());
     for (order,expected) in [(&old,TransportKind::ProvenNotSent),(&new,TransportKind::WriterStarted),(&new,TransportKind::HandedOff)] {

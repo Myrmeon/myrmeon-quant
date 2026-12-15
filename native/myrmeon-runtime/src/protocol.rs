@@ -83,6 +83,8 @@ pub const CONTROL_COMMAND: &str = "CONTROL_COMMAND";
 pub const CONTROL_RESULT: &str = "CONTROL_RESULT";
 pub const STATUS_REPORT: &str = "STATUS_REPORT";
 pub const VENUE_MARKET: &str = "VENUE_MARKET";
+/// Distinct envelope so a pre-interval simulator cannot execute FOK as IOC.
+pub const INTERVAL_PAPER_ORDER: &str = "INTERVAL_PAPER_ORDER_V2";
 pub const VENUE_ORDER: &str = "VENUE_ORDER";
 pub const VENUE_REPORTS: &str = "VENUE_REPORTS";
 pub const VENUE_ERROR: &str = "VENUE_ERROR";

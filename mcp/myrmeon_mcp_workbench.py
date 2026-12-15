@@ -48,6 +48,7 @@ SCHEMAS = {
     "register_backtest_target": schema({"target_id": ID, "execution_scope": SCOPE, "base": ID, "quote": ID,
         "capital": AMOUNT, "fee_bps": {"type": "integer", "minimum": 0, "maximum": 10000},
         "send_delay_ns": INT, "fill_visibility_ns": INT,
+        "price_tick": AMOUNT, "min_qty": AMOUNT, "min_notional": AMOUNT,
         "prediction_settlement": schema({"available_at_ns": INT, "payout_per_share": AMOUNT,
                                          "evidence": TEXT}, ("available_at_ns", "payout_per_share", "evidence"))},
         ("target_id", "execution_scope", "base", "quote", "capital", "fee_bps")),
@@ -56,7 +57,7 @@ SCOPES = {name: ("research", "data") for name in SCHEMAS}
 DESCRIPTIONS = {
     "prepare_backtest_example": "Explicitly prepare the v2 controlled synthetic book plus independent normalized individual-trade example using native decoding, composition and validation. Returns exact submit_backtest arguments; does not submit or grant authority. Existing v1 registrations are immutable.",
     "register_backtest_dataset": "Register up to 512 KiB of explicitly uploaded historical bytes in this principal's immutable Backtest catalog. Native decoding verifies the binding. research_hints describe chart candidates only. No filesystem paths or URLs are accepted.",
-    "register_backtest_target": "Register an isolated Spot or Polymarket prediction-claim simulation target with explicit capital and fees. For Polymarket, bind base to the exact outcome instrument, use pUSD collateral, and pass the historical taker rate coefficient in fee_bps. No accounts or sending authority are created.",
+    "register_backtest_target": "Register an isolated Spot or Polymarket prediction-claim simulation target with explicit capital and fees. For Polymarket, bind base to the exact outcome instrument, use pUSD collateral, and pass the historical taker rate coefficient in fee_bps. Supply price_tick for native immediate replay. Optional min_qty and min_notional apply before matching. No accounts or sending authority are created.",
 }
 
 
@@ -200,6 +201,12 @@ def register_target(product, args):
            "domain": {"domain_id": args["target_id"], "risk_domain": args["target_id"],
                       "venue": scope["venue"], "instrument": scope["instrument"], "account": "isolated-research"},
            "send_delay_ns": args.get("send_delay_ns", 0), "fill_visibility_ns": args.get("fill_visibility_ns", 0)}
+    for key in ("price_tick", "min_qty", "min_notional"):
+        if key in args:
+            value = Decimal(args[key])
+            if value <= 0 or (scope["product"] == "PREDICTION_CLAIM" and key == "price_tick" and value > Decimal("0.5")):
+                raise BridgeError("INVALID_BACKTEST_FILTER", key)
+            row[key] = args[key]
     if "prediction_settlement" in args:
         row["prediction_settlement"] = args["prediction_settlement"]
     _register(product, "targets", row)

@@ -15,6 +15,10 @@ pub mod gateway;
 pub mod historical_adapter;
 pub mod history;
 mod historical_parquet;
+#[cfg(feature = "interval")]
+pub mod interval_paper;
+#[cfg(feature = "interval")]
+pub mod interval_rollover;
 pub mod journal;
 mod economic_checkpoint;
 pub mod market_adapter;

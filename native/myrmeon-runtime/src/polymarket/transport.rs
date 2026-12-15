@@ -81,6 +81,7 @@ struct Client {
     account: AccountId,
     timeline: TimelineId,
     claims: BTreeMap<InstrumentId, (OutcomeAsset, Price)>,
+    rolling_claims: std::sync::RwLock<BTreeMap<InstrumentId,(OutcomeAsset,Price)>>,
     fee_bps: Bps,
     order_identities: PathBuf,
     sink: Sink,
@@ -218,6 +219,57 @@ fn order_target(
 }
 
 impl Transport {
+    #[cfg(feature="interval")]
+    pub(crate) fn verify_rolling_opening(&self, pair:&myrmeon_core::core::IntervalPair, rows:&Json)->Result<()> {
+        let client=&self.client;
+        if !client.live {return Ok(())}
+        let claims=rows.as_array().filter(|v|v.len()==2).ok_or_else(||invalid("rolling pair claims"))?;
+        let polygon=Polygon{agent:&client.rpc,url:&client.rpc_url};
+        polygon.check_chain()?;
+        for (i,row) in claims.iter().enumerate(){
+            let claim=market_outcomes(field(row,"market")?)?.into_iter()
+                .find(|c|c.asset_id==pair.assets[i] && c.instrument==pair.instruments[i])
+                .ok_or_else(||invalid("rolling claim identity"))?;
+            self.verify_claim_terms(&claim,Price::parse(row.str_field("tick_size")?)?)?;
+            let path=client.wallet.balance_path(claim.route()?.allowance_asset,Some(&claim.asset_id));
+            if client.clob_get(&path)?.str_field("balance")?!="0"
+                || polygon.position(client.wallet,&claim)?.to_string()!="0" {
+                return Err(invalid("new outcome requires clean opening inventory"));
+            }
+        }
+        let page=client.clob_get("/data/orders")?;
+        if !matches!(page.str_field("next_cursor")?,"LTE="|""){return Err(invalid("incomplete order coverage"));}
+        for row in array(&page,"data")?{
+            if pair.assets.iter().any(|a|row.str_field("asset_id")==Ok(a.as_str())) || row.str_field("asset_id").is_err(){
+                return Err(invalid("new outcome opening orders not reconciled"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(feature="interval")]
+    pub(crate) fn extend_rolling(&self,pair:&myrmeon_core::core::IntervalPair,rows:&Json)->Result<()> {
+        let claims=rows.as_array().filter(|v|v.len()==2).ok_or_else(||invalid("controlled pair claims"))?;
+        let mut extra=self.client.rolling_claims.write().map_err(|_|invalid("rolling claim lock"))?;
+        let mut additions=BTreeMap::new();
+        for (i,row) in claims.iter().enumerate(){
+            let claim=market_outcomes(field(row,"market")?)?.into_iter().find(|c|c.asset_id==pair.assets[i] && c.instrument==pair.instruments[i])
+                .ok_or_else(||invalid("rolling market binding"))?;
+            claim.route()?;
+            if claim.version==super::MarketVersion::PositionManager { super::positions::v2_condition(&claim)?; }
+            let tick=Price::parse(row.str_field("tick_size")?)?;
+            if !tick.is_positive() || tick.raw()>=SCALE as i64 || row.int_field("fee_upper_bps")?!=self.client.fee_bps.0
+                || row.str_field("asset_id")?!=claim.asset_id || self.client.claims.contains_key(&claim.instrument) || extra.contains_key(&claim.instrument) {
+                return Err(invalid("invalid rolling claim terms"))
+            }
+            additions.insert(claim.instrument.clone(),(claim,tick));
+        }
+        extra.extend(additions);
+        Ok(())
+    }
+    fn rolling_claim(&self,id:&InstrumentId)->Result<(OutcomeAsset,Price)>{
+        self.client.rolling_claims.read().ok().and_then(|extra|extra.get(id).cloned()).ok_or_else(||invalid("unregistered claim"))
+    }
+
     pub(crate) fn redemption_wallet(&self) -> Address {
         self.client.wallet.funder
     }
@@ -395,6 +447,7 @@ impl Transport {
                 account: AccountId::new(&service.account)?,
                 timeline: TimelineId::new(&service.timeline)?,
                 claims,
+                rolling_claims:Default::default(),
             fee_bps: service.fee_bps,
             order_identities: service.status_file.with_extension("polymarket-orders"),
                 sink,
@@ -410,10 +463,17 @@ impl Transport {
 
     pub(crate) fn watch(self:&Arc<Self>)->crate::account_watch::Read {
         let owner=Arc::downgrade(&self.client);
-        Box::new(move||{
+        Box::new(move|retired|{
             use crate::account_watch::{Snapshot,unavailable};
             let client=owner.upgrade().ok_or_else(unavailable)?;
-            if client.claims.len()>32{return Err(unavailable());}
+            // Snapshot the registered asset set under its local lock, then release
+            // it before remote reads. Incomplete coverage cannot refresh trust.
+            let mut claims=client.claims.clone();
+            {
+                let extra=client.rolling_claims.read().map_err(|_|unavailable())?;
+                if (extra.is_empty() && claims.len()>32) || claims.len()+extra.len()>576 || retired.iter().any(|id| InstrumentId::new(id).map_or(true,|key|!extra.contains_key(&key))) {return Err(unavailable());}
+                claims.extend(extra.clone());
+            }
             let polygon=Polygon{agent:&client.rpc,url:&client.rpc_url};
             polygon.check_chain()?;
             let block=polygon.request("eth_getBlockByNumber",vec![Json::str("finalized"),Json::Bool(false)])?;
@@ -430,17 +490,23 @@ impl Transport {
                 snapshot.balance(name,Cash::from_raw(amount),Cash::ZERO)
             };
             balance("pUSD",None)?;
-            for (symbol,(claim,_)) in &client.claims{balance(symbol.as_str(),Some(claim))?;}
+            // Keep the full order identity map. Missing or disputed claims fail the entire cut.
+            let covered:Vec<_>=claims.iter().filter(|(id,_)| !retired.contains(id.as_str())).collect();
+            for batch in covered.chunks(32){
+                for (symbol,(claim,_)) in batch {balance(symbol.as_str(),Some(claim))?;}
+            }
+            snapshot.retired=retired;
             let page=client.clob_get("/data/orders")?;
             if !matches!(page.str_field("next_cursor")?,"LTE="|""){return Err(unavailable());}
             for row in array(&page,"data")?{
                 let asset=row.str_field("asset_id")?;
-                if let Some((symbol,_))=client.claims.iter().find(|(_, (claim,_))|claim.asset_id==asset){
+                if let Some((symbol,_))=claims.iter().find(|(_, (claim,_))|claim.asset_id==asset){
                     snapshot.order(symbol.as_str(),row.str_field("id")?)?;
                 }
             }
             let check=polygon.request("eth_getBlockByNumber",vec![Json::str(number),Json::Bool(false)])?;
             if check.str_field("hash")?!=block.str_field("hash")?{return Err(unavailable());}
+            if client.claims.len()+client.rolling_claims.read().map_err(|_|unavailable())?.len()!=claims.len(){return Err(unavailable());}
             Ok(snapshot)
         })
     }
@@ -467,7 +533,7 @@ impl Transport {
             return Err(invalid("opening collateral differs from the Polygon funding wallet"));
         }
         for (symbol, (claim,tick)) in &client.claims {
-            if client.live { self.verify_claim_terms(claim, *tick, service)?; }
+            if client.live { self.verify_claim_terms(claim, *tick)?; }
             let route = claim.route()?;
             let position = client.clob_get(&client.wallet.balance_path(route.allowance_asset, Some(&claim.asset_id)))?;
             if amount(&position)? != opening.remove(symbol.as_str()).unwrap_or(Cash::ZERO) { return Err(invalid("opening outcome balance differs from CLOB")); }
@@ -481,7 +547,7 @@ impl Transport {
         Ok(())
     }
 
-    fn verify_claim_terms(&self, claim: &OutcomeAsset, tick: Price, service: &ServiceConfig) -> Result<()> {
+    fn verify_claim_terms(&self, claim: &OutcomeAsset, tick: Price) -> Result<()> {
         let client = &self.client;
         let raw = crate::native_http::public_document(&client.rpc,
             &format!("https://gamma-api.polymarket.com/markets/{}", claim.market_id))
@@ -500,14 +566,14 @@ impl Transport {
             let rate = field(schedule, "rate")?;
             let rate = Cash::parse(&rate.as_str().map(str::to_owned).unwrap_or_else(|| rate.canonical_string()))?;
             if schedule.int_field("exponent")? < 1 || rate.is_negative()
-                || rate.raw() > i128::from(service.fee_bps.0) * (SCALE / 10_000) {
+                || rate.raw() > i128::from(client.fee_bps.0) * (SCALE / 10_000) {
                 return Err(invalid("CLOB fees exceed authorized reserve model"));
             }
         }
         Ok(())
     }
 
-    pub(crate) fn verify_capital_claim_funding(&self, service: &ServiceConfig) -> Result<()> {
+    pub(crate) fn verify_capital_claim_funding(&self, _service: &ServiceConfig) -> Result<()> {
         let client = &self.client;
         if client.read_rpc("eth_chainId", vec![])?.as_str() != Some("0x89") {
             return Err(invalid("Polygon mainnet RPC required"));
@@ -518,7 +584,7 @@ impl Transport {
             return Err(invalid("CLOB collateral differs from the Polygon funding wallet"));
         }
         for (claim, tick) in client.claims.values() {
-            if client.live { self.verify_claim_terms(claim, *tick, service)?; }
+            if client.live { self.verify_claim_terms(claim, *tick)?; }
             let route = claim.route()?;
             let position = client.clob_get(&client.wallet.balance_path(route.allowance_asset, Some(&claim.asset_id)))?;
             if polygon.position(client.wallet, claim)?.to_string() != position.str_field("balance")? {
@@ -541,11 +607,11 @@ impl Transport {
             .orders()
             .filter(|(_, o)| o.is_open() || !o.terminal_fills_complete())
         {
-            let (claim, tick) = self
-                .client
-                .claims
-                .get(&entry.instrument)
-                .ok_or_else(|| invalid("recovered claim binding missing"))?;
+            let extra;
+            let (claim,tick)=match self.client.claims.get(&entry.instrument){
+                Some(row)=>row,
+                None=>{ extra=self.rolling_claim(&entry.instrument)?; &extra }
+            };
             let qty = myrmeon_core::ledger::cash_to_qty(entry.qty)?;
             let terms = order_terms(entry.native_order.as_ref())?;
             let target = order_target(terms, entry.side, qty, entry.buy_budget)?;
@@ -1093,7 +1159,7 @@ impl VenueTransport for Transport {
             || intent.account() != &self.client.account
             || target.venue != self.client.venue
             || target.product != Product::PredictionClaim
-            || !self.client.claims.contains_key(&target.instrument)
+            || (!self.client.claims.contains_key(&target.instrument) && self.rolling_claim(&target.instrument).is_err())
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -1134,11 +1200,11 @@ impl VenueTransport for Transport {
                 return Err(invalid("approved prediction order required"));
             }
             let instrument = InstrumentId::new(m.str_field("instrument")?)?;
-            let (claim, tick) = self
-                .client
-                .claims
-                .get(&instrument)
-                .ok_or_else(|| invalid("claim outside execution scope"))?;
+            let extra;
+            let (claim,tick)=match self.client.claims.get(&instrument){
+                Some(row)=>row,
+                None=>{ extra=self.rolling_claim(&instrument)?; &extra }
+            };
             let quantity = Qty::parse(m.str_field("qty")?)?;
             let side = Side::parse(m.str_field("side")?)?;
             let budget = BuyBudget::read(m)?;

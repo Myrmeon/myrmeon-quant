@@ -9,6 +9,9 @@
 mod account_observations;
 #[path = "compact_recovery_image.rs"]
 mod compact_recovery_image;
+#[path = "interval_registry.rs"]
+mod interval_registry;
+pub use interval_registry::IntervalPair;
 #[path = "core_capital.rs"]
 mod core_capital;
 #[path = "risk_records.rs"]
@@ -710,6 +713,7 @@ use order_scan_index::OrderTable;
 #[derive(Debug, Clone)]
 pub struct EconomicCore {
     record_shared_opportunities: bool,
+    interval_registry: Option<Box<interval_registry::Registry>>,
     additional_spot_bases: std::collections::BTreeMap<InstrumentId, AssetId>,
     config: EconomicCoreConfig,
     ledger: DomainLedger,
@@ -876,6 +880,7 @@ impl EconomicCore {
             risk_records:None, evidence_sequence:0,
             pending_installs:Default::default(),pending_instruments:Default::default(),
             position_inventory:(enabled && config.descriptor.product!=Product::Perpetual).then(Default::default),
+            interval_registry: None,
             additional_spot_bases: Default::default(),
             config,
             ledger: DomainLedger::new(),
@@ -5029,6 +5034,7 @@ impl EconomicCore {
     /// durable prefix; recovery replays the journal tail on top of a restored snapshot.
     pub fn to_state_json(&self) -> Json {
         let body = self.state_body_json();
+        let body = if self.interval_registry.is_some(){body.set("schema",Json::str("interval-full-replay-required/1"))}else{body};
         let digest = Digest::of_json(&body);
         body.set("digest", Json::str(digest.hex()))
     }
@@ -5037,6 +5043,9 @@ impl EconomicCore {
     /// The caller must bind this image to the Journal anchor before publication/use.
     /// The legacy /1 state, event identities and digest fixtures remain unchanged.
     pub fn recovery_image(&self) -> Result<Json> {
+        if self.interval_registry.is_some() {
+            return Err(EconError::Unsupported("controlled interval registration requires full Journal replay"));
+        }
         if !self.outbox.is_empty() || self.pending_capital_receipt().is_some() {
             return Err(EconError::Conflict { what: "recovery image has uncommitted outbox" });
         }
@@ -5864,6 +5873,7 @@ impl EconomicCore {
 
     fn replay_apply(&mut self, event: &DomainEvent) -> Result<()> {
         match event.event_type {
+            DomainEventType::IntervalPairRegistered => self.apply_interval_pair(event),
             DomainEventType::RiskProtectionChanged=>self.replay_risk(event),
             DomainEventType::CapitalManagementInstalled => self.replay_capital_command(event),
             DomainEventType::PaperPerpMarginPolicyInstalled => {

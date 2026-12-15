@@ -348,7 +348,7 @@ impl EconomicCore {
         let changes_economics = match event.event_type {
             DecisionAccepted => ["orders", "cancellations"].iter().any(|key| event.payload.get(key)
                 .and_then(Json::as_array).is_some_and(|rows| !rows.is_empty())),
-            RiskProtectionChanged | DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
+            IntervalPairRegistered | RiskProtectionChanged | DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
             RecoveryObserved => event.payload.str_field("disposition") != Ok("USD_M_FUNDING_WINDOW"),
             OrderInstalled | ReservationReleased | TransportInstalled | OrderSent | OrderAcknowledged
             | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective

@@ -10,7 +10,9 @@ matching MSVC Build Tools with the Windows SDK, Git, CPython 3.12 x64, and Node 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_release.ps1 -CandleCpu -PolymarketNative
 ```
 
-The release build uses the pinned `candle` and `polymarket-native` features. This builds the Rust workspace and its discovery examples into `native/target/release`, writes the pinned-toolchain
+Run `python tools/check_product_version.py` with Python 3.12 on PATH to check the native, desktop, MCP and package identity. Start with the workspace version in `native/Cargo.toml`. Update the product manifests, their lock entries, the MCP identity and desktop bridge together. The build and packaging scripts enforce that check. Bump the patch number for fixes and the minor number for new compatible features. A GitHub repository row shows the last commit that modified that file.
+
+The Windows build includes `interval` and uses the pinned `candle` and `polymarket-native` features. This builds the Rust workspace and its discovery examples into `native/target/release`, writes the pinned-toolchain
 build record, SBOM and source-tree digests under `evidence/release/build/`, and records the
 candidate-source digest over `native/ mcp/ src/ tools/ docs/ ui/ configs/ datasets/`
 (generated `evidence/`, build and VCS directories are excluded by design).

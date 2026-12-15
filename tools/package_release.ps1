@@ -177,6 +177,9 @@ if (-not $releaseLinkOk) {
 }
 if (-not $FreezeTag) { $FreezeTag = [string]$record.freeze_tag }
 if (-not $Version) { $Version = $record.candidate_version }
+if ($Version -cne $record.candidate_version) { throw 'Package version differs from the native build record' }
+& python (Join-Path $Root 'tools/check_product_version.py') $Version
+if ($LASTEXITCODE -ne 0) { throw 'Product version mismatch' }
 $packageName = "Myrmeon-$Version-windows-x86_64"
 $stage = Join-Path $StageRoot $packageName
 # Shared privacy guard replacements (most specific first). The staging directory is
@@ -268,7 +271,7 @@ $workspaceReleaseChecksArray = $workspaceReleaseChecks.ToArray()
 Write-Host ("binaries: {0} (all match current native/target/release)" -f $binaryManifestArray.Count)
 
 # --------------------------------------------------------------------------------------
-# Local stdio product and its two version-bound Rust helpers.
+# Local stdio product and its version-bound Rust helpers.
 $productFiles = @(
     'mcp/myrmeon_mcp_server.py', 'mcp/myrmeon_mcp_product.py', 'mcp/myrmeon_mcp_polymarket.py', 'mcp/myrmeon_mcp_ledger.py',
     'mcp/myrmeon_mcp_lifecycle.py', 'mcp/myrmeon_mcp_policy.py', 'mcp/myrmeon_mcp_proc.py',
@@ -328,7 +331,7 @@ if ($DesktopExe) {
     }
 }
 
-$mcpHelperNames = @('list_components', 'validate_strategy_manifest')
+$mcpHelperNames = @('list_components', 'validate_strategy_manifest', 'interval')
 $mcpHelpers = foreach ($helperName in $mcpHelperNames) {
     $recorded = @($record.discovery_examples | Where-Object { $_.name -eq $helperName })
     if ($recorded.Count -ne 1) { throw "MCP helper absent from build record: $helperName" }
@@ -568,7 +571,7 @@ no live venue credentials or capital.
 ## Contents
 
 * 8 Rust binaries (see `bin/`, hashes in `SHA256SUMS` and `RELEASE-MANIFEST.json`)
-* Local stdio MCP product (mcp/README.md), two compiled registry/validator helpers and three recorded research datasets
+* Local stdio MCP product (mcp/README.md), compiled registry, validator and interval helpers and three recorded research datasets
 * CycloneDX 1.5 SBOM derived from `cargo metadata --format-version 1 --locked`
 * Install / uninstall / rollback notes
 * MIT project license (`LICENSE`) and third-party notices (`THIRD-PARTY-NOTICES.md`)
@@ -612,7 +615,7 @@ repository and to the hashes in ``RELEASE-MANIFEST.json`` / ``SHA256SUMS``.
 | Label | Meaning |
 | --- | --- |
 | ``CURRENT_RELEASE`` | The 8 EXE files shipped in ``bin\`` of this package; built by ``tools/build_release.ps1`` with pinned Rust @RUSTC@ from source digest ``@NATIVE_DIGEST@``. |
-| ``SHIPPED_MCP_HELPER`` | Registry and strategy validator under ``bin/examples/``, verified against the same build record. |
+| ``SHIPPED_MCP_HELPER`` | Registry, validator and interval helper under ``bin/examples/``, verified against the same build record. |
 | ``HISTORICAL_ISOLATED_BUILD`` | The pre-R1 private build directory (``mcp/build/target/release``) if present in the source tree. It is NOT the current release and must never be used as current qualification evidence. |
 | ``HISTORICAL_DEBUG`` | Debug binaries (``native/target/debug``). Not release qualification. |
 | ``HISTORICAL_PRE_R1`` / ``HISTORICAL_STAGE`` | Evidence directories produced before the R1 freeze. They are kept as historical records and are not current-candidate qualification unless they record one of the current release binary hashes. |
@@ -1037,7 +1040,7 @@ Write-Host ("third-party licence bundle: {0} components, {1} files verified" -f 
 # --------------------------------------------------------------------------------------
 $denyPathPatterns = @(
     '^review/', '^evidence/',
-    '^tools/(?!research/(?:README\.md|binance/(?:README\.md|tardis_snapshot_replay\.py)|polymarket/(?:README\.md|capture\.py|holdout\.py|import_external\.py|project_capture\.py|record_reader\.py|replay_segments\.py|stream\.py))$)',
+    '^tools/(?!research/(?:README\.md|interval_summary\.py|binance/(?:README\.md|tardis_snapshot_replay\.py)|polymarket/(?:README\.md|capture\.py|holdout\.py|import_external\.py|project_capture\.py|record_reader\.py|replay_segments\.py|stream\.py))$)',
     ('^docs/' + 'HANDOFF-'),
     '^desktop/(verify|dist|src|src-tauri|docs)/'
 )

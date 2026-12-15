@@ -1,5 +1,7 @@
 # Operate a Myrmeon lane
 
+Use [public series](interval-series.md) for unprivileged Shadow and isolated Paper. A [fixed-clock plan](interval.md) cannot grant sending authority. A controlled or Live lane requires its own Service, explicit approval, pinned bindings and recovery checks.
+
 Before migrating positive position limits, read [execution protection](execution-protection.md) for the new basis, account observation, threshold delegation and STOP reporting.
 
 Complete [installation](../INSTALL.md) once. Use the same private Windows profile when preparing, inspecting or running a lane. In each operator terminal set the verified installation path, external configuration and data paths, and dedicated CPython environment from the installation guide.
@@ -256,3 +258,23 @@ Add `--single-execution-id ID` when preparing the native lane. Keep the ID stabl
 The scope is the stable prepared lane and its account binding. Re-preparing a separate lane creates a different authorization and recovery namespace. The connected host uses its configured principal, its operator-issued MCP grant and the existing native control credential. The arming deadline also respects the reviewed strategy expiry. Removing the host grant prevents further submissions through that host. To revoke an already armed action before its deadline, use the existing STOP control.
 
 Summarize the checks with the lane identity, account revision, Worker/install version, send generation, order IDs, actual venue reports, fee assets, reconciliation results and STOP durability. Keep protocol fixture receipts, private read verification and any separately authorized actual execution evidence traceable to their own sources.
+
+## Optional child process restart
+
+Omit `auto_restart` for the existing manual behavior. On a new lane include this top-level field in the lane specification. The launcher copies it into the product Supervisor configuration. Only select components that are configured in this lane.
+
+```json
+{
+  "auto_restart": {
+    "components": ["service", "reader", "worker"],
+    "max_restarts": 3,
+    "backoff_ms": 1000
+  }
+}
+```
+
+After a successful initial startup, the Supervisor can restart these children on an abnormal exit. Each component has its own budget for the lifetime of the Supervisor. Defaults are three attempts and a one-second initial delay. Allowed ranges are 1 to 16 attempts and 200 to 60000 ms. Delays double up to 60 seconds. A clean exit does not request a restart. The Journal and simulated venue must remain healthy. A replacement Worker or Reader waits for Service readiness. STOP evidence, a shutdown request for this launch or a changed child configuration cancels pending restarts. A readiness timeout leaves the process under observation without spawning a duplicate.
+
+Read the component PID, restart_state and restart_attempts in supervisor-report.json. PROCESS_READY means the new PID reported readiness. Always check Service send_control, durable recovery, open orders and account evidence separately. EXHAUSTED, CONFIG_CHANGED or READINESS_TIMEOUT requires operator investigation. The Supervisor issues no recovery grant, cannot clear a STOP and does not rewrite witness or attempt files. For eligible rolling lanes a surviving Service can [reattach the original Worker](interval-series.md#worker-only-recovery). Other lanes retain their original installation rules. Do not kill a healthy economic owner or remove attempt records to force a reinstallation.
+
+This policy covers native product lanes. It does not wrap standalone research jobs or restart the Supervisor after OS shutdown. Keep using the normal STOP and shutdown procedure.

@@ -9,6 +9,7 @@ impl EconomicCore {
     /// Seal an exact projection of the economic state for an independently verified
     /// Journal anchor. Omitting derived indexes changes only the recovery encoding.
     pub fn compact_recovery_image(&self) -> Result<Json> {
+        if self.interval_registry.is_some(){return Err(EconError::Unsupported("controlled interval registration requires full Journal replay"));}
         if !self.outbox.is_empty() || self.pending_capital_receipt().is_some() {
             return Err(EconError::Conflict {
                 what: "recovery image has uncommitted outbox",

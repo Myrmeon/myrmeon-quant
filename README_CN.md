@@ -20,6 +20,8 @@
   <p><strong>Windows x86-64</strong> · MIT License · 本地优先</p>
 </div>
 
+**2.2.0 新增** · [比较多路行情与模拟交易成本，在影子运行和模拟交易中连续换期](docs/interval-series.md)。可按需[启用组件异常重启](docs/lane-operations.md#optional-child-process-restart)，默认关闭，不会授予交易权限。
+
 ## 为什么选择 Myrmeon？
 
 > **这个项目的目标是让个人交易者也能使用过去只有专业量化团队才具备的研究工具。**

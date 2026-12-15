@@ -150,6 +150,8 @@ pub enum NotSentReason {
     DuplicateClaim,
     /// The exact simulated execution book was not written on this venue connection.
     MarketNotWritten,
+    #[cfg(feature = "interval")]
+    IntervalBookInvalidated,
 }
 
 impl NotSentReason {
@@ -165,6 +167,8 @@ impl NotSentReason {
             NotSentReason::ModeMismatch => "MODE_MISMATCH",
             NotSentReason::DuplicateClaim => "DUPLICATE_CLAIM",
             NotSentReason::MarketNotWritten => "MARKET_NOT_WRITTEN",
+            #[cfg(feature = "interval")]
+            NotSentReason::IntervalBookInvalidated => "INTERVAL_BOOK_INVALIDATED",
         }
     }
 
@@ -184,6 +188,8 @@ impl NotSentReason {
                 NotSentReason::ModeMismatch => b"mode-mismatch".as_slice(),
                 NotSentReason::DuplicateClaim => b"duplicate-claim".as_slice(),
                 NotSentReason::MarketNotWritten => b"market-not-written".as_slice(),
+                #[cfg(feature = "interval")]
+                NotSentReason::IntervalBookInvalidated => b"interval-book-invalidated".as_slice(),
             },
         )
     }
@@ -716,6 +722,8 @@ pub trait WriterBarrier: Send + Sync {
 /// One approved order handed to the actual writer.
 #[derive(Debug, Clone)]
 pub struct GatewayOrder {
+    #[cfg(feature = "interval")]
+    paper_terms: Option<crate::interval_paper::Terms>,
     grant: EnqueueGrant,
     capital_lease: Option<Digest>,
     cancel: Option<CancelIntent>,
@@ -1222,6 +1230,10 @@ struct LaneGate {
     /// not-sent disposition). A later handoff attempt for the same identity can never
     /// produce wire bytes; it is proved locally not sent instead.
     sealed: BTreeSet<LogicalOrderId>,
+    #[cfg(feature = "interval")]
+    invalidated_series: BTreeMap<LogicalOrderId, NotSentReason>,
+    #[cfg(feature="interval")]
+    series_sessions: BTreeMap<LogicalOrderId,[Arc<std::sync::atomic::AtomicBool>;3]>,
     rate: TokenBucket,
     /// Attempts between the final claim and their post-write outcome fact. STOP never
     /// waits for these (the wire write runs without the gate mutex).
@@ -1246,6 +1258,10 @@ impl LaneGate {
             stops: Vec::new(),
             begun: BTreeSet::new(),
             sealed: BTreeSet::new(),
+            #[cfg(feature = "interval")]
+            invalidated_series: BTreeMap::new(),
+            #[cfg(feature="interval")]
+            series_sessions:BTreeMap::new(),
             rate: TokenBucket::new(
                 config.rate_capacity,
                 config.rate_refill_per_second,
@@ -1400,6 +1416,15 @@ impl LaneGate {
         cancel: bool,
         clock: &MonoTime,
     ) -> Option<NotSentReason> {
+        #[cfg(feature = "interval")]
+        if !cancel {
+            if let Some(reason) = self.invalidated_series.get(&order.logical_order_id) {
+                return Some(*reason);
+            }
+            if self.series_sessions.get(&order.logical_order_id).is_some_and(|legs|legs.iter().any(|closed|closed.load(Ordering::Acquire))) {
+                return Some(NotSentReason::IntervalBookInvalidated);
+            }
+        }
         let current=self.grant_for(&order.strategy_instance);
         if self.identity_conflicts.contains(&order.strategy_instance) {
             Some(NotSentReason::DecisionIdentityConflict)
@@ -1658,6 +1683,8 @@ impl GatewayWriter {
     pub fn submit(&self, order: ApprovedOrderRef, queued_mono_ns: i64) -> bool {
         let Some(tx) = &self.tx else { return false };
         tx.try_send(GatewayOrder {
+            #[cfg(feature = "interval")]
+            paper_terms: None,
             cancel: None,
             market: None,
             capital_lease: None,
@@ -1704,7 +1731,14 @@ impl GatewayWriter {
         if self.is_sealed(&order.logical_order_id) {
             return SubmitAttemptOutcome::Sealed;
         }
-        self.enqueue(order, None, market, queued_mono_ns, capital_lease)
+        self.enqueue(order, None, market, queued_mono_ns, capital_lease, #[cfg(feature = "interval")] None)
+    }
+
+    #[cfg(feature = "interval")]
+    pub(crate) fn submit_interval_paper(&self, order: ApprovedOrderRef, market: Option<MarketTicket>,
+        queued_mono_ns:i64, lease:Option<Digest>, terms:crate::interval_paper::Terms) -> SubmitAttemptOutcome {
+        if self.is_sealed(&order.logical_order_id) { return SubmitAttemptOutcome::Sealed; }
+        self.enqueue(order, None, market, queued_mono_ns, lease, Some(terms))
     }
 
     pub fn submit_cancel(&self, cancel: CancelIntent, queued_mono_ns: i64) -> SubmitAttemptOutcome {
@@ -1714,7 +1748,7 @@ impl GatewayWriter {
         {
             return SubmitAttemptOutcome::Sealed;
         }
-        self.enqueue(cancel.target().clone(), Some(cancel), None, queued_mono_ns, None)
+        self.enqueue(cancel.target().clone(), Some(cancel), None, queued_mono_ns, None, #[cfg(feature = "interval")] None)
     }
 
     fn enqueue(
@@ -1724,10 +1758,13 @@ impl GatewayWriter {
         market: Option<MarketTicket>,
         queued_mono_ns: i64,
         capital_lease: Option<Digest>,
+        #[cfg(feature = "interval")] paper_terms: Option<crate::interval_paper::Terms>,
     ) -> SubmitAttemptOutcome {
         let kind = match &self.tx {
             None => return SubmitAttemptOutcome::NeverEnqueued(SubmitRefused::WriterClosed),
             Some(tx) => tx.try_send(GatewayOrder {
+                #[cfg(feature = "interval")]
+                paper_terms,
                 cancel,
                 market,
                 capital_lease,
@@ -1752,6 +1789,30 @@ impl GatewayWriter {
     /// reaches the transport. Returns `true` when this call newly sealed the identity.
     pub fn seal_order(&self, order: LogicalOrderId) -> bool {
         self.lock_gate().seal(order)
+    }
+
+    #[cfg(feature="interval")]
+    pub(crate) fn bind_series_sessions(&self,id:LogicalOrderId,legs:[Arc<std::sync::atomic::AtomicBool>;3]){
+        self.lock_gate().series_sessions.entry(id).or_insert(legs);
+    }
+
+    /// One-way fence for the affected pair only. A replacement snapshot cannot
+    /// revive a queued decision. The normal writer records the not-sent fact.
+    #[cfg(feature = "interval")]
+    pub(crate) fn invalidate_series_order(&self, id: LogicalOrderId) {
+        self.lock_gate().invalidated_series.entry(id).or_insert(NotSentReason::IntervalBookInvalidated);
+    }
+
+    // Orders already queued have a grant. Those awaiting a Journal ACK do not.
+    // Neither may be revived when the old window's uncertainty clears.
+    #[cfg(feature = "interval")]
+    pub(crate) fn fence_series_risk(&self, strategy: &StrategyId, waiting: impl Iterator<Item = LogicalOrderId>) {
+        let mut gate = self.lock_gate();
+        let epoch = gate.risk_strategy_epoch.entry(strategy.clone()).or_default();
+        *epoch = epoch.saturating_add(1);
+        for id in waiting {
+            gate.invalidated_series.entry(id).or_insert(NotSentReason::RiskRestricted);
+        }
     }
 
     pub fn is_sealed(&self, order: &LogicalOrderId) -> bool {
@@ -2386,6 +2447,8 @@ fn writer_loop(
     let worker = || {
         while let Some((queued, _active)) = receiver.next() {
             let GatewayOrder {
+                #[cfg(feature = "interval")]
+                paper_terms,
                 cancel,
                 market,
                 grant,
@@ -2446,6 +2509,8 @@ fn writer_loop(
                     let attempt =
                         SendAttemptId::derive(order.logical_order_id, order.auth_generation, 0);
                     let mut message = protocol::approved_venue_order(&order, &attempt.hex());
+                    #[cfg(feature = "interval")]
+                    if let Some(terms) = paper_terms { message = terms.encode(message); }
                     if let (Some(session), None) = (&market_session, &cancel) {
                         let published = market
                             .as_ref()

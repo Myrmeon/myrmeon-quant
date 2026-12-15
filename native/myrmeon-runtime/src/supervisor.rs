@@ -1,6 +1,7 @@
 ﻿//! Native Supervisor: starts/stops the candidate components, drives control commands and
 //! records real fault-injection timings. Not a trading authority.
 
+mod restart;
 use crate::jsonutil;
 use crate::cpu_affinity::{self, Role};
 use crate::protocol;
@@ -22,6 +23,7 @@ pub struct ComponentSpec {
     pub config: PathBuf,
     pub log: PathBuf,
     pub autostart: bool,
+    interval: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +41,7 @@ pub struct SupervisorConfig {
     pub shutdown: bool,
     pub cpu_affinity: Option<Json>,
     pub product_lane: bool,
+    restart: Option<Json>,
 }
 
 impl SupervisorConfig {
@@ -49,9 +52,14 @@ impl SupervisorConfig {
             .as_object()
             .ok_or_else(|| EconError::InvalidJson("components must be an object".into()))?;
         for (name, spec) in components {
+            let interval = spec.config_bool("interval_worker")?.unwrap_or(false);
+            if interval && (name != "worker" || !cfg!(feature="interval") || !value.config_bool("product_lane")?.unwrap_or(false)) {
+                return Err(EconError::Unsupported("interval_worker requires the product Worker and interval feature"));
+            }
             specs.insert(
                 name.clone(),
                 ComponentSpec {
+                    interval,
                     program: PathBuf::from(jsonutil::string(spec, "program")?),
                     config: PathBuf::from(jsonutil::string(spec, "config")?),
                     log: PathBuf::from(jsonutil::string(spec, "log")?),
@@ -62,6 +70,7 @@ impl SupervisorConfig {
         Ok(SupervisorConfig {
             work_dir: PathBuf::from(jsonutil::string(&value, "work_dir")?),
             boot_file: PathBuf::from(jsonutil::string(&value, "boot_file")?),
+            restart: value.get("auto_restart").cloned(),
             components: specs,
             scenario: jsonutil::array(&value, "scenario")?.clone(),
             report_path: PathBuf::from(jsonutil::string(&value, "report_path")?),
@@ -101,7 +110,13 @@ fn observe_exits(managed: &mut BTreeMap<String, Managed>, faults: &crate::faults
 
 fn start_component(name: &str, spec: &ComponentSpec, placement: Option<&Json>) -> Result<ChildHandle> {
     let args = vec![
-        "--config".to_string(),
+        if spec.interval {
+            if jsonutil::load(&spec.config)?.str_field("mode")? == "LIVE" {
+                "--interval-live"
+            } else {
+                "--interval-paper"
+            }
+        } else { "--config" }.to_string(),
         spec.config.display().to_string(),
     ];
     let launch_plan = placement.cloned().map(|plan| plan.set("launch_id", Json::str(myrmeon_platform::ipc::new_session_token())));
@@ -183,6 +198,9 @@ pub fn run(config_path: &Path) -> Result<()> {
     if config.product_lane {
         return run_product_lane(config_path, &config, placement.as_ref());
     }
+    if config.restart.is_some() {
+        return Err(EconError::Unsupported("auto_restart requires product_lane"));
+    }
     run_with_placement(config_path, config, placement.as_ref())
 }
 
@@ -240,6 +258,7 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     let service = config.components.get("service").ok_or(EconError::Unsupported("lane needs Service"))?;
     let stop_path = PathBuf::from(jsonutil::string(&jsonutil::load(&service.config)?, "stop_file")?);
     let request_path = config.work_dir.join("supervisor-shutdown.json");
+    let mut retries = restart::Policy::load(config)?;
     let launch = myrmeon_platform::ipc::new_session_token();
     let mut report = Json::object()
         .set("schema", Json::str("myrmeon-lane-status/1"))
@@ -289,6 +308,8 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
         jsonutil::save_durable(&cpu_affinity::plan_path(config_path), placement)?;
     }
     write_report(&report, phase, &components)?;
+    // Do not turn a failed initial validation into a retry.
+    let started = phase == "READY";
     loop {
         for (name, child) in &mut managed {
             if child.exit_observed { continue; }
@@ -298,10 +319,17 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
                 components = components.set(name, component.set("process_state", Json::str(if clean_reader { "COMPLETED" } else { "EXITED" }))
                     .set("exit_code", status.code().map(|code| Json::int(i64::from(code))).unwrap_or(Json::Null)));
                 if !clean_reader { phase = "BLOCKED"; }
+                if started && !status.success() {
+                    retries.schedule(name, &mut components);
+                }
+                child.exit_observed = true;
+                faults.persist(&faults.observe("SUPERVISOR", "COMPONENT_PROCESS", "EXIT_OBSERVED",
+                    if status.success() { "PROCESS_EXITED" } else { "PROCESS_ERROR_EXIT" })
+                    .set("evidence", Json::object().set("component_pid",Json::int(i64::from(child.handle.pid)))
+                        .set("component", Json::str(name.as_str()))));
                 write_report(&report, phase, &components)?;
             }
         }
-        observe_exits(&mut managed, &faults);
         let requested = jsonutil::load(&request_path).ok().and_then(|request| {
             (request.str_field("launch_id") == Ok(&*launch)).then(|| request.str_field("command_id").ok().map(str::to_owned)).flatten()
         });
@@ -319,6 +347,15 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
                 return write_report(&report, if confirmed { "EXITED" } else { "SHUTDOWN_UNCONFIRMED" }, &components);
             }
             report = report.set("shutdown_reason", Json::str("DURABLE_LANE_STOP_AND_SETTLEMENT_REQUIRED"));
+            write_report(&report, phase, &components)?;
+        }
+        if started && retries.poll(&mut managed, &mut components, placement, &faults,
+            &stop_path, report.get("shutdown_command_id").is_some()) {
+            phase = if managed.iter().all(|(name,c)| {
+                let row = components.get(name);
+                row.and_then(|v|v.str_field("process_state").ok()) == Some("COMPLETED")
+                    || (!c.exit_observed && row.and_then(|v|v.str_field("status").ok()) == Some("READY"))
+            }) { "READY" } else { "BLOCKED" };
             write_report(&report, phase, &components)?;
         }
         std::thread::sleep(Duration::from_millis(200));

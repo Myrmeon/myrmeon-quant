@@ -923,6 +923,33 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 return Err(error("CREDENTIAL_COMMAND_TOO_LARGE"));
             }
             let request = parse(&bytes)?;
+            #[cfg(feature="interval")]
+            let doc_for_grant = if matches!(action, "inspect-live" | "authorize-live") {
+                let path = std::path::Path::new(string(&request.0,"service_config")?);
+                let doc = jsonutil::load(path)?;
+                if doc.get("series_authority").is_some() {
+                    let summary = crate::interval_rollover::authority::inspect(&doc)
+                        .map_err(|e| EconError::InvalidInput(e.to_string()))?;
+                    if summary.str_field("mode")? != "LIVE" { return Err(error("LIVE_CONFIG_REQUIRED")); }
+                    if action=="inspect-live" {
+                        fields(&request.0,&["service_config"])?;
+                        return Ok(summary);
+                    }
+                    // A single-contract confirmation cannot approve a family.
+                    fields(&request.0,&["account_id","expected_revision","service_config","confirm_series_sha256"])?;
+                    let account=string(&request.0,"account_id")?;
+                    let expected=revision(&request.0,"expected_revision")?;
+                    let reference=Reference::parse(doc.get("venue").ok_or_else(||error("LIVE_CONFIG_REQUIRED"))?)?
+                        .ok_or_else(||error("LIVE_CONFIG_REQUIRED"))?;
+                    if reference.id!=account || summary.str_field("account_id")?!=account || reference.revision!=expected
+                        || summary.str_field("lane_sha256")?!=string(&request.0,"confirm_series_sha256")?
+                        || jsonutil::now_ns()>=summary.int_field("expires_at_ns")? {
+                        return Err(error("SERIES_SCOPE_CONFIRMATION_REQUIRED"));
+                    }
+                    return authorize_revision(&store,account,expected,"polymarket",Product::PredictionClaim,Digest::of_json(&doc));
+                }
+                doc
+            } else { Json::Null };
             if action == "inspect-live" {
                 fields(&request.0, &["service_config"])?;
                 let config = crate::service::ServiceConfig::load(std::path::Path::new(string(&request.0,"service_config")?))?;
@@ -949,6 +976,10 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 fields(&request.0, &["account_id", "expected_revision", "service_config"])?;
                 let path = std::path::Path::new(string(&request.0,"service_config")?);
                 let lane = crate::service::ServiceConfig::load(path)?;
+                #[cfg(feature="interval")]
+                if lane.live_config_digest!=Some(Digest::of_json(&doc_for_grant)) {
+                    return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
+                }
                 let reference = lane.live_credential_ref().ok_or_else(||error("LIVE_CONFIG_REQUIRED"))?;
                 if reference.id != string(&request.0,"account_id")? || reference.revision != revision(&request.0,"expected_revision")? {
                     return Err(error("LIVE_SERVICE_CREDENTIAL_REVISION_MISMATCH"));

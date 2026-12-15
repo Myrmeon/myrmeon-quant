@@ -219,24 +219,7 @@ pub struct PositionCall {
     pub data: Vec<u8>,
 }
 
-pub(super) fn v2_condition(asset: &OutcomeAsset) -> Result<alloy_primitives::FixedBytes<31>> {
-    let condition: B256 = asset
-        .condition
-        .parse()
-        .map_err(|_| invalid("invalid Gamma condition"))?;
-    let position = U256::from_str_radix(&asset.asset_id, 10)
-        .map_err(|_| invalid("invalid position"))?
-        .to_be_bytes::<32>();
-    if condition[31] != 0
-        || position[..31] != condition[..31]
-        || usize::from(position[31]) != asset.outcome_index
-    {
-        return Err(invalid(
-            "V2 position, on-chain outcome and condition disagree",
-        ));
-    }
-    Ok(alloy_primitives::FixedBytes::from_slice(&condition[..31]))
-}
+pub(super) use super::v2_condition;
 
 pub fn prepare(asset: &OutcomeAsset, operation: PositionOperation) -> Result<PositionCall> {
     use PositionOperation::*;

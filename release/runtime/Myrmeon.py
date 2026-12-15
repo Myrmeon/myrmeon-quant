@@ -563,7 +563,19 @@ def prepare(args):
             write(stage / "paper-delegation.json", delegation_binding(
                 stage, 1, time.time_ns() + delegation_hours * 3_600_000_000_000))
         write(stage / "approvals.json", {"schema": "myrmeon-mcp-approvals/1", "approvals": []})
-        write(stage / "supervisor.json", {**control, "schema": "myrmeon-supervised-lane/1", "work_dir": str(lane),
+        supervision = {}
+        if "auto_restart" in spec:
+            policy = spec["auto_restart"]
+            if (not isinstance(policy, dict) or set(policy) - {"components", "max_restarts", "backoff_ms"}
+                    or not isinstance(policy.get("components"), list) or not policy["components"]
+                    or any(not isinstance(k, str) or k not in configs or k not in ("service", "worker", "reader")
+                           for k in policy["components"])
+                    or len(set(policy["components"])) != len(policy["components"])
+                    or any(type(policy[k]) is not int or not lo <= policy[k] <= hi
+                           for k, lo, hi in (("max_restarts", 1, 16), ("backoff_ms", 200, 60000)) if k in policy)):
+                raise ValueError("Invalid auto_restart policy or unavailable component")
+            supervision["auto_restart"] = policy
+        write(stage / "supervisor.json", {**control, **supervision, "schema": "myrmeon-supervised-lane/1", "work_dir": str(lane),
               "scenario": [], "product_lane": True, "report_path": str(lane / "supervisor-report.json"),
               "components": {name: {"program": str(binary(NATIVE_BINS[name])), "config": str(lane / f"{name}.json"),
                                     "log": str(lane / f"{name}.log")} for name in configs}})

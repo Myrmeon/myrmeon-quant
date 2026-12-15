@@ -1,0 +1,5 @@
+{"source": "x", "id": "x0", "seq": 0, "occurred_at_ns": 500000000, "received_at_ns": 500000000, "available_at_ns": 500000000, "value": "100"}
+{"source": "x", "id": "x1", "seq": 1, "occurred_at_ns": 1500000000, "received_at_ns": 1500000000, "available_at_ns": 1500000000, "value": "103"}
+{"source": "x", "id": "x2", "seq": 2, "occurred_at_ns": 2500000000, "received_at_ns": 2500000000, "available_at_ns": 2500000000, "value": "101"}
+{"source": "x", "id": "x3", "seq": 3, "occurred_at_ns": 3500000000, "received_at_ns": 3500000000, "available_at_ns": 3500000000, "value": "105"}
+{"source": "y", "id": "y4", "seq": 4, "occurred_at_ns": 3950000000, "received_at_ns": 3950000000, "available_at_ns": 3950000000, "value": "102"}

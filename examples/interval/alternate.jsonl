@@ -1,0 +1,5 @@
+{"source": "x", "id": "alt-x0", "seq": 0, "occurred_at_ns": 500000000, "received_at_ns": 500000000, "available_at_ns": 500000000, "value": "101"}
+{"source": "x", "id": "alt-x1", "seq": 1, "occurred_at_ns": 1500000000, "received_at_ns": 1500000000, "available_at_ns": 1500000000, "value": "104"}
+{"source": "x", "id": "alt-x2", "seq": 2, "occurred_at_ns": 2500000000, "received_at_ns": 2500000000, "available_at_ns": 2500000000, "value": "102"}
+{"source": "x", "id": "alt-x3", "seq": 3, "occurred_at_ns": 3500000000, "received_at_ns": 3500000000, "available_at_ns": 3500000000, "value": "106"}
+{"source": "y", "id": "y4", "seq": 4, "occurred_at_ns": 3950000000, "received_at_ns": 3950000000, "available_at_ns": 3950000000, "value": "102"}

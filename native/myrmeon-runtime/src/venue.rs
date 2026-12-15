@@ -81,7 +81,7 @@ impl VenueConfig {
             {
                 validate_market(row)?;
                 let base = AssetId::new(row.str_field("base")?)?;
-                if value.config_str("product")?.unwrap_or("SPOT") != "SPOT"
+                if !matches!(product, myrmeon_core::ids::Product::Spot | myrmeon_core::ids::Product::PredictionClaim)
                     || row.str_field("quote")? != value.str_field("quote")?
                     || base.as_str() == value.str_field("quote")?
                     || base.as_str() == value.str_field("base")?
@@ -391,7 +391,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             };
             if matches!(
                 message.str_field("type"),
-                Ok(protocol::VENUE_MARKET | protocol::VENUE_ORDER)
+                Ok(protocol::VENUE_MARKET | protocol::VENUE_ORDER | protocol::INTERVAL_PAPER_ORDER)
             ) {
                 let symbol = message
                     .str_field("instrument")
@@ -437,7 +437,7 @@ pub fn run(config_path: &Path) -> Result<()> {
                         if write_frame(&mut stream, &protocol::message("VENUE_MARKET_ACK").set("sequence", Json::int(id))).is_err() { break; }
                     }
                 }
-                Ok(protocol::VENUE_ORDER) => {
+                Ok(kind @ (protocol::VENUE_ORDER | protocol::INTERVAL_PAPER_ORDER)) => {
                     let client = ClientOrderId::from_encoded(message.str_field("client_order_id")?)?;
                     if venue.seen_client_orders.contains_key(client.as_str()) {
                         let _ = write_frame(&mut stream, &protocol::error_message("VENUE_REJECT", "duplicate client order"));
@@ -464,6 +464,12 @@ pub fn run(config_path: &Path) -> Result<()> {
                         .map(myrmeon_core::perp::PerpOrderOptions::from_json)
                         .transpose()?;
                     let budget=myrmeon_core::event::BuyBudget::read(&message)?;
+                    let (budget,require_full) = if kind == protocol::INTERVAL_PAPER_ORDER {
+                        #[cfg(not(feature="interval"))]
+                        return Err(EconError::Unsupported("interval Paper feature required"));
+                        #[cfg(feature="interval")]
+                        crate::interval_paper::Terms::decode(&message, product, side, price, qty, budget, venue.fees.taker_bps)?
+                    } else { (budget,false) };
                     let incompatible = product != config.product || budget.is_some() && (product!=myrmeon_core::ids::Product::PredictionClaim || side!=Side::Buy || !qty.is_zero())
                         || match options {
                             Some(opt) if product == myrmeon_core::ids::Product::Perpetual => {
@@ -516,15 +522,16 @@ pub fn run(config_path: &Path) -> Result<()> {
                     let trades_before = venue.trades.len();
                     // Select the exact order before any matching effects. Never consume
                     // this one-shot canary on a non-target order, even if it fills first.
-                    // No file read on the normal (unconfigured) path.
-                    let controlled_unknown_selected = if !sequenced || controlled_unknown_fired || trades_before == 0 {
+                    // An explicit target may be the only order in the whole session.
+                    // The relative after-first-fill selector still requires a prior fill.
+                    let controlled_unknown_selected = if !sequenced || controlled_unknown_fired {
                         false
                     } else if let Some(path) = &config.controlled_unknown_target_file {
                         controlled_unknown_target_matches(path, &config.account, &message)?
                     } else {
-                        config.controlled_unknown_after_first_fill
+                        trades_before > 0 && config.controlled_unknown_after_first_fill
                     };
-                    match venue.submit_for_product(config.product, &client, side, price, qty, budget, logical) {
+                    match venue.submit_with_fill_policy(config.product, &client, side, price, qty, budget, logical, require_full) {
                         Ok(reports) => {
                             let mut cumulative = Qty::ZERO;
                             for trade in &venue.trades[trades_before..] {

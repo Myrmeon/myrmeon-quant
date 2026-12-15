@@ -174,6 +174,8 @@ native_order! {
 impl NativeOrder {
     pub const FIELD: &str = "native_order";
     pub const CAPABILITY: &str = "VENUE_NATIVE_ORDER";
+    /// A research-only projection. Never qualifies for a venue execution grant.
+    pub const PREDICTION_REPLAY: &str = "PREDICTION_IMMEDIATE_REPLAY";
 
     pub fn perp_position_side(&self) -> Result<crate::perp::PositionSide> {
         self.position_side.as_deref().map(crate::perp::PositionSide::parse).transpose()

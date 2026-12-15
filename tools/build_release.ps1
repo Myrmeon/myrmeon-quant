@@ -198,6 +198,8 @@ if ($manifestText -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([
     throw "cannot parse workspace version from $manifestFile"
 }
 $candidateVersion = $Matches[1]
+& python (Join-Path $Root 'tools/check_product_version.py') $candidateVersion
+if ($LASTEXITCODE -ne 0) { throw 'Product version mismatch' }
 if ($manifestText -notmatch '(?m)^\s*rust-version\s*=\s*"([^"]+)"') {
     throw "cannot parse rust-version from $manifestFile"
 }
@@ -294,7 +296,7 @@ $buildStarted = (Get-Date).ToUniversalTime()
 $buildExit = 0
 $examplesExit = 0
 $buildStartedUtc = $buildStarted.ToString('o')
-$features = @()
+$features = @('myrmeon-core/interval','myrmeon-runtime/interval')
 if ($CandleCpu) { $features += 'myrmeon-core/candle','myrmeon-runtime/candle' }
 if ($PolymarketNative) { $features += 'myrmeon-runtime/polymarket-native' }
 $featureArgs = @()
@@ -549,7 +551,7 @@ if (Test-Path $examplesDir) {
             path_relative  = 'native/target/release/examples/' + $example.Name
             bytes          = $example.Length
             sha256         = (Get-FileHash -Path $example.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            release_label  = $(if ($example.BaseName -in @('list_components','validate_strategy_manifest')) { 'SHIPPED_MCP_HELPER' } else { 'BUILD_ONLY_EXAMPLE' })
+            release_label  = $(if ($example.BaseName -in @('list_components','validate_strategy_manifest','interval')) { 'SHIPPED_MCP_HELPER' } else { 'BUILD_ONLY_EXAMPLE' })
         })
     }
 }

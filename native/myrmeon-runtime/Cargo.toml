@@ -43,12 +43,15 @@ path = "src/bin/myrmeon-control.rs"
 
 [features]
 default = []
+interval = ["dep:serde", "dep:chrono", "myrmeon-core/interval", "dep:alloy-primitives"]
 candle = ["myrmeon-core/candle"]
 candle-cuda = ["candle", "myrmeon-core/candle-cuda"]
 capital-controlled-fixtures = []
 polymarket-native = ["dep:alloy-primitives", "dep:alloy-sol-types", "dep:alloy-rlp", "dep:k256", "dep:base64"]
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"], optional = true }
+serde = { version="1", features=["derive"], optional=true }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 # The signer uses the same typed EIP-712 implementation as the venue SDK. Socket
 # ownership and retry decisions stay inside Gateway.

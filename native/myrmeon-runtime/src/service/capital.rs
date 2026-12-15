@@ -494,6 +494,7 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
     let manifest_doc = &doc["manifest"];
     let program_doc = &doc["program"];
     let manifest = StrategyManifest::from_json(manifest_doc)?;
+    manifest.check_service_eligibility()?;
     let program = Program::from_json(program_doc)?;
     if manifest.strategy_id != contract.strategy
         || manifest.digest() != contract.manifest_digest
@@ -2111,6 +2112,14 @@ pub(super) fn placement_lease(rt: &Runtime, strategy: &StrategyId, sid: u64) -> 
 }
 
 pub(super) fn refresh_risk_fence(rt: &mut Runtime) {
+    #[cfg(feature = "interval")]
+    if let Some(pin) = rt.interval_paper.as_ref().filter(|_| rt.config.interval_paper.as_ref()
+        .is_some_and(|s| matches!(s.str_field("schema"), Ok("interval-controlled/3" | "interval-live/3")))) {
+        if rt.core().capital_domain_uncertain() {
+            rt.gateway.fence_series_risk(&pin.strategy,
+                rt.pending_series.iter().map(|(_, (order, _, _))| order.logical_order_id));
+        }
+    }
     if rt.capital_owner.is_none() {
         return;
     }

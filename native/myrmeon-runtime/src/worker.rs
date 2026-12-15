@@ -117,6 +117,7 @@ impl WorkerConfig {
             Some(inline) => StrategyManifest::from_json(inline)?,
             None => StrategyManifest::with_defaults(&strategy_id)?,
         };
+        manifest.check_service_eligibility()?;
         let component_plan = match value.get("component_plan") {
             Some(Json::Null) | None => match manifest.calculation_plan.as_ref() {
                 Some(plan) => Some(plan.clone()),

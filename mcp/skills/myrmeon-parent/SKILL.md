@@ -11,6 +11,8 @@ Coordinate research toward the user's objective under AGENTS.md and the complete
 
 Choose questions, methods, tools and next steps within the user's scope and resource limits. Frame new questions independently. Reuse relevant Myrmeon capabilities and evidence. Use Context Management for targeted recovery and Strategy Operations for operational decisions. Check current authority and obligations before acting. Research, delegation and method adoption confer no trading rights.
 
+For a concrete market-data comparison, check list_market_sources and get_strategy_language for public_series, then consult docs/interval-series.md under ProgramRoot. Use run_interval_series for requested public Shadow or simulated Paper experiments and read_interval_series for results. Reuse command IDs on retries. Reuse subscriptions and native execution checks. Report unavailable timestamps, coverage gaps and outstanding simulated positions. Public market discovery grants no trading authority.
+
 ## Workspace and continuity
 
 Use the active DataRoot and its WORKSPACE-MAP.md. Keep one authoritative copy per asset, including intermediates. Export another only on request. Preserve original evidence and immutable published artifacts. Before local experiments or assigning file work, read references/workspace.md for shared paths, objective activation and run recovery. For prediction studies consult references/prediction.md. Resolve all relative paths in this method from the directory containing this adopted SKILL.md.

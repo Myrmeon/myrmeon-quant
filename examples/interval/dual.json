@@ -1,0 +1,168 @@
+{
+  "schema": "myrmeon-interval/1",
+  "session": "example",
+  "clock": {
+    "start_ns": 4000000000,
+    "end_ns": 5000000000,
+    "period_ns": 100000000,
+    "phase_ns": 0,
+    "visibility": "lt",
+    "late_budget_ns": 100000000
+  },
+  "sources": {
+    "x": {
+      "binding": "venue-a/reference",
+      "unit": "USD",
+      "axis": "event",
+      "role": "read_only",
+      "max_age_ns": 1000000000,
+      "retention_ns": 400000000000,
+      "late_ns": 10000000000,
+      "capacity": 100000,
+      "skew_ns": 0
+    },
+    "y": {
+      "binding": "venue-b/ask",
+      "unit": "USD",
+      "axis": "event",
+      "role": "target",
+      "max_age_ns": 250000000,
+      "retention_ns": 400000000000,
+      "late_ns": 10000000000,
+      "capacity": 100000,
+      "skew_ns": 0
+    }
+  },
+  "nodes": [
+    {
+      "id": "x",
+      "op": "asof",
+      "args": [],
+      "input": "x",
+      "bound": "lt"
+    },
+    {
+      "id": "y",
+      "op": "asof",
+      "args": [],
+      "input": "y",
+      "bound": "lt"
+    },
+    {
+      "id": "spread",
+      "op": "sub",
+      "args": [
+        "x",
+        "y"
+      ]
+    },
+    {
+      "id": "grid",
+      "op": "resample",
+      "args": [],
+      "input": "x",
+      "step_ns": 1000000000,
+      "anchor": "utc",
+      "bound": "lt",
+      "lag_ns": 0
+    },
+    {
+      "id": "diff",
+      "op": "diff",
+      "args": [
+        "grid"
+      ],
+      "count": 1
+    },
+    {
+      "id": "n5",
+      "op": "mul",
+      "args": [
+        "diff",
+        "diff"
+      ]
+    },
+    {
+      "id": "n6",
+      "op": "rolling_mean",
+      "args": [
+        "n5"
+      ],
+      "count": 3
+    },
+    {
+      "id": "sum2",
+      "op": "rolling_sum",
+      "args": [
+        "n5"
+      ],
+      "count": 3
+    },
+    {
+      "id": "ms",
+      "op": "hold",
+      "args": [
+        "n6"
+      ]
+    },
+    {
+      "id": "rms",
+      "op": "sqrt",
+      "args": [
+        "ms"
+      ]
+    },
+    {
+      "id": "n10",
+      "op": "const",
+      "args": [],
+      "value": "2",
+      "unit": "USD"
+    },
+    {
+      "id": "n11",
+      "op": "ge",
+      "args": [
+        "spread",
+        "n10"
+      ]
+    },
+    {
+      "id": "n12",
+      "op": "const",
+      "args": [],
+      "value": "0.01",
+      "unit": "USD"
+    },
+    {
+      "id": "n13",
+      "op": "floor",
+      "args": [
+        "x",
+        "n12"
+      ]
+    }
+  ],
+  "outputs": [
+    "x",
+    "y",
+    "spread",
+    "grid",
+    "diff",
+    "sum2",
+    "ms",
+    "rms"
+  ],
+  "actions": [
+    {
+      "group": "entry",
+      "target": "y",
+      "condition": "n11",
+      "limit": "n13",
+      "confirm": 2,
+      "cooldown_ns": 0,
+      "attempts": 1,
+      "shares": "10"
+    }
+  ]
+}

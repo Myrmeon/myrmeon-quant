@@ -1,5 +1,7 @@
 # Myrmeon command reference
 
+The native Worker provides `--interval-series SPEC DIRECTORY SECONDS` and `--interval-series-plan LANE`. See [interval series](interval-series.md).
+
 This index covers the local MCP tools and eight Windows native executables. In a connected agent session you can ask in ordinary language. The agent discovers the schema with `tools/list`, selects a tool and supplies structured arguments. A shell command runs a local executable.
 
 **Example** · “Which BTC datasets can I use?” → `list_datasets` → select the venue, product and channel → `get_dataset_quality` with the returned dataset ID. For a worked research and Paper workflow see the [agent guide](../AGENTS.md).

@@ -13,7 +13,7 @@ use myrmeon_core::replay::{Phase, ReplayScheduler, ScheduledEvent};
 use myrmeon_core::simulation::{FeeSchedule, MatchStatus, SimulatedBook};
 use myrmeon_core::time::{LogicalTime, MonoTime};
 
-const ARRIVAL: &str = "ORDER_ARRIVAL";
+pub(super) const ARRIVAL: &str = "ORDER_ARRIVAL";
 const EXPIRY: &str = "ORDER_VALIDITY_EXPIRED";
 const VISIBLE: &str = "VENUE_REPORT_VISIBLE";
 pub(super) const MODEL: &str = "SIMULATED_ARRIVAL_IOC";
@@ -25,6 +25,7 @@ fn time(ns: Option<i64>) -> Json {
 }
 
 struct ReplayOrder {
+    native_tif: Option<&'static str>,
     approved: ApprovedOrderRef,
     decision: String,
     scheduled_arrival: Option<i64>,
@@ -46,8 +47,28 @@ impl ReplayOrder {
     }
 }
 
-pub(super) struct ReplayExecution<'a> {
-    config: &'a BacktestConfig,
+/// Only execution settings are shared. No synthetic Worker manifest is installed.
+pub(super) struct ExecutionSpec {
+    pub send_delay_ns: i64,
+    pub fill_visibility_ns: i64,
+    pub cut_deadline_ns: i64,
+    pub order_deadline_ns: i64,
+    pub independent_prediction_snapshots: bool,
+    pub product: Product,
+    pub perp_margin: myrmeon_core::perp::PerpMarginParams,
+    pub account: String,
+    pub base: String,
+    pub quote: String,
+    pub fee_bps: myrmeon_core::Bps,
+    pub spot_fees: SpotFeePolicy,
+    pub fill_limit: Option<u64>,
+    pub allocations: Vec<(String,String,Cash)>,
+    pub require_full: bool,
+    pub prediction_tick: Option<Price>,
+}
+
+pub(super) struct ReplayExecution {
+    config: ExecutionSpec,
     horizon: i64,
     market_horizon: i64,
     orders: Vec<ReplayOrder>,
@@ -66,8 +87,22 @@ pub(super) struct ReplayExecution<'a> {
     pub fill_log: Rows,
 }
 
-impl<'a> ReplayExecution<'a> {
-    pub fn new(config: &'a BacktestConfig, horizon: i64, market_horizon: i64, capture: Capture) -> Result<Self> {
+impl ReplayExecution {
+    pub fn new(config: &BacktestConfig, horizon: i64, market_horizon: i64, capture: Capture) -> Result<Self> {
+        Self::with_spec(ExecutionSpec {
+            send_delay_ns: config.send_delay_ns, fill_visibility_ns: config.fill_visibility_ns,
+            cut_deadline_ns: config.cut_deadline_ns,
+            order_deadline_ns: config.manifest.order_deadline_ns
+                .or_else(|| config.risk.as_ref().map(|risk| risk.order_deadline_ns)).unwrap_or(5_000_000_000),
+            independent_prediction_snapshots: config.independent_prediction_snapshots,
+            product: config.product, perp_margin: config.perp_margin,
+            account: config.account.clone(), base: config.base.clone(), quote: config.quote.clone(),
+            fee_bps: config.fee_bps, spot_fees: config.spot_fees.clone(), fill_limit: config.fill_limit,
+            allocations: config.allocations.clone(), require_full: false, prediction_tick: None,
+        }, horizon, market_horizon, capture)
+    }
+
+    pub(super) fn with_spec(config: ExecutionSpec, horizon: i64, market_horizon: i64, capture: Capture) -> Result<Self> {
         if config.send_delay_ns < 0 || config.fill_visibility_ns < 0 {
             return Err(EconError::InvalidInput(
                 "replay delays must be nonnegative".into(),
@@ -92,6 +127,13 @@ impl<'a> ReplayExecution<'a> {
         })
     }
 
+    pub(super) fn use_prediction_rules(&mut self, rules: Option<&crate::market_adapter::SymbolRules>) -> Result<()> {
+        if self.config.product == Product::PredictionClaim {
+            self.config.prediction_tick = rules.and_then(|r| r.price_tick.as_deref()).map(Price::parse).transpose()?;
+        }
+        Ok(())
+    }
+
     pub fn assumptions(&self, settings: Json) -> Json {
         let settings = settings
             .set("observation_basis", Json::str("ORIGINAL_LOCAL_OBSERVATION"))
@@ -102,8 +144,7 @@ impl<'a> ReplayExecution<'a> {
             .set("same_time_policy", Json::str("Within a microstep, earlier orders arrive before recorded observations. Due simulated receipts precede recorded receipts. Same-time children follow all roots in causal microsteps."))
             .set("order_deadline", Json::str("INCLUSIVE_LATEST_ARRIVAL"))
             .set("cut_deadline_ns", Json::int(self.config.cut_deadline_ns))
-            .set("order_validity_ns", Json::int(self.config.manifest.order_deadline_ns
-                .or_else(|| self.config.risk.as_ref().map(|risk| risk.order_deadline_ns)).unwrap_or(5_000_000_000)))
+            .set("order_validity_ns", Json::int(self.config.order_deadline_ns))
             .set("fill_pricing", Json::str("CROSS_MARKETABLE_LIMIT_AGAINST_REMAINING_VISIBLE_DEPTH_AT_ARRIVAL"))
             .set("simulated_liquidity", Json::str(myrmeon_core::simulation::LIQUIDITY_MODEL))
             .set("resting_order_queue_model", Json::Null)
@@ -164,6 +205,33 @@ impl<'a> ReplayExecution<'a> {
         queue.schedule(event)
     }
 
+    pub fn admit_prediction(
+        &mut self, queue: &mut ReplayScheduler, parent: &ScheduledEvent,
+        receipt: &DecisionReceipt, original: &[myrmeon_core::event::Action],
+    ) -> Result<()> {
+        use myrmeon_core::event::Action;
+        if receipt.order_refs.is_empty() { return Ok(()); }
+        let start = self.orders.len();
+        self.admit(queue, parent, receipt, true)?;
+        let mut placed = original.iter().filter(|a| a.is_placement());
+        let mismatch = || EconError::Unsupported("ambiguous prediction replay order correspondence");
+        for row in &mut self.orders[start..] {
+            if let Action::PlaceNative { side, instrument, price, qty, total_pusd, native_order, .. } =
+                placed.next().ok_or_else(mismatch)? {
+                let o = &row.approved;
+                if *side != o.side || *instrument != o.instrument || *price != o.price || *qty != o.qty
+                    || *total_pusd != o.buy_budget.map(|b| b.total) { return Err(mismatch()); }
+                row.native_tif = Some(match native_order.order_type.as_str() {
+                    "FAK" => "FAK",
+                    "FOK" => "FOK",
+                    _ => return Err(mismatch()),
+                });
+            }
+        }
+        if placed.next().is_some() { return Err(mismatch()); }
+        Ok(())
+    }
+
     pub fn admit(
         &mut self,
         queue: &mut ReplayScheduler,
@@ -185,6 +253,7 @@ impl<'a> ReplayExecution<'a> {
                 None
             };
             self.orders.push(ReplayOrder {
+                native_tif: None,
                 approved: approved.clone(),
                 decision: receipt.decision_key.clone(),
                 scheduled_arrival: arrival,
@@ -329,6 +398,16 @@ impl<'a> ReplayExecution<'a> {
             time: at.clone(),
             provenance: "mc-replay-sim-venue".into(),
         };
+        let native_tif = self.orders[index].native_tif;
+        let rejection = if rejection.is_none() && native_tif.is_some() {
+            use crate::polymarket::amounts::{wire_amounts, OrderTarget};
+            let tick = self.config.prediction_tick.ok_or(EconError::Unsupported("missing prediction tick"))?;
+            let target = match order.buy_budget {
+                Some(b) => OrderTarget::BuyCollateral(b.max_principal),
+                None => OrderTarget::Shares(order.side, order.qty),
+            };
+            wire_amounts(target, order.price, tick).is_err().then_some("PREDICTION_WIRE_GRID")
+        } else { rejection };
         if let Some(reason) = rejection {
             let report = match reason {
                 "ORDER_DEADLINE_EXPIRED" => VenueReport {
@@ -372,10 +451,17 @@ impl<'a> ReplayExecution<'a> {
         let fees = FeeSchedule { taker_bps: self.config.fee_bps };
         let outcome = match (order.product, order.buy_budget) {
             (Product::PredictionClaim, Some(budget)) => self.book.quote_budget_inner(
-                order.price, budget, &fees, Some(prediction_taker_fee),
+                order.price, match self.config.prediction_tick {
+                    Some(tick) => budget.on_prediction_grid(order.price, tick)?,
+                    None => budget,
+                }, &fees, Some(prediction_taker_fee),
             )?,
             _ => self.book.quote_funded(order.side, order.price, order.qty, order.buy_budget, &fees)?,
         };
+        // Quote before consuming depth. An unfilled FOK must leave every level intact.
+        if (self.config.require_full || native_tif == Some("FOK")) && outcome.status != MatchStatus::Filled {
+            return Ok((vec![template], "FOK_UNFILLED"));
+        }
         let mut reports = Vec::new();
         let mut cumulative = Qty::ZERO;
         let count = outcome.fills.len();
@@ -563,7 +649,11 @@ impl<'a> ReplayExecution<'a> {
         self.orders
             .iter()
             .map(move |row| {
-                Ok(reporting::order(core, &row.approved, row.visible)?
+                let mut entry = reporting::order(core, &row.approved, row.visible)?;
+                if let Some(tif) = row.native_tif {
+                    entry = entry.set("simulated_native_tif", Json::str(tif));
+                }
+                Ok(entry
                     .set("decision", Json::str(&row.decision))
                     .set("price", Json::str(row.approved.price.to_canonical()))
                     .set("deadline_ns", Json::int(row.approved.deadline_mono_ns))

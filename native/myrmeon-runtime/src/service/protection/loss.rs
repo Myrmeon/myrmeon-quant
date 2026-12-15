@@ -414,7 +414,7 @@ fn public_mark_deadline(at: i64, ttl: i64, boot: (i64, i64), evidence: Cut, now:
 
 #[test]
 fn same_public_mark_cannot_regain_lifetime_after_clock_rollback() {
-    let cut = |start, wall| Cut { epoch: 1, generation: 1, sequence: 0, start, wall };
+    let cut = |start, wall| Cut { epoch: 1, generation: 1, sequence: 0, #[cfg(feature="interval")] registered: 0, start, wall };
     assert_eq!(public_mark_deadline(100, 10, (0,100), cut(1,101), cut(2,102)).unwrap(), 10);
     assert_eq!(public_mark_deadline(100, 10, (0,100), cut(11,106), cut(13,108)).unwrap(), 10);
     assert!(public_mark_deadline(114, 10, (0,100), cut(11,116), cut(13,118)).is_err());
@@ -1589,6 +1589,8 @@ mod tests {
         let id = InstrumentId::new("X").unwrap();
         b.exposure.amounts.insert(id.clone(), n(1));
         let t = Cut {
+            #[cfg(feature="interval")]
+            registered: 0,
             epoch: 1,
             generation: 1,
             sequence: 1,
@@ -1723,6 +1725,8 @@ mod second_review {
         b.state.policy.set("daily_loss", "300", false).unwrap();
         b.exposure.cash = Cash::parse("10000").unwrap();
         let mut cut = Cut {
+            #[cfg(feature="interval")]
+            registered: 0,
             epoch: 1,
             generation: 1,
             sequence: 1,
@@ -1761,6 +1765,8 @@ mod second_review {
             ..Default::default()
         };
         let mut moment = Cut {
+            #[cfg(feature="interval")]
+            registered: 0,
             epoch: 1,
             generation: 1,
             sequence: 1,

@@ -148,6 +148,21 @@ fn prediction_budget() -> Fixture {
 }
 
 #[test]
+fn prediction_budget_uses_the_executable_amount_for_minimum_and_fills() {
+    let mut f = prediction_budget();
+    f.config["fee_bps"] = json!(0);
+    f.config["price_tick"] = json!("0.01");
+    let book = json!({"ts_ns":100,"bids":[{"price":"0.68","qty":"10"}],"asks":[{"price":"0.7","qty":"10"}]});
+    fs::write(f.dir.join("book.jsonl"), book.to_string()).unwrap();
+    let result = f.run();
+    assert_eq!(result["orders_log"][0]["buy_budget"]["max_total"], "5");
+    assert_eq!(result["fills_log"][0]["qty"], "7.1428");
+    assert_eq!(result["fills_log"][0]["gross_quote"], "4.99996");
+    f.config["min_notional"] = json!("5");
+    assert_eq!(f.run()["orders_log"][0]["venue_disposition"], "MINIMUM_NOTIONAL");
+}
+
+#[test]
 fn prediction_dynamic_budget() {
     let f = prediction_budget();
     let r = f.run();
@@ -480,4 +495,238 @@ fn execution_deadline_trade_does_not_renew_book() {
     assert_eq!(report["fills"],3);
     let prices:Vec<_> = report["fills_log"].as_array().unwrap().iter().map(|r| r["price"].as_str().unwrap()).collect();
     assert_eq!(prices,vec!["100","100","110"]);
+}
+
+fn immediate_rule(id: &str, tif: &str, side: &str, unit: &str, amount: &str) -> Value {
+    let mut action = json!({"kind":"PLACE_NATIVE","side":side,"native_order":{"order_type":tif},
+        "price":{"kind":"CONST","value":if side=="BUY" {"0.50"} else {"0.48"}}});
+    action[unit] = json!({"kind":"CONST","value":amount});
+    json!({"id":id,"when":{"kind":"ALWAYS"},"action":action})
+}
+
+fn immediate_fixture(rules: Vec<Value>) -> Result<Fixture, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut f = prediction_budget();
+    let config = &mut f.config;
+    config["fee_bps"] = json!(0);
+    config["price_tick"] = json!("0.01");
+    config["domain"]["venue"] = json!("polymarket");
+    config["source_bindings"][0]["venue"] = json!("polymarket");
+    config["source_bindings"][0]["required_depth"] = json!(2);
+    let claim = format!("pm.{}", "a".repeat(64));
+    config["base"] = json!(claim);
+    config["domain"]["instrument"] = json!(claim);
+    config["source_bindings"][0]["instrument"] = json!(claim);
+    config["balances"] = json!({(claim.clone()):"4","pUSD":"120"});
+    config["inventory"] = json!([{"strategy":"s","asset":claim,"qty":"4","cost":"1.80"}]);
+    let book = json!({"ts_ns":100,
+        "bids":[{"price":"0.48","qty":"5"},{"price":"0.47","qty":"5"}],
+        "asks":[{"price":"0.49","qty":"2"},{"price":"0.50","qty":"3"}]});
+    fs::write(f.dir.join("book.jsonl"), book.to_string()).unwrap();
+    let doc = json!({
+        "action":"compose","prediction_immediate_replay":true,"order_deadline_ns":500000000,
+        "strategy_id":"s","strategy_version":"v1",
+        "execution_scope":{"venue":"polymarket","instrument":claim,"product":"PREDICTION_CLAIM"},
+        "source_bindings":config["source_bindings"],"decision_triggers":["BOOK_SNAPSHOT"],
+        "component_plan":config["strategy"]["component_plan"],
+        "program":{"schema":"myrmeon-strategy-ir/1","rules":rules}
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_myrmeon-replay"))
+        .arg("--research")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(doc.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    if !out.status.success() {
+        return Err(String::from_utf8(out.stderr).unwrap());
+    }
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    if response["ok"] != true {
+        return Err(response.to_string());
+    }
+    let manifest = &response["request"]["manifest"];
+    assert_eq!(manifest["mode_compat"], json!(["BACKTEST"]));
+    assert_eq!(manifest["order_deadline_ns"], doc["order_deadline_ns"]);
+    assert!(manifest["authorized_capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("PREDICTION_IMMEDIATE_REPLAY")));
+    let digest = response["validation"]["digests"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "manifest")
+        .unwrap();
+    config["strategy"] = json!({
+        "id":manifest["strategy_id"],"version":manifest["strategy_version"],"manifest":manifest,
+        "component_plan":manifest["calculation_plan"],"program":response["request"]["program"],
+        "decision_triggers":manifest["decision_triggers"],"authorized_capabilities":manifest["authorized_capabilities"]
+    });
+    config["execution_authorization"] = json!({
+        "schema":"myrmeon-strategy-execution-authorization/1","authorization_ref":"isolated-backtest-only",
+        "strategy_id":manifest["strategy_id"],"strategy_version":manifest["strategy_version"],
+        "manifest_digest":digest["sha256"],"auth_generation":1,"max_order_deadline_ns":manifest["order_deadline_ns"]
+    });
+    Ok(f)
+}
+
+#[test]
+fn prediction_immediate_budget_walks_the_whole_book_or_cancels_atomically() {
+    // Exactly 2 * 0.49 + 3 * 0.50 can execute. The larger order lacks one cent.
+    for (tif, amount, state, fills) in [
+        ("FAK", "2.49", "CANCELED", 2),
+        ("FOK", "2.49", "CANCELED", 0),
+        ("FOK", "2.48", "FILLED", 2),
+    ] {
+        let rule = immediate_rule("buy", tif, "BUY", "total_pusd", amount);
+        let report = immediate_fixture(vec![rule]).unwrap().run();
+        let order = &report["orders_log"][0];
+        assert_eq!(order["simulated_native_tif"], tif, "{order}");
+        assert_eq!(order["state"], state, "{order}");
+        assert_eq!(order["buy_budget"]["max_total"], amount);
+        let trades = report["fills_log"].as_array().unwrap();
+        assert_eq!(trades.len(), fills);
+        if fills != 0 {
+            assert_eq!(trades[0]["qty"], "2");
+            assert_eq!(trades[0]["gross_quote"], "0.98");
+            assert_eq!(trades[1]["qty"], "3");
+            assert_eq!(trades[1]["gross_quote"], "1.5");
+        }
+    }
+}
+
+#[test]
+fn prediction_immediate_same_tick_keeps_each_tif_and_failed_fok_depth() {
+    let report = immediate_fixture(vec![
+        immediate_rule("first", "FOK", "BUY", "total_pusd", "2.49"),
+        immediate_rule("second", "FAK", "BUY", "total_pusd", "2.49"),
+    ])
+    .unwrap()
+    .run();
+    let orders = report["orders_log"].as_array().unwrap();
+    assert_eq!(orders.len(), 2, "{orders:?}");
+    assert_eq!(orders[0]["created_at_ns"], orders[1]["created_at_ns"]);
+    assert_eq!(orders[0]["simulated_native_tif"], "FOK");
+    assert_eq!(orders[1]["simulated_native_tif"], "FAK");
+    assert_eq!(orders[0]["filled_qty"], "0");
+    assert_eq!(orders[1]["filled_qty"], "5");
+    assert_eq!(report["fills"], 2);
+    for fill in report["fills_log"].as_array().unwrap() {
+        assert_eq!(fill["logical_order_id"], orders[1]["logical_order_id"]);
+    }
+    assert_eq!(report["fills_log"][0]["qty"], "2");
+    assert_eq!(report["fills_log"][1]["qty"], "3");
+}
+
+#[test]
+fn prediction_immediate_sells_shares_and_requires_the_bound_grant() {
+    let rule = immediate_rule("sell", "FOK", "SELL", "quantity", "3");
+    let mut f = immediate_fixture(vec![rule]).unwrap();
+    let report = f.run();
+    assert_eq!(report["orders_log"][0]["simulated_native_tif"], "FOK");
+    assert_eq!(report["orders_log"][0]["state"], "FILLED");
+    assert_eq!(report["fills"], 1);
+    assert_eq!(report["fills_log"][0]["side"], "SELL");
+    assert_eq!(report["fills_log"][0]["qty"], "3");
+    assert_eq!(report["fills_log"][0]["price"], "0.48");
+    f.config["execution_authorization"]["manifest_digest"] = json!("0".repeat(64));
+    let path = f.dir.join("bad-grant.json");
+    fs::write(&path, f.config.to_string()).unwrap();
+    assert!(backtest::run(&path, None).is_err());
+}
+
+#[test]
+fn prediction_immediate_rejects_resting_orders_and_wrong_units() {
+    for (tif, side, unit) in [
+        ("GTC", "BUY", "quantity"),
+        ("FAK", "BUY", "quantity"),
+        ("FOK", "SELL", "total_pusd"),
+    ] {
+        let rule = immediate_rule("invalid", tif, side, unit, "3");
+        let reason = immediate_fixture(vec![rule])
+            .err()
+            .expect("composition must reject");
+        let expected = if tif == "GTC" {
+            "only immediate Polymarket FAK/FOK"
+        } else {
+            "invalid Polymarket native order terms or size units"
+        };
+        assert!(reason.contains(expected), "{tif} {side} {unit}: {reason}");
+    }
+}
+
+#[test]
+fn prediction_projection_cannot_install_as_a_worker_with_a_valid_backtest_grant() {
+    use myrmeon_core::strategy::StrategyManifest;
+    use myrmeon_runtime::worker::WorkerConfig;
+
+    let rule = immediate_rule("buy", "FOK", "BUY", "total_pusd", "2.48");
+    let f = immediate_fixture(vec![rule]).unwrap();
+    assert_eq!(f.run()["orders_log"][0]["state"], "FILLED");
+    let strategy = &f.config["strategy"];
+    let manifest = StrategyManifest::from_json(
+        &Json::parse(&strategy["manifest"].to_string()).unwrap(),
+    ).unwrap();
+    manifest.verify().unwrap();
+    assert!(manifest.check_service_eligibility().is_err());
+
+    let path = f.dir.join("worker.json");
+    for mode in ["PAPER", "LIVE_CONTROLLED", "LIVE"] {
+        let worker = json!({
+            "mode":mode,"strategy_id":strategy["id"],"manifest":strategy["manifest"],
+            "program":strategy["program"],"logical_run":f.config["logical_run"],
+            "venue":"polymarket","product":"PREDICTION_CLAIM","instrument":f.config["base"],
+            "service_addr":"127.0.0.1:1","token":"fixture","boot_file":f.dir.join("boot"),
+            "state_path":f.dir.join("state"),"log_path":f.dir.join("log"),"ready_file":f.dir.join("ready")
+        });
+        fs::write(&path, worker.to_string()).unwrap();
+        let err = WorkerConfig::load(&path).err().expect("projection must stay offline");
+        assert!(err.to_string().contains("projection is Backtest-only"), "{mode}: {err}");
+    }
+}
+
+#[test]
+fn prediction_projection_charges_quote_fees_on_each_side() {
+    fn check_balances(report: &Value, cash: &str, shares: &str) {
+        let balances = report["ledger"]["strategies"][0]["balances"].as_array().unwrap();
+        assert_eq!(balances.len(), 2);
+        for row in balances {
+            assert_eq!(row["reserved"], "0");
+            assert_eq!(row["free"], if row["asset"] == "pUSD" { cash } else { shares });
+        }
+    }
+
+    let mut buy = immediate_fixture(vec![immediate_rule("buy", "FOK", "BUY", "total_pusd", "2.604")]).unwrap();
+    buy.config["fee_bps"] = json!(500);
+    let report = buy.run();
+    let fills = report["fills_log"].as_array().unwrap();
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0]["fee"], "0.02499");
+    assert_eq!(fills[1]["fee"], "0.0375");
+    assert!(fills.iter().all(|r| r["fee_asset"] == "pUSD"));
+    check_balances(&report, "97.45751", "9");
+
+    let mut sell = immediate_fixture(vec![immediate_rule("sell", "FOK", "SELL", "quantity", "3")]).unwrap();
+    sell.config["fee_bps"] = json!(500);
+    let report = sell.run();
+    let fill = &report["fills_log"][0];
+    assert_eq!(fill["gross_quote"], "1.44");
+    assert_eq!(fill["fee_asset"], "pUSD");
+    assert_eq!(fill["fee"], "0.03744");
+    check_balances(&report, "101.40256", "1");
+
+    let rule = immediate_rule("off-grid", "FAK", "SELL", "quantity", "3.011");
+    let rejected = immediate_fixture(vec![rule]).unwrap().run();
+    assert_eq!(rejected["orders_log"][0]["venue_disposition"], "PREDICTION_WIRE_GRID", "{}", rejected["orders_log"]);
+    check_balances(&rejected, "100", "4");
 }

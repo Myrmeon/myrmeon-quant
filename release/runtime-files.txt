@@ -41,6 +41,17 @@ docs/command-reference.md
 docs/cpu-affinity.md
 docs/credentials.md
 docs/lane-operations.md
+docs/interval.md
+docs/interval-rollover.md
+docs/interval-series.md
+docs/interval-validation.md
+examples/interval/series.json
+examples/interval/public-prices.json
+examples/interval/series-paper.json
+examples/interval/series-preview.json
+examples/interval/portfolio.json
+examples/interval/dual.json
+examples/interval/demo.jsonl
 docs/execution-protection.md
 docs/fault-observations.md
 docs/research-parameters.md
@@ -155,6 +166,7 @@ native/myrmeon-runtime/sql/myrmeon-journal-prefix-1.up.sql => sql/myrmeon-journa
 tools/research/README.md
 tools/research/binance/README.md
 tools/research/binance/tardis_snapshot_replay.py
+tools/research/interval_summary.py
 tools/research/polymarket/README.md
 tools/research/polymarket/capture.py
 tools/research/polymarket/holdout.py

@@ -57,7 +57,13 @@ fn compose(doc: &Json) -> Result<Json> {
         caps.push("PREDICTION_BUDGET_BUY".into());
     }
     let native_orders = program.rules.iter().any(|r| matches!(r.action, RuleAction::PlaceNative { .. }));
-    if native_orders {
+    let project = doc.config_bool("prediction_immediate_replay")?.unwrap_or(false);
+    if project {
+        if !native_orders || product != Product::PredictionClaim || scope.str_field("venue")? != "polymarket" {
+            return Err(EconError::Unsupported("prediction immediate replay requires Polymarket native actions"));
+        }
+        caps.push(myrmeon_core::native_order::NativeOrder::PREDICTION_REPLAY.into());
+    } else if native_orders {
         caps.push(myrmeon_core::native_order::NativeOrder::CAPABILITY.into());
     }
     let registry = builtins::registry()?;
@@ -80,7 +86,13 @@ fn compose(doc: &Json) -> Result<Json> {
         if let Some(v)=request.config_integer_in("max_actions",1,16)? { limits.max_actions=v as u32; }
     }
     manifest.order_deadline_ns = doc.config_integer_in("order_deadline_ns", 1, i64::MAX)?;
-    if native_orders {
+    if project {
+        if manifest.order_deadline_ns.is_none() || !manifest.mode_compat.iter().any(|mode| mode == "BACKTEST") {
+            return Err(EconError::Unsupported("prediction replay needs a deadline and Backtest-compatible components"));
+        }
+        manifest.mode_compat = vec!["BACKTEST".into()];
+        manifest.native_program_digest = Some(program.digest());
+    } else if native_orders {
         if manifest.order_deadline_ns.is_none() || !(manifest.mode_compat.iter().any(|mode| mode == "LIVE_CONTROLLED")
             || manifest.allow_managed_ordered_candle(&registry)) {
             return Err(EconError::Unsupported("native order composition needs an explicit dispatch deadline and live-capable components"));
@@ -177,6 +189,17 @@ pub fn run() -> Result<Json> {
     match doc.str_field("action")? {
         "compose" => compose(&doc),
         "history" => history(&doc),
+        #[cfg(feature = "interval")]
+        "interval" => crate::backtest::interval::run(&doc),
+        #[cfg(feature = "interval")]
+        "interval_portfolio" => {
+            use myrmeon_core::strategy::interval::portfolio;
+            let spec = serde_json::from_str(&doc.canonical_string())
+                .map_err(|e| EconError::InvalidInput(format!("portfolio request: {e}")))?;
+            let result = portfolio::replay(&spec)
+                .map_err(|e| EconError::InvalidInput(e.to_string()))?;
+            Json::parse(&result.to_string())
+        },
         "normalize_parquet" => crate::historical_parquet::normalize(
             &HistoricalFeedConfig::from_json(required(&doc, "feed")?)?,
             doc.config_bool("reader_archive")?.unwrap_or(false),

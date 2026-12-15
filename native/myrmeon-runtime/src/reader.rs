@@ -130,7 +130,9 @@ pub struct ReaderConfig {
 
 impl ReaderConfig {
     pub fn load(path: &Path) -> Result<ReaderConfig> {
-        let value = jsonutil::load(path)?;
+        Self::from_settings(jsonutil::load(path)?)
+    }
+    pub(crate) fn from_settings(value: Json) -> Result<ReaderConfig> {
         let integer = |key: &str, default: i64| -> Result<i64> {
             value.get(key).map(|_| value.int_field(key)).transpose().map(|v| v.unwrap_or(default))
         };
@@ -2202,6 +2204,7 @@ impl RefreshRuntime {
 }
 
 fn run_wire(
+    pair: Option<crate::polymarket::feed::PairInput>,
     config: &ReaderConfig,
     outbox: &PublishOutbox,
     archive: &RawArchive,
@@ -2210,9 +2213,12 @@ fn run_wire(
     fault_context: &crate::faults::Context,
     faults: &Arc<crate::faults::Observer>,
 ) -> Result<()> {
+    let managed_pair = pair.is_some();
     let identity = ReaderScope::new(config)?;
     let mut adapter: Box<dyn ReaderFeed> = if config.wire_protocol.as_deref() == Some("polymarket") {
-        Box::new(crate::polymarket::feed::Feed::new(config, archive)?)
+        let mut feed = crate::polymarket::feed::Feed::new(config, archive)?;
+        feed.pair = pair;
+        Box::new(feed)
     } else {
         let mut binance = wire_adapter(config)?;
         binance.set_timeline(TimelineId::new(config.timeline.clone())?);
@@ -2433,7 +2439,16 @@ fn run_wire(
                 last_cut_ref = None;
                 rebuilding_book = true;
             }
-            if adapter.is_public_ws_source() {
+            if managed_pair {
+                // Both outcomes share one socket. Retire this generation after
+                // publishing the gap even if subsequent deltas keep arriving.
+                return Err(EconError::Unsupported("managed outcome requires a new snapshot"));
+            }
+            if event.continuity.reason.starts_with("NEX_") && adapter.is_public_feed() {
+                // Re-subscribe through the bounded reconnect path after publishing the gap.
+                // If exhausted, deltas stay blocked until a verified full snapshot arrives.
+                adapter.restart_book_stream()?;
+            } else if adapter.is_public_ws_source() {
                 if resync_from_snapshot(
                     config,
                     &identity,
@@ -2556,7 +2571,10 @@ fn run_wire(
     Ok(())
 }
 pub fn run(config_path: &Path) -> Result<()> {
-    let config = ReaderConfig::load(config_path)?;
+    run_config(ReaderConfig::load(config_path)?, None)
+}
+
+pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::feed::PairInput>) -> Result<()> {
     let archive_only = config.capture_duration_ms.is_some();
     std::fs::create_dir_all(&config.raw_dir)
         .map_err(|e| EconError::InvalidInput(format!("raw dir: {e}")))?;
@@ -2612,7 +2630,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             }
             run_legacy(&config, &rows, &outbox, &archive, &mut stats, &mut capture)
         } else {
-            run_wire(&config, &outbox, &archive, &mut stats, &mut capture,
+            run_wire(pair, &config, &outbox, &archive, &mut stats, &mut capture,
                 &fault_context, publication_faults.as_ref().expect("wire fault observer"))
         }
     })();

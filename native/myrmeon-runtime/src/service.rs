@@ -226,6 +226,12 @@ fn parse_market_sources(
 
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
+    #[cfg(feature = "interval")]
+    pub interval_paper: Option<Json>,
+    #[cfg(feature="interval")]
+    pub rolling_source: Option<Json>,
+    #[cfg(feature="interval")]
+    rolling_opening:Option<Json>,
     pub execution_authorizations: Vec<myrmeon_core::strategy::ExecutionAuthorization>,
     pub spot_instruments: BTreeMap<String, (String, BTreeSet<String>)>,
     pub spot_fees: myrmeon_core::event::SpotFeePolicy,
@@ -352,6 +358,33 @@ impl ServiceConfig {
 
     pub fn load(path: &Path) -> Result<ServiceConfig> {
         let value = jsonutil::load(path)?;
+        // The authenticated operator document pins all parameters except
+        // the identities derived by the Service from official public data.
+        let lane_identity = Digest::of_json(&value);
+        #[cfg(feature="interval")]
+        let rolling_source = crate::interval_rollover::authority::rolling(&value).then(||value.clone());
+        #[cfg(feature = "interval")]
+        let rolling_opening=if let Some(src)=&rolling_source {
+            let path=PathBuf::from(src.str_field("status_file")?);
+            let sealed=if path.with_extension("epoch").try_exists().map_err(|e|EconError::InvalidInput(e.to_string()))?{
+                jsonutil::load(&path.with_extension("opening.json"))?
+            }else{
+                let proof=crate::interval_rollover::authority::discover(src,0).map_err(|e|EconError::InvalidInput(e.to_string()))?;
+                Json::object().set("authority",Json::str(lane_identity.hex())).set("proof",Json::str(proof))
+            };
+            if sealed.str_field("authority")?!=lane_identity.hex(){return Err(EconError::Unsupported("rolling authority changed"));}
+            Some(sealed)
+        }else{None};
+        #[cfg(feature="interval")]
+        let value=if let Some(opening)=&rolling_opening {
+            crate::interval_rollover::authority::derive_window(&value,0,opening.str_field("proof")?).map_err(|e|EconError::InvalidInput(e.to_string()))?
+        }else if value.get("series_authority").is_some() {
+            crate::interval_rollover::authority::expand(&value).map_err(|e|EconError::InvalidInput(e.to_string()))?
+        } else {value};
+        #[cfg(not(feature = "interval"))]
+        if value.get("interval_paper").is_some() || value.get("series_authority").is_some() {
+            return Err(EconError::Unsupported("interval Paper feature required"));
+        }
         let domain = jsonutil::object(&value, "domain")?;
         let limits = jsonutil::object(&value, "limits")?;
         let capital = jsonutil::object(&value, "capital")?;
@@ -544,6 +577,12 @@ impl ServiceConfig {
             return Err(EconError::Unsupported("capital management requires an exclusive native account owner with recovery and no static strategy grants"));
         }
         Ok(ServiceConfig {
+            #[cfg(feature = "interval")]
+            interval_paper: value.get("interval_paper").cloned(),
+            #[cfg(feature="interval")]
+            rolling_source,
+            #[cfg(feature="interval")]
+            rolling_opening,
             perp_margin,
             perp_hedge_mode,
             perp_execution_policies,
@@ -595,7 +634,7 @@ impl ServiceConfig {
             live_programs,
             live_strategy_expiries,
             single_contract,
-            live_config_digest: official.map(|_| Digest::of_json(&value)),
+            live_config_digest: official.map(|_| lane_identity),
             live_opening_digest: official.map(|_| Digest::of_json(&Json::array(["logical_run","timeline","domain","base","quote","balances","allocations","inventory","client_namespace"]
                 .iter().map(|key| value.get(key).cloned().unwrap_or(Json::Null)).collect()))),
             venue_token: if binance.is_some() || polymarket.is_some() { String::new() } else { jsonutil::string(venue, "token")? },
@@ -3507,6 +3546,10 @@ impl ServiceTrace {
 }
 
 struct Session {
+    #[cfg(feature="interval")]
+    reader_closed: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature="interval")]
+    managed_reader:bool,
     capital_capability: Option<crate::credentials::capital_access::Capability>,
     /// Updated only by the authenticated owner's accepted Core receipts. The installation
     /// history scan already checks legacy rows; checkpoint ACKs need no new history scan.
@@ -3670,7 +3713,7 @@ enum Event {
     FinancialReady,
     HistoricalOrderLoaded(order_archive::LookupResult),
     UrgentIngressReady,
-    SessionAccepted(u64, PeerRole, TcpStream, Option<crate::credentials::capital_access::Capability>),
+    SessionAccepted(u64, PeerRole, bool, TcpStream, Option<crate::credentials::capital_access::Capability>, Arc<std::sync::atomic::AtomicBool>),
     Session(u64, Json, Option<ReaderIngressSample>),
     SessionClosed(u64),
     ReaderIngressOverflow { session_id: u64, frame_kind: String, wire_bytes: usize },
@@ -3842,6 +3885,12 @@ fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
 }
 
 struct Runtime {
+    #[cfg(feature = "interval")]
+    interval_paper: Option<crate::interval_paper::Pin>,
+    #[cfg(feature="interval")]
+    series_worker: Option<controlled_series::WorkerOwner>,
+    #[cfg(all(feature="interval",feature="polymarket-native"))]
+    rolling:Option<controlled_series::rolling::State>,
     protection: protection::Protection,
     stop_durability:Option<bool>,
     faults: faults::Context,
@@ -3871,6 +3920,9 @@ struct Runtime {
     durable_fences: BTreeMap<StrategyId, &'static str>,
     restart_grants: BTreeMap<StrategyId, (Digest, Digest)>,
     single_execution: Option<SingleExecution>,
+    // Only controlled rolling series. Never replay this transient send queue.
+    #[cfg(feature = "interval")]
+    pending_series: VecDeque<(u64, (myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>, Option<Digest>))>,
     execution_books: BTreeMap<InstrumentId,MarketCut>,
     paper_mark: Option<paper_margin::ReaderMark>,
     paper_stop_witness: Option<Json>,
@@ -4120,6 +4172,15 @@ fn write_status(runtime: &Runtime) {
     let status = if runtime.capital_owner.is_some() {
         status.set("capital_workers", capital::worker_status(runtime))
     } else { status };
+    #[cfg(feature = "interval")]
+    #[cfg(feature="polymarket-native")]
+    let status=if let Some(state)=&runtime.rolling {
+        status.set("controlled_discovery_waiting",Json::Bool(state.awaiting))
+    }else{status};
+    #[cfg(feature="interval")]
+    let status = if let Some(balance)=runtime.interval_paper.as_ref().and_then(|p|p.controlled_balance(runtime.core())) {
+        status.set("controlled_series_balance",balance)
+    } else {status};
     let status = attach_observability(runtime, status);
     runtime.diagnostics.post(Diagnostic::Snapshot(runtime.config.status_file.clone(),status));
 }
@@ -4417,6 +4478,13 @@ fn broadcast_cut(
         }
         let view = account_view_for(runtime, strategy, session.execution_instrument.as_ref());
         let mut message = protocol::market_cut(cut, Some(view)).set("source_product",Json::str(product.as_str()));
+        #[cfg(feature = "interval")]
+        if let Some(ready)=runtime.interval_paper.as_ref().and_then(|p|p.pair_book_ready(&cut.instrument)) {
+            // Deliver observations even before registration. A delta cannot make an
+            // old pre-ACK snapshot executable, and omitted flags default to false.
+            message=message.set("interval_pair_book_ready",Json::Bool(ready &&
+                runtime.execution_books.get(&cut.instrument).is_some_and(|b|b.cut_ref==cut.cut_ref)));
+        }
         if let Some(utc) = reader_utc {
             // Diagnostic origin timestamp: lets the Worker/trace measure Reader鈫扺orker
             // delivery latency without changing any decision, quality or financial field.
@@ -4726,6 +4794,23 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
             runtime.journal_awaiting_ack = false;
             runtime.journal_blocked = false;
             let released = runtime.journal.take_released();
+            #[cfg(feature = "interval")]
+            if runtime.interval_paper.is_some() {
+                for event in &released {
+                    if event.event_type == myrmeon_core::event::DomainEventType::IntervalPairRegistered
+                        && runtime.core_mut().acknowledge_interval_pair(event).and_then(|_| {
+                            #[cfg(feature="polymarket-native")]
+                            controlled_series::rolling::released(runtime)?;
+                            Ok(())
+                        }).is_err() {
+                        runtime.stopped=true;
+                        runtime.send_control="UNKNOWN_CONTROL";
+                        runtime.gateway.stop();
+                        runtime.diagnostics.append(runtime.config.status_file.with_extension("management.log"),
+                            &protocol::error_message("INTERVAL_PAIR_ACK_MISMATCH","reconcile series registration"));
+                    }
+                }
+            }
             capital::acknowledged(runtime, &released);
             if !runtime.journal.has_outstanding() {
                 runtime.journal_wait_since = None;
@@ -4741,6 +4826,19 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
                             flush_core_events(runtime);
                         }
                     }
+                }
+                #[cfg(feature = "interval")]
+                while let Some((order, ticket, lease)) = take_durable_series(
+                    &mut runtime.pending_series, runtime.journal.durable_prefix(),
+                ) {
+                    // A still-valid account observation cannot clear an unresolved venue report.
+                    if runtime.core().capital_domain_uncertain() {
+                        runtime.gateway.fence_series_risk(&order.strategy_instance, std::iter::once(order.logical_order_id));
+                    }
+                    // Original market ticket and absolute order deadline still apply.
+                    let now = runtime.authority.now().ticks_ns;
+                    submit_placement_with_capital(runtime, &order, ticket, now, lease);
+                    flush_core_events(runtime);
                 }
                 if runtime.core().archived_order_count() > 0 {
                     let durable = runtime.journal.durable_prefix();
@@ -4858,6 +4956,13 @@ fn flush_core_events(runtime: &mut Runtime) {
                 batch.events.extend(runtime.core_mut().drain_events());
             }
             sync_journal(runtime, batch.events);
+            #[cfg(feature = "interval")]
+            if let Some(pin) = &mut runtime.interval_paper {
+                if let Some(&id) = runtime.worker_by_strategy.get(&pin.strategy) {
+                    let core = runtime.domains.core(&runtime.risk_domain).expect("installed economic lane");
+                    pin.confirmed(core, runtime.authority.utc_now_ns(), |msg| send_to_id(&runtime.sessions, id, &msg));
+                }
+            }
         } else {
             runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
                 &Json::object()
@@ -5584,10 +5689,16 @@ fn handle_request_recovery(
     write_status(runtime);
 }
 
+#[cfg(feature="interval")]
+mod controlled_series;
 fn trusted_execution_authorization(runtime:&Runtime, strategy:&StrategyId) -> Option<myrmeon_core::strategy::ExecutionAuthorization> {
     if capital::managed(runtime, strategy) { return capital::execution_authorization(runtime, strategy); }
     if lifecycle::managed(runtime,strategy.as_str()) { return lifecycle::execution_authorization(runtime,strategy); }
     let mut grant = runtime.config.execution_authorizations.iter().find(|grant| &grant.strategy_id==strategy).cloned()?;
+    #[cfg(feature="interval")]
+    if runtime.restore.epoch>1 && controlled_series::policy(&runtime.config).is_some() {
+        grant.auth_generation=runtime.core().auth_generation();
+    }
     if runtime.config.mode == Mode::Live && runtime.restore.epoch > 1 && (runtime.stopped || runtime.restart_grants.contains_key(strategy)) {
         // A stopped lane can prepare the pinned strategy. Only a consumed strategy-specific
         // reauthorization enables this generation, and the proposal gate also checks the session.
@@ -5657,6 +5768,13 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
         runtime.authority.utc_now_ns(), Some(&expected)) {
         return deny(error.as_str());
     }
+    #[cfg(feature="interval")]
+    if live && runtime.config.rolling_source.is_some() {
+        // Only the exact ready Worker that consumed approval can cross this boundary.
+        let id=runtime.worker_by_strategy[&strategy];
+        runtime.sessions.get_mut(&id).unwrap().ready_generation=Some(next);
+        runtime.interval_paper.as_mut().unwrap().advance_recovery_cut(runtime.authority.utc_now_ns());
+    }
     install_scoped_restart(runtime, &strategy, manifest, program, next, first);
     let reply = control_result(&command.command_id, "AUTHORIZED", if live { "LIVE_SEND_REAUTHORIZATION_CONSUMED" } else { "PAPER_RESTART_APPROVAL_CONSUMED" })
         .set("strategy", Json::str(strategy.as_str())).set("generation", Json::int(next as i64));
@@ -5666,11 +5784,31 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
 }
 
 fn fresh_execution_source(runtime: &Runtime, session: &Session) -> bool {
-    session.execution_instrument.as_ref().is_some_and(|instrument| {
+    let fresh=|instrument:&InstrumentId| {
         runtime.execution_book_sources.get(instrument).is_some_and(|(id, deadline)| {
-            Instant::now() < *deadline && runtime.sessions.get(id).is_some_and(|reader| reader.role == PeerRole::Reader)
+            Instant::now() < *deadline && runtime.sessions.get(id).is_some_and(|reader| {
+                #[cfg(feature="interval")]
+                if reader.reader_closed.load(std::sync::atomic::Ordering::Acquire){return false;}
+                reader.role == PeerRole::Reader
+            })
         }) && runtime.execution_books.get(instrument).is_some_and(|book| !book.bids.is_empty() && !book.asks.is_empty())
-    })
+    };
+    #[cfg(feature="interval")]
+    if runtime.config.rolling_source.is_some() && (runtime.config.mode==Mode::Live || controlled_series::managed(&runtime.config)) {
+        let now=runtime.authority.utc_now_ns();
+        return runtime.interval_paper.as_ref().is_some_and(|pin| session.strategy.as_ref()==Some(&pin.strategy)
+            && pin.fresh_rolling_pair(now,|id,max_age| {
+                if !fresh(id) { return None; }
+                let book=runtime.execution_books.get(id)?;
+                let cut=&book.cut_ref;
+                let at=cut.occurred_at_ns?;
+                if at>now || cut.received_at_ns>now || cut.available_at_ns>now || cut.original_deadline_ns<=now
+                    || now.saturating_sub(at.min(cut.received_at_ns))>=max_age
+                    || book.bids.first()?.price>=book.asks.first()?.price { return None; }
+                Some(cut.source_generation)
+            }));
+    }
+    session.execution_instrument.as_ref().is_some_and(fresh)
 }
 
 fn install_scoped_restart(runtime: &mut Runtime, strategy: &StrategyId, manifest: Digest,
@@ -5826,13 +5964,30 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         );
         return true;
     };
-    if let Err(err) = manifest.verify() {
+    if let Err(err) = manifest.verify().and_then(|_| manifest.check_service_eligibility()) {
         send_to_id(
             &runtime.sessions,
             session_id,
             &protocol::error_message("MANIFEST_REJECTED", &err.to_string()),
         );
         return true;
+    }
+    #[cfg(feature="interval")]
+    let rejoin=controlled_series::worker_rejoin(runtime,&strategy,message);
+    #[cfg(feature="interval")]
+    let resume_from=rejoin.or_else(|| controlled_series::prepare(runtime,&strategy,message));
+    #[cfg(feature = "interval")]
+    {
+        let pin = runtime.interval_paper.as_ref().filter(|p| p.strategy == strategy);
+        if pin.map_or(protocol::kind(message) == Ok(crate::interval_paper::INSTALL),
+            |p| p.install != *message || (runtime.series_worker.is_some() && rejoin.is_none())
+                || (p.used && rejoin.is_none()) || (resume_from.is_none() && (p.prior_exposure(runtime.core()) ||
+                runtime.core().worker_decision_history(&strategy, &manifest.strategy_version).next().is_some() ||
+                (runtime.restore.epoch>1 && (controlled_series::policy(&runtime.config).is_some() || runtime.config.rolling_source.is_some() && runtime.config.mode==Mode::Live))))) {
+            send_to_id(&runtime.sessions, session_id, &protocol::error_message(
+                "INTERVAL_INSTALL_DENIED", "missing or mismatched interval pin, or prior attempt requires reconciliation"));
+            return true;
+        }
     }
     let grant=trusted_execution_authorization(runtime,&strategy);
     if let Some(contract) = runtime.config.single_contract.as_ref().filter(|contract| contract.strategy == strategy) {
@@ -5893,6 +6048,13 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
                         && declared.instrument == binding.instrument
                         && declared.schema_version == binding.schema_version
                 }
+                // A managed book may announce before the reference Reader or its sibling.
+                // Only the exact pre-approved installation may await an absent source.
+                // Never override a conflicting announcement or fabricate market data.
+                #[cfg(feature="interval")]
+                None if controlled_series::managed(&runtime.config) =>
+                    runtime.interval_paper.as_ref().is_some_and(|p|p.install==*message && p.bindings.contains(binding))
+                    && authorize_binding(runtime,binding).is_ok(),
                 None => false,
             };
             if !supported {
@@ -6313,7 +6475,18 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         } else { "ORDERED_AD_V2" };
         welcome.set("model_adoption_protocol", Json::str(protocol))
     } else { welcome };
+    #[cfg(feature="interval")]
+    let welcome=if let Some(start)=resume_from {
+        runtime.interval_paper.as_mut().unwrap().used=true;
+        welcome.set("controlled_resume_from_ns",Json::int(start))
+    } else {welcome};
+    #[cfg(feature="interval")]
+    let welcome = controlled_series::installed(runtime,&strategy,session_id,rejoin,welcome);
     send_to_id(&runtime.sessions, session_id, &welcome);
+    #[cfg(all(feature="interval",feature="polymarket-native"))]
+    if controlled_series::rolling::catch_up(runtime,session_id,&strategy).is_err(){
+        runtime.stopped=true;runtime.send_control="UNKNOWN_CONTROL";runtime.gateway.stop();return true;
+    }
     if let (Some(frames), Some(session)) = (replay, runtime.sessions.get(&session_id)) {
         for (index, frame) in frames.into_iter().enumerate() {
             // The old writer may have left queued/offline frames in the exact input history
@@ -6451,12 +6624,37 @@ fn submit_placement(runtime: &mut Runtime, order: &myrmeon_core::event::Approved
     submit_placement_with_capital(runtime, order, ticket, queued_mono_ns, None);
 }
 
+#[cfg(feature = "interval")]
+fn take_durable_series<T>(pending: &mut VecDeque<(u64,T)>, durable: u64) -> Option<T> {
+    if pending.front()?.0 > durable { return None; }
+    pending.pop_front().map(|(_, placement)| placement)
+}
+
+#[cfg(all(test, feature = "interval"))]
+#[test]
+fn interval_placement_only_after_verified_prefix_once() {
+    let mut queue = VecDeque::from([(10, "first"), (14, "second")]);
+    assert_eq!(take_durable_series(&mut queue, 9), None);
+    assert_eq!(take_durable_series(&mut queue, 10), Some("first"));
+    assert_eq!(take_durable_series(&mut queue, 10), None);
+    // Restart drops the queue. Recovery reconciles the durable order, never resubmits it.
+    drop(queue);
+    assert_eq!(take_durable_series::<&str>(&mut VecDeque::new(), 14), None);
+}
+
 fn submit_placement_with_capital(runtime: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef,
     ticket: Option<MarketTicket>, queued_mono_ns: i64, lease: Option<Digest>) {
-    match runtime
-        .gateway
-        .submit_with_capital_lease(order.clone(), ticket, queued_mono_ns, lease)
-    {
+    #[cfg(feature = "interval")]
+    let terms = runtime.interval_paper.as_ref()
+        .filter(|pin| pin.strategy == order.strategy_instance).and_then(|pin| pin.terms_for(order.logical_order_id));
+    #[cfg(feature = "interval")]
+    let result = match terms {
+        Some(terms) => runtime.gateway.submit_interval_paper(order.clone(), ticket, queued_mono_ns, lease, terms),
+        None => runtime.gateway.submit_with_capital_lease(order.clone(), ticket, queued_mono_ns, lease),
+    };
+    #[cfg(not(feature = "interval"))]
+    let result = runtime.gateway.submit_with_capital_lease(order.clone(), ticket, queued_mono_ns, lease);
+    match result {
         gateway::SubmitAttemptOutcome::PendingHandoff => {
             // The single legal pending handoff with the same identity.
         }
@@ -6577,6 +6775,17 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         || session.ready_generation != Some(runtime.core().auth_generation())) {
         return refuse_proposal(runtime, session_id, &proposal, "SCOPED_RESTART_GRANT_REQUIRED");
     }
+    #[cfg(feature="interval")]
+    if runtime.series_worker.as_ref().is_some_and(|w|w.id==session_id)
+        && session.reader_closed.load(std::sync::atomic::Ordering::Acquire) {
+        return refuse_proposal(runtime, session_id, &proposal, "INTERVAL_WORKER_DISCONNECTED");
+    }
+    #[cfg(feature="interval")]
+    if runtime.series_worker.as_ref().is_some_and(|w|w.id==session_id && w.rejoined)
+        && (session.ready_generation!=Some(runtime.core().auth_generation())
+            || !controlled_series::worker_safe(runtime,&proposal.strategy_instance)) {
+        return refuse_proposal(runtime, session_id, &proposal, "INTERVAL_REJOIN_NOT_VERIFIED");
+    }
     if !lifecycle::admit(runtime,&proposal.strategy_instance,session_id){return refuse_proposal(runtime,session_id,&proposal,"STRATEGY_NOT_ACTIVE");}
     // The service-side send gate is checked before the Core: while the lane is stopped or
     // the economic restore is incomplete no order may even be approved into the writer.
@@ -6627,10 +6836,31 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
     }
     let capital_lease = capital_lease.filter(|_| capital_placement);
     let mut deadline=validity.as_ref().map(|validity|validity.deadline_mono_ns);
+    #[cfg(feature = "interval")]
+    let grid_time = if let Some(pin) = runtime.interval_paper.as_mut().filter(|p| p.strategy == proposal.strategy_instance) {
+        let current = pin.current_target(&proposal).and_then(|i| runtime.execution_books.get(i));
+        if current.is_none_or(|book| book.cut_ref != proposal.cut_ref ||
+            proposal.dependencies != [protocol::execution_price_ref(book, runtime.config.product)]) {
+            return refuse_proposal(runtime, session_id, &proposal, "INTERVAL_EXECUTION_BOOK_CHANGED");
+        }
+        let core = runtime.domains.core(&runtime.risk_domain).expect("installed economic lane");
+        let (t, ns) = match pin.authorize_interval(&proposal, message, runtime.authority.utc_now_ns(), core, &runtime.execution_books) {
+            Ok(pair) => pair,
+            Err(code) => return refuse_proposal(runtime, session_id, &proposal, code),
+        };
+        let Some(bound) = mono.ticks_ns.checked_add(ns) else {
+            return refuse_proposal(runtime, session_id, &proposal, "INTERVAL_INVALID_EXPIRED_OR_USED");
+        };
+        deadline = deadline.map(|d| d.min(bound));
+        Some(t)
+    } else { None };
     // A typed proposal retains its original trigger cut identity, but the trusted
     // Service observation (not the older cut timestamp) is the decision time.
     let typed_execution = validity.as_ref().and_then(|validity|validity.typed.as_ref());
     let logical = typed_execution.map_or_else(|| proposal.cut_ref.logical_time.clone(), |(time,_)|time.clone());
+    // Keep the actual (older) execution cut as evidence, but book the decision on its grid.
+    #[cfg(feature = "interval")]
+    let logical = if let Some(t) = grid_time { LogicalTime::new(logical.timeline_id, t) } else { logical };
     if proposal.actions.iter().any(|a|matches!(a,Action::Cancel{..})) && runtime.config.binance.is_none() && runtime.config.polymarket.is_none() {
         return refuse_proposal(runtime,session_id,&proposal,"CANCEL_TRANSPORT_UNAVAILABLE");
     }
@@ -6646,7 +6876,15 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
     if proposal.actions.iter().any(|action| {
         let Action::PlaceNative { instrument, side, total_pusd, reduce_only, native_order, .. } = action else { return false };
         !runtime.sessions.get(&session_id).is_some_and(|session| {
-            session.execution_instrument.as_ref() == Some(instrument) && session.native_rules.iter().any(|rule| {
+            let execution = session.execution_instrument.as_ref();
+            // Only a slot that passed authorize_interval and the exact current
+            // execution-book check above can select its own pre-approved token.
+            #[cfg(feature = "interval")]
+            let execution = if grid_time.is_some() {
+                runtime.interval_paper.as_ref().filter(|pin| pin.strategy == proposal.strategy_instance)
+                    .and_then(|pin| pin.current_target(&proposal))
+            } else { execution };
+            execution == Some(instrument) && session.native_rules.iter().any(|rule| {
                 matches!(rule, myrmeon_core::strategy::RuleAction::PlaceNative {
                     side: approved_side, total_pusd: approved_budget, reduce_only: approved_reduction, native_order: approved_terms, ..
                 } if side == approved_side && reduce_only == approved_reduction && native_order == approved_terms
@@ -6821,6 +7059,13 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             }
             let submission_refs: Vec<myrmeon_core::event::ApprovedOrderRef> =
                 admission.submission_refs().to_vec();
+            #[cfg(feature = "interval")]
+            if let Some(pin) = runtime.interval_paper.as_mut().filter(|p| p.strategy == proposal.strategy_instance) {
+                if proposal.auth_generation == current_auth_generation
+                    && !matches!(receipt.disposition, Disposition::Duplicate | Disposition::Conflict { .. }) {
+                    pin.admitted(&proposal, &submission_refs);
+                }
+            }
             let queued_mono_ns = runtime.authority.now().ticks_ns;
             for cancel in &admission.cancel_intents {
                 let outcome = runtime
@@ -6868,6 +7113,24 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             } else {
                 for order in &submission_refs {
                     let ticket = market_tickets.get(&order.instrument).cloned();
+                #[cfg(feature = "interval")]
+                if runtime.interval_paper.as_ref().is_some_and(|pin| pin.strategy == order.strategy_instance)
+                    && runtime.config.interval_paper.as_ref().is_some_and(|s| matches!(s.str_field("schema"),Ok("interval-controlled/3"|"interval-live/3")))
+                {
+                    // The ingress thread can observe EOF before a priority Journal ACK.
+                    // Bind both Readers and the submitting Worker now, before delivery to the writer.
+                    let legs=runtime.interval_paper.as_ref().and_then(|pin|pin.pair_instruments(&order.instrument));
+                    let owner=|id:&InstrumentId|runtime.execution_book_sources.get(id)
+                        .and_then(|(sid,_)|runtime.sessions.get(sid))
+                        .filter(|s|s.role==PeerRole::Reader).map(|s|s.reader_closed.clone());
+                    let worker=runtime.sessions.get(&session_id).map(|s|s.reader_closed.clone());
+                    if let (Some([Some(a),Some(b)]),Some(w))=(legs.map(|pair|pair.map(owner)),worker){
+                        runtime.gateway.bind_series_sessions(order.logical_order_id,[a,b,w]);
+                    }else{runtime.gateway.invalidate_series_order(order.logical_order_id);}
+                    let through = runtime.core().seq().max(receipt.accepted_cursor);
+                    runtime.pending_series.push_back((through, (order.clone(), ticket, capital_lease)));
+                    continue;
+                }
                     submit_placement_with_capital(runtime, order, ticket, queued_mono_ns, capital_lease);
                 }
             }
@@ -6972,6 +7235,13 @@ fn handle_reader_capability(runtime: &mut Runtime, session_id: u64, message: &Js
         );
         return false;
     };
+    #[cfg(feature="interval")]
+    if controlled_series::managed(&runtime.config) && capability.bindings.iter().any(|b|
+        (b.venue.as_str()=="polymarket" && b.product==Product::PredictionClaim)
+            != runtime.sessions.get(&session_id).is_some_and(|s|s.managed_reader)) {
+        send_to_id(&runtime.sessions,session_id,&protocol::error_message("SERIES_READER_SCOPE","managed outcome requires internal Reader"));
+        return false;
+    }
     for binding in &capability.bindings {
         if let Err(reason) = authorize_binding(runtime, binding) {
             runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
@@ -7112,6 +7382,16 @@ fn handle_market_event(runtime: &mut Runtime, session_id: u64, message: &Json) -
     }
     paper_margin::observe(runtime, session_id, &events, message);
     lifecycle::capture(runtime,&events);
+    #[cfg(feature = "interval")]
+    if let Some(pin) = runtime.interval_paper.as_mut() {
+        pin.observe(&events, false);
+        for e in &events {
+            if matches!(e.binding.channel, ChannelKind::BookSnapshot | ChannelKind::BookDelta)
+                && pin.pair_book_ready(&e.binding.instrument) == Some(false) {
+                pin.fence_series_books(Some(&e.binding.instrument), true, &runtime.gateway);
+            }
+        }
+    }
     runtime.market_stats.typed_frames_received += 1;
     runtime.market_stats.typed_events_received += events.len() as u64;
     let gap = events
@@ -7184,6 +7464,9 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
     }
     let source_scope = normal_cut_source_scope(&cut);
     let reader = runtime.reader_sources.get(&session_id);
+    #[cfg(feature="interval")]
+    if controlled_series::managed(&runtime.config) && cut.venue.as_str()=="polymarket"
+        && (reader.is_none() || !runtime.sessions.get(&session_id).is_some_and(|s|s.managed_reader)) { return false; }
     let mut candidates = runtime.config.market_sources.iter()
         .filter(|source| source.scope()==source_scope && source.venue==cut.venue.as_str() && source.instrument==cut.instrument.as_str()
             && source.channels.iter().any(|ch| matches!(ch,ChannelKind::BookSnapshot | ChannelKind::BookDelta))
@@ -7255,9 +7538,21 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
         && (cut.venue.as_str() == runtime.config.venue_name || binance_public_book)
         && runtime.core().instrument_base(&cut.instrument).is_some();
     if is_execution_lane {
+        #[cfg(feature = "interval")]
+        if let Some(pin) = runtime.interval_paper.as_mut() {
+            pin.observe(&typed_events, true);
+            let crossed = matches!((cut.bids.first(),cut.asks.first()), (Some(b),Some(a)) if b.price >= a.price);
+            if pin.pair_book_ready(&cut.instrument) == Some(false) || cut.asks.is_empty() || crossed {
+                pin.fence_series_books(Some(&cut.instrument), crossed, &runtime.gateway);
+            }
+        }
         runtime.execution_books.insert(cut.instrument.clone(),cut.clone());
         protection::loss::price(runtime,&cut.instrument);
-        if runtime.restore.current_writer.is_some() && runtime.restore.epoch > 1 {
+        #[cfg(feature="interval")]
+        let paired=runtime.interval_paper.as_ref().is_some_and(|p|p.pair_book_ready(&cut.instrument).is_some());
+        #[cfg(not(feature="interval"))]
+        let paired=false;
+        if paired || runtime.restore.current_writer.is_some() && runtime.restore.epoch > 1 {
             let cut_window = cut.cut_ref.original_deadline_ns.saturating_sub(cut.cut_ref.available_at_ns.max(cut.cut_ref.logical_time.ticks_ns));
             let delivery_age = message.get("published_utc_ns").and_then(Json::as_i64)
                 .map_or(0, |published| runtime.authority.utc_now_ns().saturating_sub(published).max(0));
@@ -7915,6 +8210,10 @@ fn handle_session_message(runtime: &mut Runtime, session_id: u64, message: &Json
         (PeerRole::Control, protocol::CONTROL_COMMAND) => {
             handle_control(runtime, session_id, message)
         }
+        #[cfg(feature = "interval")]
+        (PeerRole::Worker, crate::interval_paper::INSTALL) => {
+            handle_worker_install(runtime, session_id, message)
+        }
         (PeerRole::Worker, protocol::WORKER_INSTALL) => {
             handle_worker_install(runtime, session_id, message)
         }
@@ -7934,6 +8233,8 @@ fn handle_session_message(runtime: &mut Runtime, session_id: u64, message: &Json
             });
             if let Some(strategy) = strategy {
                 capital::recovery_worker_ready(runtime, &strategy);
+                #[cfg(feature="interval")]
+                controlled_series::ready(runtime,&strategy,session_id);
             }
             true
         }
@@ -8174,6 +8475,12 @@ pub(crate) fn configured_core(config: &ServiceConfig, timeline: &TimelineId) -> 
     if config.product == Product::Perpetual {core.set_perp_margin_params(config.perp_margin)?;}
     if config.perp_hedge_mode { core.set_perp_hedge_mode()?; }
     core.install_perp_execution_policies(config.perp_execution_policies.clone())?;
+    #[cfg(feature = "interval")]
+    if let Some(spec) = config.interval_paper.as_ref().filter(|s| matches!(s.str_field("schema"),Ok("interval-controlled/3"|"interval-live/3"))) {
+        crate::interval_paper::Pin::compile(spec, &config.logical_run)?.install_controlled_series(&mut core,config)?;
+        core.set_auth_generation(1);
+        return Ok(core);
+    }
     for (symbol,(base,_)) in &config.spot_instruments { core.install_spot_instrument(InstrumentId::new(symbol)?, AssetId::new(base)?)?; }
     core.set_auth_generation(1);
     Ok(core)
@@ -8474,6 +8781,25 @@ fn run_lane(
     trace_run_id: Option<String>,
 ) -> Result<()> {
 
+    #[cfg(feature = "interval")]
+    let interval_paper = config.interval_paper.as_ref().map(|spec| {
+        if spec.str_field("schema")?=="interval-live/3" && (config.mode!=Mode::Live || config.rolling_source.is_none() || spec.get("rolling").is_none()) {
+            return Err(EconError::Unsupported("paired LIVE requires original rolling authority"));
+        }
+        let pin = crate::interval_paper::Pin::compile(spec, &config.logical_run)?;
+        if config.single_contract.is_some() {
+            return Err(EconError::Unsupported("interval Paper cannot replace single contract"));
+        }
+        pin.check_lane(&config)?;
+        if config.mode == Mode::Live && (!config.live_strategy_expiries.contains_key(&pin.strategy)
+            || config.live_programs.get(&pin.strategy).copied() != pin.install.get("program").map(Digest::of_json)) {
+            return Err(EconError::Unsupported("interval LIVE needs an expiring static program grant"));
+        }
+        for binding in &pin.bindings {
+            authorize_binding_in(&config.market_sources, binding).map_err(EconError::Unsupported)?;
+        }
+        Ok::<_, EconError>(pin)
+    }).transpose()?;
     let boot = boot_namespace(&config.boot_file)
         .map_err(|e| EconError::InvalidInput(format!("boot namespace: {e}")))?;
     let timeline = TimelineId::new(config.timeline.clone())?;
@@ -8483,7 +8809,15 @@ fn run_lane(
     // Ordinary restart is optional. The OS holds this existing writer's exclusive
     // lease across its entire lifetime and releases it when that process exits.
     let ordinary = config.recovery.as_ref().and_then(|r| r.get("ordinary_paper_restart")).and_then(Json::as_bool) == Some(true);
-    let mut writer_lease = if config.mode == Mode::Live || config.capital_management
+    #[cfg(feature="interval")]
+    let controlled_policy = controlled_series::policy(&config);
+    #[cfg(not(feature="interval"))]
+    let controlled_policy: Option<String> = None;
+    #[cfg(feature="interval")]
+    let has_rolling=config.rolling_source.is_some();
+    #[cfg(not(feature="interval"))]
+    let has_rolling=false;
+    let mut writer_lease = if has_rolling || config.mode == Mode::Live || config.capital_management || controlled_policy.is_some()
         || ordinary && config.mode == Mode::Paper && config.binance.is_none() {
         let path = config.status_file.with_extension("writer-lease");
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| EconError::InvalidInput(e.to_string()))?; }
@@ -8492,6 +8826,13 @@ fn run_lane(
         file.try_lock().map_err(|e| EconError::InvalidInput(format!("Paper writer lease held: {e}")))?;
         Some(file)
     } else { None };
+    #[cfg(feature="interval")]
+    if let Some(opening)=&config.rolling_opening{
+        let path=config.status_file.with_extension("opening.json");
+        if config.status_file.with_extension("epoch").try_exists().map_err(|e|EconError::InvalidInput(e.to_string()))?{
+            if jsonutil::load(&path)?!=*opening{return Err(EconError::Unsupported("rolling opening changed"));}
+        }else{ jsonutil::save_durable(&path,opening)?; }
+    }
     let mut core = configured_core(&config, &timeline)?;
     // Persisted stream epoch: each service start is a new segment (a run generation, not a
     // reset of the economic sequence). Write it durably before any event can reference it.
@@ -8540,12 +8881,21 @@ fn run_lane(
             if owner.get("epoch").and_then(Json::as_i64) == Some(previous_epoch as i64)
                 && owner.get("boot").and_then(Json::as_str) == Some(&boot)
                 && owner.get("stream_id").and_then(Json::as_str) == Some(&stream_id) {
+                #[cfg(feature="interval")]
+                if let Some(row)=&config.rolling_opening{
+                    if owner.str_field("opening")?!=Digest::of_json(row).hex(){return Err(EconError::Unsupported("unverified rolling opening"));}
+                }
+                if controlled_policy.as_deref()==owner.get("controlled_series").and_then(Json::as_str) {
                 previous_writer = owner.get("writer").and_then(Json::as_str).map(str::to_owned);
+                }
             }
         }
         let writer = format!("gw-{}-e{epoch}-{start_wall}", std::process::id());
         let owner = Json::object().set("writer", Json::str(&writer)).set("boot", Json::str(&boot))
             .set("stream_id", Json::str(&stream_id)).set("epoch", Json::int(epoch as i64));
+        let owner = if let Some(policy)=controlled_policy {owner.set("controlled_series",Json::str(policy))} else {owner};
+        #[cfg(feature="interval")]
+        let owner=if let Some(row)=&config.rolling_opening {owner.set("opening",Json::str(Digest::of_json(row).hex()))}else{owner};
         next_lease_owner = Some(owner);
         current_writer = Some(writer);
     }
@@ -8808,6 +9158,8 @@ fn run_lane(
         });
     }
     // 4. Both venue protocols feed the same economic report owner and actual Gateway.
+    #[cfg(all(feature="interval",feature="polymarket-native"))]
+    let mut rolling=None;
     let venue_sink = Arc::new({
         let financial = archive_lane.sender.clone();
         let urgent = urgent.clone();
@@ -8884,6 +9236,8 @@ fn run_lane(
         #[cfg(feature="polymarket-native")]
         (None, Some(native)) => {
             let venue=crate::polymarket::transport::Transport::new(&config,native,venue_sink)?;
+            #[cfg(feature="interval")]
+            {rolling=controlled_series::rolling::open(&config,venue.clone(),&core,local_addr.to_string())?;}
             if protection::watching(&config)? {observer=Some(venue.watch());}
             managed_redemption = prediction_redemption::ManagedRedemption::prepare(&config, native, venue.clone())?;
             let verify_opening_funding = fresh_live || (config.capital_management && !restart);
@@ -9009,6 +9363,10 @@ fn run_lane(
     // receives parsed messages and never performs socket I/O.
     {
         let tx = tx.clone();
+        #[cfg(all(feature="interval",feature="polymarket-native"))]
+        let reader_token=rolling.as_ref().and_then(|s|s.reader_token.clone());
+        #[cfg(not(all(feature="interval",feature="polymarket-native")))]
+        let reader_token:Option<String>=None;
         let token = config.token.clone();
         let boot_for_accept = boot.clone();
         let capital_auth_config = config.capital_management.then(|| Arc::new(config.clone()));
@@ -9019,6 +9377,7 @@ fn run_lane(
                 let session_id = ordinal as u64 + 1;
                 let Ok(mut stream) = incoming else { continue };
                 let token = token.clone();
+                let reader_token=reader_token.clone();
                 let boot = boot_for_accept.clone();
                 let tx = tx.clone();
                 let urgent = urgent.clone();
@@ -9028,6 +9387,7 @@ fn run_lane(
                     if set_timeouts(&stream, 600_000, 60_000).is_err() {
                         return;
                     }
+                    let mut managed_reader=false;
                     let mut capital_capability = None;
                     let Ok(hello) = handshake_server_if(&mut stream, &boot, |hello| {
                         let Ok(presented) = hello.str_field("token") else { return false; };
@@ -9036,7 +9396,9 @@ fn run_lane(
                                 crate::credentials::capital_access::authenticate(config, presented).ok());
                             return capital_capability.is_some();
                         }
-                        myrmeon_core::sha256::constant_time_eq(presented.as_bytes(), token.as_bytes())
+                        managed_reader=hello.str_field("role").ok().and_then(|r|PeerRole::parse(r).ok())==Some(PeerRole::Reader)
+                            && reader_token.as_ref().is_some_and(|t|myrmeon_core::sha256::constant_time_eq(presented.as_bytes(),t.as_bytes()));
+                        managed_reader || myrmeon_core::sha256::constant_time_eq(presented.as_bytes(), token.as_bytes())
                     }) else {
                         return;
                     };
@@ -9056,7 +9418,8 @@ fn run_lane(
                     let send = |event| {
                         if role == PeerRole::Control { urgent.send(event) } else { tx.send(event).is_ok() }
                     };
-                    if !send(Event::SessionAccepted(session_id, role, stream, capital_capability)) {
+                    let closed=Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    if !send(Event::SessionAccepted(session_id, role, managed_reader, stream, capital_capability,closed.clone())) {
                         return;
                     }
                     loop {
@@ -9068,7 +9431,8 @@ fn run_lane(
                                     let Some(sample) = reader_ingress.try_queued(wire_bytes) else {
                                         // This marker follows the Reader's accepted FIFO prefix. The
                                         // urgent mailbox still handles STOP and Journal progress.
-                                        let _ = send(Event::ReaderIngressOverflow {
+                                        closed.store(true,std::sync::atomic::Ordering::Release);
+                                let _ = send(Event::ReaderIngressOverflow {
                                             session_id, frame_kind: kind.to_string(), wire_bytes,
                                         });
                                         let _ = read_stream.shutdown(std::net::Shutdown::Both);
@@ -9081,6 +9445,7 @@ fn run_lane(
                                 }
                             }
                             Err(_) => {
+                                closed.store(true,std::sync::atomic::Ordering::Release);
                                 let _ = send(Event::SessionClosed(session_id));
                                 break;
                             }
@@ -9163,6 +9528,12 @@ fn run_lane(
         SingleExecution { armed_until_ns: None, receipt, pending: None }
     });
     let mut runtime = Runtime {
+        #[cfg(all(feature="interval",feature="polymarket-native"))]
+        rolling,
+        #[cfg(feature = "interval")]
+        interval_paper,
+        #[cfg(feature="interval")]
+        series_worker: None,
         protection:Default::default(),
         stop_durability:None,
         faults: faults::Context::beside(&config.status_file, Some(config.mode.as_str()),
@@ -9188,6 +9559,8 @@ fn run_lane(
         durable_fences: BTreeMap::new(),
         restart_grants: BTreeMap::new(),
         single_execution,
+        #[cfg(feature = "interval")]
+        pending_series: VecDeque::new(),
         execution_books: BTreeMap::new(),
         paper_mark: None,
         paper_stop_witness,
@@ -9240,6 +9613,8 @@ fn run_lane(
         },
         run_id: run_id.clone(),
     };
+    #[cfg(all(feature="interval",feature="polymarket-native"))]
+    controlled_series::rolling::restore(&mut runtime)?;
     if restart {
         let (phase, reason) = if runtime.economic_restore_complete {
             ("PROGRESS_CONFIRMED", "DURABLE_REPLAY_AND_VENUE_RECONCILED")
@@ -9393,7 +9768,21 @@ fn run_lane(
     loop {
         if maintenance.take_due(Instant::now()) {
             journal_retry_tick(&mut runtime);
+            #[cfg(all(feature="interval",feature="polymarket-native"))]
+            if runtime.rolling.is_some(){ controlled_series::rolling::poll(&mut runtime)?; }
+            #[cfg(feature = "interval")]
+            if runtime.interval_paper.is_some() && runtime.economic_restore_complete
+                && (!runtime.stopped || controlled_series::awaiting_window(&runtime)) && !runtime.core().is_stopped() && !runtime.journal_blocked
+                && runtime.core().next_interval_registration().is_some_and(|due| runtime.authority.utc_now_ns()>=due)
+            {
+                let mono=runtime.authority.now();
+                let logical=LogicalTime::new(runtime.timeline.clone(),runtime.authority.utc_now_ns());
+                runtime.core_mut().stage_interval_pair(&logical,&mono)?;
+                flush_core_events(&mut runtime);
+            }
             protection::tick(&mut runtime);
+        #[cfg(feature="interval")]
+        controlled_series::check_resume(&mut runtime);
             if runtime.last_status_write.elapsed() >= Duration::from_millis(500) {
                 write_status(&runtime);
                 runtime.last_status_write = Instant::now();
@@ -9416,6 +9805,10 @@ fn run_lane(
         };
         let next = match next {
             Ok(Event::ReaderIngressOverflow { session_id, frame_kind, wire_bytes }) => {
+                #[cfg(feature = "interval")]
+                if let Some(pin) = runtime.interval_paper.as_mut() {
+                    pin.fence_series_books(None, true, &runtime.gateway);
+                }
                 runtime.market_stats.gap_events += 1;
                 let instruments: Vec<_> = runtime.execution_book_sources.iter()
                     .filter(|(_, (owner, _))| *owner == session_id)
@@ -9601,8 +9994,12 @@ fn run_lane(
                         .set("kind", Json::str("GATEWAY")),
                 );
             }
-            Ok(Event::SessionAccepted(id, role, stream, capital_capability)) => {
+            Ok(Event::SessionAccepted(id, role, _managed_reader, stream, capital_capability, _closed)) => {
                 let session = Session {
+                    #[cfg(feature="interval")]
+                    reader_closed:_closed,
+                    #[cfg(feature="interval")]
+                    managed_reader:_managed_reader,
                     capital_capability,
                     durable_accepted_cursor: None,
                     managed_adoption: false,
@@ -9638,6 +10035,31 @@ fn run_lane(
                 runtime.next_session = runtime.next_session.max(id + 1);
             }
             Ok(Event::SessionClosed(id)) => {
+                #[cfg(feature="interval")]
+                if runtime.series_worker.as_ref().is_some_and(|owner|owner.id==id) {
+                    if let Some(pin)=runtime.interval_paper.as_ref() {
+                        runtime.gateway.fence_series_risk(&pin.strategy,
+                            runtime.pending_series.iter().map(|(_, (order,_,_))|order.logical_order_id));
+                        runtime.protection.refresh_after_restart();
+                    }
+                }
+                // EOF has no final GAP frame. Invalidate only books still owned by this Reader.
+                #[cfg(feature="interval")]
+                if runtime.interval_paper.is_some() {
+                    let ended: Vec<_>=runtime.execution_book_sources.iter()
+                        .filter(|(_, (owner,_))| *owner==id)
+                        .map(|(symbol,_)|symbol.clone()).collect();
+                    for symbol in ended {
+                        let pin=runtime.interval_paper.as_mut().unwrap();
+                        if pin.pair_book_ready(&symbol).is_none(){continue}
+                        pin.fence_series_books(Some(&symbol),true,&runtime.gateway);
+                        runtime.execution_book_sources.remove(&symbol);
+                        runtime.execution_books.remove(&symbol);
+                        runtime.execution_prices.invalidate_instrument(&symbol);
+                        protection::loss::price(&mut runtime,&symbol);
+                        runtime.market_stats.gap_events+=1;
+                    }
+                }
                 if let Some(session) = runtime.sessions.remove(&id) {
                     let source = match session.role {
                         PeerRole::Reader => Some("READER"),
@@ -10249,6 +10671,12 @@ mod i05_merge_tests {
     fn service_config(risk_domain: &str, account: &str, instrument: &str) -> ServiceConfig {
         let strategy = format!("strategy-{risk_domain}");
         ServiceConfig {
+            #[cfg(feature = "interval")]
+            interval_paper: None,
+            #[cfg(feature="interval")]
+            rolling_source: None,
+            #[cfg(feature="interval")]
+            rolling_opening: None,
             perp_margin: Default::default(),
             perp_hedge_mode: false,
             perp_execution_policies: Vec::new(),
@@ -10318,6 +10746,59 @@ mod i05_merge_tests {
             capital_fixture: None,
             market_sources: Vec::new(),
         }
+    }
+
+    #[cfg(feature="interval")]
+    #[test]
+    fn interval_watch_keeps_held_expired_claims_across_a_full_day() {
+        use myrmeon_core::core::IntervalPair;
+        use crate::account_watch::{expired_flat,Snapshot};
+        let mut c=service_config("day","synthetic","asset-0-0");
+        c.product=Product::PredictionClaim;
+        c.mode=Mode::Live;
+        c.venue_name="polymarket".into();
+        c.quote="pUSD".into();
+        c.base=c.instrument.clone();
+        c.spot_instruments.insert("asset-0-1".into(),("asset-0-1".into(),Default::default()));
+        let tl=TimelineId::new(TIMELINE).unwrap();
+        let mut core=configured_core(&c,&tl).unwrap();
+        let clock=AuthorityClockHandle::new("test-day");
+        let pair=|i:i64|IntervalPair{
+            condition:format!("condition-{i}"),start_ns:(i+1)*1000,end_ns:(i+2)*1000,
+            instruments:[0,1].map(|n|InstrumentId::new(format!("asset-{i}-{n}")).unwrap()),
+            assets:[0,1].map(|n|(i*2+n+1).to_string())
+        };
+        core.prepare_rolling_pairs(StrategyId::new("synthetic").unwrap(),Digest::of(b"day"),pair(0),289000).unwrap();
+        for i in 1..288 {
+            core.queue_discovered_pair(pair(i),format!("proof-{i}")).unwrap();
+            core.stage_interval_pair(&LogicalTime::new(tl.clone(),i*1000),&clock.now()).unwrap();
+            let event=core.drain_events().pop().unwrap();
+            core.acknowledge_interval_pair(&event).unwrap();
+        }
+        let held=AssetId::new("asset-1-1").unwrap();
+        core.install_balance(&held,Cash::parse("1").unwrap()).unwrap();
+        let mut all=Snapshot{retired:expired_flat(&core,0),..Default::default()};
+        assert!(all.retired.is_empty());
+        for a in &core.config().descriptor.settlement_assets {
+            all.balance(a.as_str(),core.ledger().total(a).unwrap(),Cash::ZERO).unwrap();
+        }
+        assert_eq!(all.balances.len(),577);
+        assert_eq!(all.compare(&core,None).unwrap(),None);
+        all.balances.remove("asset-16-0");
+        assert!(all.compare(&core,None).is_err());
+        let mut view=Snapshot{retired:expired_flat(&core,287001),..Default::default()};
+        assert_eq!(view.retired.len(),569);
+        for name in ["asset-1-1","asset-286-0","asset-287-1"] {assert!(!view.retired.contains(name));}
+        for a in &core.config().descriptor.settlement_assets {
+            if !view.retired.contains(a.as_str()){
+                view.balance(a.as_str(),core.ledger().total(a).unwrap(),Cash::ZERO).unwrap();
+            }
+        }
+        assert_eq!(view.compare(&core,None).unwrap(),None);
+        view.balances.remove(held.as_str());
+        assert!(view.compare(&core,None).is_err());
+        view.retired.insert(held.as_str().into());
+        assert!(view.compare(&core,None).is_err());
     }
 
     fn strategy_of(config: &ServiceConfig) -> StrategyId {

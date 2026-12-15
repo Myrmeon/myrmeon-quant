@@ -31,7 +31,7 @@ For the optional host Parent Skill, pass its explicit path with `--parent-skill`
 
 ## Agent entry upgrade
 
-Install r7 beside r6 with the same prefix, ConfigRoot and DataRoot. Reconnect to the fixed launcher. Verify `get_session_context` reports the expected build, principal and adopted Parent. No changes to trading grants, research imports or database are needed.
+Install the candidate in a separate slot under the existing prefix. Keep ConfigRoot and DataRoot external. For a same-format upgrade, retain the previous slot and verify the package signature or published digest before switching. For an isolated evaluation, use a fresh prefix and synthetic data. Reconnect to the fixed launcher. Verify `get_session_context` reports the expected build, principal and adopted Parent. No changes to trading grants, research imports or database are needed.
 
 For a Codex host already using the optional entry, rerun the installed Use-Myrmeon.ps1 with your existing root arguments and `-InstallParentSkill`. A matching stock r1–r6 bootstrap is backed up beside the file before replacement. A different host copy is preserved. Check for unconditional discovery, history or setup instructions. After explicit operator approval back up that copy and install `mcp/skills/myrmeon-parent-entry/SKILL.md` at the host's actual Skill location. Other hosts can use MCP instructions directly. Reopen the conversation to pick up changes.
 

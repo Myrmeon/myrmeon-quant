@@ -141,7 +141,7 @@ from myrmeon_mcp_rustbridge import BridgeError, RustBridge, sha256_file
 from myrmeon_mcp_schema import SchemaViolation, validate as validate_schema
 
 MCP_SERVER_NAME = "myrmeon"
-MCP_SERVER_VERSION = "2.1.1-mcpv2"
+MCP_SERVER_VERSION = "2.2.0"
 TOOL_RESULT_SCHEMA = "myrmeon-mcp-tool-result/2"
 REQUEST_SCHEMA = "myrmeon-manifest-validation-request/1"
 
@@ -299,7 +299,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "validate_strategy_manifest": {
         "type": "object",
-        "properties": {"request": _VALIDATION_REQUEST},
+        "properties": {"request": {"oneOf": [_VALIDATION_REQUEST, product.schema({"interval": product.OBJ}, ("interval",))]}},
         "required": ["request"],
         "additionalProperties": False,
     },
@@ -1144,6 +1144,7 @@ class ManagementFacade:
         self._authorize("list_components")
         try:
             discovery = self.bridge.list_components()
+            interval = self.product.interval()
         except BridgeError as error:
             return _tool_error("list_components", error.code, error.detail)
         catalog = discovery["catalog"]
@@ -1157,6 +1158,7 @@ class ManagementFacade:
             "registry_digest": discovery.get("registry_digest"),
             "catalog_digest": discovery.get("catalog_digest"),
             "components": components,
+            "interval": interval,
             "known_raw_fields": catalog.get("known_raw_fields", []),
             "market_channels": catalog.get("market_channels", []),
             "component_versions": discovery.get("component_versions", []),
@@ -1200,6 +1202,7 @@ class ManagementFacade:
         self._authorize("list_market_sources")
         try:
             sources = self.bridge.list_market_sources()
+            public_series = self.product.interval().get("public_series")
         except BridgeError as error:
             return _tool_error("list_market_sources", error.code, error.detail)
         drift = sources.get("adapter_declaration_check", {})
@@ -1215,6 +1218,7 @@ class ManagementFacade:
             "runtime_adapter_sources": sources.get("runtime_adapter_sources", {}),
             "adapter_declaration_check": drift,
             "data_scope_only": True,
+            "public_series": public_series,
             "rust_invocation": sources.get("rust_invocation"),
         }
         if not drift.get("verified"):
@@ -1262,6 +1266,9 @@ class ManagementFacade:
     ) -> CallToolResult:
         self._authorize("validate_strategy_manifest")
         try:
+            if "interval" in arguments["request"]:
+                result = self.product.interval(arguments["request"]["interval"])
+                return _result("validate_strategy_manifest", {"ok": True, **result}, is_error=False)
             validation = self._run_validation(arguments["request"])
         except BridgeError as error:
             return _tool_error("validate_strategy_manifest", error.code, error.detail)

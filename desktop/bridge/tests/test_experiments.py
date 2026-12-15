@@ -12,6 +12,15 @@ import workbench_bridge as bridge
 
 
 class ResearchBridge(unittest.TestCase):
+    def test_series_is_read_only(self):
+        with patch.object(bridge, "researcher") as client:
+            client.return_value.request.return_value = {"status":"COMPLETED"}
+            args = {"run_id":"a"*64}
+            self.assertEqual(bridge.research_experiments({"action":"series","input":args})["status"], "COMPLETED")
+            client.return_value.request.assert_called_once_with("read_interval_series", args, timeout=120)
+            with self.assertRaises(bridge.BridgeFault):
+                bridge.research_experiments({"action":"run_interval_series"})
+
     def test_report_exact_ids_and_pinned_body(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, MYRMEON_DATA_ROOT=temp):
             root = Path(temp) / "research-reports"

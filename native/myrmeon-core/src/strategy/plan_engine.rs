@@ -1845,7 +1845,14 @@ pub fn validate_component_plan(
         for rule in &program.rules {
             if let RuleAction::PlaceNative { side, price, quantity, total_pusd, reduce_only, native_order } = &rule.action {
                 use crate::native_order::NativeOrder;
-                if !manifest.authorized_capabilities.iter().any(|cap| cap == NativeOrder::CAPABILITY) {
+                if manifest.authorized_capabilities.iter().any(|cap| cap == NativeOrder::PREDICTION_REPLAY) {
+                    if manifest.mode_compat != ["BACKTEST"] || scope.product != Product::PredictionClaim
+                        || scope.venue.as_str() != "polymarket"
+                        || !matches!(native_order.order_type.as_str(), "FAK" | "FOK")
+                    {
+                        return Err(EconError::Unsupported("prediction replay can project only immediate Polymarket FAK/FOK"));
+                    }
+                } else if !manifest.authorized_capabilities.iter().any(|cap| cap == NativeOrder::CAPABILITY) {
                     return Err(EconError::Unsupported("venue-native execution capability must be declared"));
                 }
                 let sizes = [quantity.is_some(), total_pusd.is_some(), native_order.quote_order_qty.is_some(), native_order.close_position == Some(true)];

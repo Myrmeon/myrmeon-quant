@@ -1,0 +1,112 @@
+{
+  "mode": "LIVE",
+  "logical_run": "read-only-preview",
+  "domain": {
+    "product": "PREDICTION_CLAIM",
+    "venue": "polymarket",
+    "account": "fictional-preview-only"
+  },
+  "venue": {
+    "adapter": "POLYMARKET_NATIVE_LIVE"
+  },
+  "quote": "pUSD",
+  "fee_bps": 500,
+  "order_deadline_ns": 4000000000,
+  "balances": {
+    "pUSD": "11"
+  },
+  "allocations": [
+    {
+      "strategy": "preview",
+      "asset": "pUSD",
+      "amount": "11"
+    }
+  ],
+  "market_sources": [],
+  "series_authority": {
+    "schema": "interval-series-authority/1",
+    "family": "btc-updown-5m-",
+    "series_slug": "btc-up-or-down-5m",
+    "resolution_source": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+    "outcome": "Up",
+    "first_ns": 0,
+    "period_ns": 300000000000,
+    "count": 2,
+    "expires_at_ns": 0,
+    "max_spend_pusd": "11",
+    "template": {
+      "time_in_force": "FAK",
+      "plan": {
+        "schema": "myrmeon-interval/1",
+        "session": "sample",
+        "clock": {
+          "start_ns": 0,
+          "end_ns": 300000000000,
+          "period_ns": 100000000,
+          "phase_ns": 0,
+          "visibility": "lt",
+          "late_budget_ns": 100000000
+        },
+        "sources": {
+          "y": {
+            "binding": "$outcome",
+            "unit": "pUSD",
+            "axis": "event",
+            "role": "target",
+            "max_age_ns": 2000000000,
+            "retention_ns": 5000000000,
+            "late_ns": 3000000000,
+            "capacity": 50000,
+            "skew_ns": 100000000
+          }
+        },
+        "nodes": [
+          {
+            "id": "y",
+            "op": "asof",
+            "args": [],
+            "input": "y",
+            "bound": "lt"
+          },
+          {
+            "id": "cap",
+            "op": "const",
+            "value": "0.90",
+            "unit": "pUSD"
+          },
+          {
+            "id": "signal",
+            "op": "le",
+            "args": [
+              "y",
+              "cap"
+            ]
+          }
+        ],
+        "outputs": [
+          "y"
+        ],
+        "actions": [
+          {
+            "group": "entry",
+            "target": "y",
+            "condition": "signal",
+            "limit": "cap",
+            "confirm": 2,
+            "cooldown_ns": 0,
+            "attempts": 1,
+            "total_pusd": "5.50"
+          }
+        ]
+      },
+      "bindings": [],
+      "strategy": "preview",
+      "max_price": "0.90",
+      "tick": "0.01",
+      "step": "0.000001",
+      "min_qty": "5",
+      "fee_bps": 500,
+      "order_deadline_ns": 4000000000
+    }
+  }
+}

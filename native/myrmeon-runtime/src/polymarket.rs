@@ -4,7 +4,9 @@
 pub(crate) mod clob;
 #[cfg(feature = "polymarket-native")]
 pub(crate) mod ctf_redemption;
+pub(crate) mod amounts;
 pub(crate) mod feed;
+mod nex;
 #[cfg(feature = "polymarket-native")]
 pub mod positions;
 #[cfg(feature = "polymarket-native")]
@@ -67,6 +69,27 @@ pub struct OutcomeAsset {
     pub outcome_count: usize,
     pub version: MarketVersion,
     pub negative_risk: Option<bool>,
+}
+
+#[cfg(any(feature = "interval", feature = "polymarket-native"))]
+pub(crate) fn v2_condition(asset: &OutcomeAsset) -> Result<alloy_primitives::FixedBytes<31>> {
+    use alloy_primitives::{B256, U256};
+    let condition: B256 = asset
+        .condition
+        .parse()
+        .map_err(|_| invalid("invalid Gamma condition"))?;
+    let position = U256::from_str_radix(&asset.asset_id, 10)
+        .map_err(|_| invalid("invalid position"))?
+        .to_be_bytes::<32>();
+    if condition[31] != 0
+        || position[..31] != condition[..31]
+        || usize::from(position[31]) != asset.outcome_index
+    {
+        return Err(invalid(
+            "V2 position, on-chain outcome and condition disagree",
+        ));
+    }
+    Ok(alloy_primitives::FixedBytes::from_slice(&condition[..31]))
 }
 
 fn ids_as_text(rows: &Json) -> Result<Vec<String>> {

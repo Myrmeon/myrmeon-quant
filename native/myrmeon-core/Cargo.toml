@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
+interval = ["dep:serde", "dep:serde_json"]
 candle = ["dep:candle-core", "dep:candle-nn", "dep:serde", "dep:serde_json"]
 candle-cuda = ["candle", "candle-core/cuda", "candle-nn/cuda"]
 
@@ -25,3 +26,8 @@ serde_json = { version = "1", optional = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 pbkdf2 = { workspace = true }
+
+
+[[example]]
+name = "interval"
+required-features = ["interval"]

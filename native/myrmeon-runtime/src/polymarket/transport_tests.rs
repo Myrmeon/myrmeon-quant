@@ -23,12 +23,16 @@ use std::{
     time::Instant,
 };
 
-fn claim() -> OutcomeAsset {
+fn claim(resting: bool) -> OutcomeAsset {
     market_outcomes(
         &Json::object()
-            .set("version", Json::str("v1"))
+            .set("version", Json::str(if resting { "v1" } else { "v2" }))
             .set("id", Json::str("101"))
-            .set("conditionId", Json::str(format!("0x{}", "ab".repeat(32))))
+            .set("conditionId", Json::str(format!("0x{:064x}", 512)))
+            .set(
+                "positionIds",
+                Json::array(vec![Json::str("512"), Json::str("513")]),
+            )
             .set("negRisk", Json::Bool(false))
             .set("outcomes", Json::str(r#"["Yes","No"]"#))
             .set("clobTokenIds", Json::str(r#"["17","18"]"#)),
@@ -101,13 +105,50 @@ struct VenueState {
 
 #[test]
 fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality() {
+    controlled_order(OrderKind::Gtc, K::Unknown);
+}
+
+#[test]
+fn controlled_gtd_recovers_expiration_and_partial_fill() {
+    controlled_order(OrderKind::Gtd, K::Unknown);
+}
+
+#[test]
+fn controlled_budget_fok_settles_full_principal() {
+    controlled_order(OrderKind::Fok, K::Accepted);
+}
+
+#[test]
+fn controlled_budget_fok_rejection_releases_total() {
+    controlled_order(OrderKind::Fok, K::Rejected);
+}
+
+#[test]
+fn controlled_budget_fak_partial_releases_remainder() {
+    controlled_order(OrderKind::Fak, K::Accepted);
+}
+
+#[test]
+fn controlled_budget_fok_ignores_foreign_rejection_and_owner() {
+    controlled_order(OrderKind::Fok, K::Unknown);
+}
+
+fn controlled_order(kind: OrderKind, initial: K) {
+    let reject = initial == K::Rejected;
+    let foreign = !kind.rests() && initial == K::Unknown;
+    use myrmeon_core::oms::OrderState;
+    let expiration = (kind == OrderKind::Gtd).then(|| (now_ms().unwrap() / 1000 + 600) as i64);
+    let terms = OrderTerms::new(kind, expiration, kind.rests()).unwrap();
+    let fok = kind == OrderKind::Fok;
+    let total = Cash::parse(if fok { "2.02" } else { "5.05" }).unwrap();
     const SECRET: &[u8] = b"public-fixture-only";
-    let base = claim();
+    let base = claim(kind.rests());
     let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
     let wallet = Wallet::eoa(eoa_address(&key));
     let native = NativeOrder {
-        order_type: "GTC".into(),
-        post_only: Some(true),
+        order_type: kind.as_str().into(),
+        expiration,
+        post_only: kind.rests().then_some(true),
         ..Default::default()
     };
     let price = Price::parse("0.50").unwrap();
@@ -197,8 +238,8 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
             product: Product::PredictionClaim,
             side: Side::Buy,
             price,
-            qty,
-            total_pusd: None,
+            qty: if kind.rests() { qty } else { Qty::ZERO },
+            total_pusd: (!kind.rests()).then_some(total),
             reduce_only: false,
             native_order: native.clone(),
         },
@@ -263,19 +304,37 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
             let response = match (method, target) {
                 ("POST", "/order") => {
                     let order = Json::parse(std::str::from_utf8(&body).unwrap()).unwrap();
-                    assert_eq!(order.str_field("orderType"), Ok("GTC"));
-                    assert_eq!(order.get("postOnly").and_then(Json::as_bool), Some(true));
+                    assert_eq!(order.str_field("orderType"), Ok(kind.as_str()));
+                    assert_eq!(
+                        order.get("postOnly").and_then(Json::as_bool),
+                        Some(kind.rests())
+                    );
                     let wire = order.get("order").unwrap();
-                    assert_eq!(wire.str_field("makerAmount"), Ok("5000000"));
-                    assert_eq!(wire.str_field("takerAmount"), Ok("10000000"));
-                    assert_eq!(wire.str_field("expiration"), Ok("0"));
+                    assert_eq!(
+                        wire.str_field("makerAmount"),
+                        Ok(if fok { "2000000" } else { "5000000" })
+                    );
+                    assert_eq!(
+                        wire.str_field("takerAmount"),
+                        Ok(if fok { "4000000" } else { "10000000" })
+                    );
+                    assert_eq!(
+                        wire.str_field("expiration"),
+                        Ok(terms.expiration_s.to_string().as_str())
+                    );
                     assert_eq!(
                         wire.str_field("metadata"),
                         Ok(format!("{metadata:#x}").as_str())
                     );
                     let expected = signed_order_for_intent(
                         &claim,
-                        OrderTarget::Shares(Side::Buy, qty),
+                        if kind.rests() {
+                            OrderTarget::Shares(Side::Buy, qty)
+                        } else {
+                            OrderTarget::BuyCollateral(
+                                Cash::parse(if fok { "2" } else { "5" }).unwrap(),
+                            )
+                        },
                         price,
                         tick,
                         u64::from_be_bytes(attempt.0.as_bytes()[..8].try_into().unwrap()) >> 11,
@@ -284,14 +343,35 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
                         &key,
                         wallet,
                         metadata,
-                        OrderTerms::new(OrderKind::Gtc, None, true).unwrap(),
+                        terms,
                     )
                     .unwrap();
                     assert_eq!(body, expected.body.as_bytes());
                     state.hash = Some(expected.order_hash.parse().unwrap());
                     state.metadata = metadata;
                     state.posts += 1;
-                    return; // Lose the placement response with the order still resting.
+                    if foreign {
+                        state.matched = true;
+                        let reply=Json::object().set("success",Json::Bool(false)).set("orderID",text(B256::repeat_byte(0x77))).set("errorMsg",Json::str("order couldn't be fully filled. FOK orders are fully filled or killed."));
+                        respond(&mut tls, "200 OK", &reply.canonical_string());
+                    } else if !kind.rests() {
+                        if reject {
+                            respond(
+                                &mut tls,
+                                "400 Bad Request",
+                                r#"{"error":"order couldn't be fully filled. FOK orders are fully filled or killed."}"#,
+                            );
+                        } else {
+                            state.matched = true;
+                            let reply = Json::object()
+                                .set("success", Json::Bool(true))
+                                .set("status", Json::str("matched"))
+                                .set("orderID", text(state.hash.unwrap()))
+                                .set("transactionsHashes", Json::array(vec![text(tx)]));
+                            respond(&mut tls, "200 OK", &reply.canonical_string());
+                        }
+                    }
+                    return; // Resting orders deliberately lose the placement response.
                 }
                 ("GET", "/data/trades") => {
                     assert!(path.contains(&format!("market={}", claim.condition)));
@@ -300,7 +380,14 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
                         .set("maker_orders", Json::array(vec![maker]))
                         .set("transaction_hash", text(tx));
                     Json::object()
-                        .set("data", Json::array(vec![trade]))
+                        .set(
+                            "data",
+                            Json::array(if foreign && state.gets == 1 {
+                                vec![]
+                            } else {
+                                vec![trade]
+                            }),
+                        )
                         .set("next_cursor", Json::str("LTE="))
                 }
                 ("GET", target) => {
@@ -309,13 +396,20 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
                     state.gets += 1;
                     Json::object()
                         .set("id", text(hash))
-                        .set("owner", Json::str(OWNER))
+                        .set(
+                            "owner",
+                            Json::str(if foreign && state.gets == 1 {
+                                "foreign"
+                            } else {
+                                OWNER
+                            }),
+                        )
                         .set("maker_address", text(wallet.funder))
                         .set("market", Json::str(&claim.condition))
                         .set("asset_id", Json::str(&claim.asset_id))
                         .set("side", Json::str("BUY"))
-                        .set("order_type", Json::str("GTC"))
-                        .set("expiration", Json::str("0"))
+                        .set("order_type", Json::str(kind.as_str()))
+                        .set("expiration", Json::str(terms.expiration_s.to_string()))
                         .set("original_size", Json::str("10"))
                         .set("price", Json::str("0.5"))
                         .set(
@@ -324,7 +418,9 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
                         )
                         .set(
                             "status",
-                            Json::str(if state.cancels == 0 {
+                            Json::str(if !kind.rests() {
+                                "MATCHED"
+                            } else if state.cancels == 0 {
                                 "LIVE"
                             } else {
                                 "CANCELED"
@@ -374,7 +470,7 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
                     assert_eq!(params.as_slice(), &[text(tx)]);
                     let body = (
                         U256::ZERO,
-                        U256::from(17),
+                        U256::from(if kind.rests() { 17 } else { 512 }),
                         U256::from(2_000_000),
                         U256::from(4_000_000),
                         U256::from(10_000),
@@ -412,6 +508,7 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
         addr: clob_addr.to_string(),
         capability: "loopback".into(),
         client: Arc::new(Client {
+            rolling_claims: Default::default(),
             live: false,
             credential: None,
             clob: Clob::controlled(
@@ -450,6 +547,92 @@ fn controlled_resting_order_survives_lost_ack_and_cancels_after_partial_finality
     transport.send_order(&request, &mut write).unwrap();
     let original = transport.client.clone();
     let first = receive(&observed);
+    if !kind.rests() {
+        let logical = &place.cut_ref.logical_time;
+        assert_eq!(first.kind, initial);
+        assert_eq!(
+            first.venue_order_id,
+            format!("{:#x}", state.lock().unwrap().hash.unwrap())
+        );
+        core.apply_report(&first, logical, &mono).unwrap();
+        if foreign {
+            match observed.recv_timeout(Duration::from_secs(8)).unwrap() {
+                VenueAdapterEvent::Error { detail, .. } => {
+                    assert!(detail.contains("another order or market"))
+                }
+                other => panic!("unexpected foreign evidence {other:?}"),
+            }
+            let ack = receive(&observed);
+            assert_eq!(ack.kind, K::Accepted);
+            assert_eq!(ack.venue_order_id, first.venue_order_id);
+            core.apply_report(&ack, logical, &mono).unwrap();
+        }
+        if !reject {
+            assert_eq!(
+                core.order(&approval.logical_order_id)
+                    .unwrap()
+                    .reserved_cash,
+                total
+            );
+            assert!(observed.recv_timeout(Duration::from_millis(120)).is_err());
+            state.lock().unwrap().finalized = true;
+            let fill = receive(&observed);
+            assert_eq!(
+                (fill.kind, fill.qty, fill.gross_quote),
+                (
+                    K::PartiallyFilled,
+                    Qty::parse("4").unwrap(),
+                    Some(Cash::parse("2").unwrap())
+                )
+            );
+            let end = receive(&observed);
+            assert_eq!(
+                end.kind,
+                if fok {
+                    K::FilledCumulative
+                } else {
+                    K::Canceled
+                }
+            );
+            assert_eq!(end.qty, fill.qty);
+            for row in [&fill, &end, &fill, &end] {
+                core.apply_report(row, logical, &mono).unwrap();
+            }
+        }
+        let order = core.order(&approval.logical_order_id).unwrap();
+        assert_eq!(
+            order.state,
+            if reject {
+                OrderState::Rejected
+            } else if fok {
+                OrderState::Filled
+            } else {
+                OrderState::Canceled
+            }
+        );
+        assert_eq!(order.fills.len(), usize::from(!reject));
+        assert_eq!(order.reserved_cash, Cash::ZERO);
+        assert_eq!(
+            order.released,
+            if reject {
+                total
+            } else {
+                Cash::parse(if fok { "0.01" } else { "3.04" }).unwrap()
+            }
+        );
+        assert!(observed.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(transport);
+        clob_stop.send(()).unwrap();
+        rpc_stop.send(()).unwrap();
+        clob_thread.join().unwrap();
+        rpc_thread.join().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!((state.posts, state.cancels), (1, 0));
+        assert_eq!(state.gets == 0, reject);
+        std::fs::remove_file(original.identity_path(metadata)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        return;
+    }
     assert_eq!(first.kind, K::Unknown);
     let hash = first.venue_order_id;
     assert_eq!(

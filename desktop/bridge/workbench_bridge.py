@@ -551,7 +551,7 @@ def research_experiments(params):
     tools = {"list": "list_research_experiments", "read": "read_research_experiment",
              "record": "record_prediction_books", "segments": "list_prediction_segments",
              "select": "select_prediction_segment",
-             "study": "read_prediction_study", "events": "read_event_study", "freeze": "freeze_prediction_study", "evaluate": "run_prediction_study"}
+             "series": "read_interval_series", "study": "read_prediction_study", "events": "read_event_study", "freeze": "freeze_prediction_study", "evaluate": "run_prediction_study"}
     tool = tools.get(params.get("action"))
     args = params.get("input", {})
     if not tool or not isinstance(args, dict):
@@ -1611,7 +1611,7 @@ def settings_snapshot(_params):
         "principal": _env("MYRMEON_MCP_PRINCIPAL"),
         "grants": grants,
         "control_configured": bool(_env("MYRMEON_MCP_CONTROL_CONFIG") and Path(_env("MYRMEON_MCP_CONTROL_CONFIG")).is_file()),
-        "version": {"mcp": "2.1.1-mcpv2", "api": "workbench-api/1"},
+        "version": {"mcp": "2.2.0", "api": "workbench-api/1"},
     }
 
 

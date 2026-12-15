@@ -53,7 +53,7 @@ def reference_wallet(signer, wallet_type):
     return derive(signer, PRODUCTION._config.wallet_derivation), signature_type
 
 
-def reference_order(wire, funder, signer, signature_type, key, domain_version, exchange, owner):
+def reference_order(wire, funder, signer, signature_type, key, domain_version, exchange, owner, tif="FAK"):
     from py_clob_client_v2.signer import Signer
     from py_clob_client_v2.order_utils.exchange_order_builder_v2 import ExchangeOrderBuilderV2
     from py_clob_client_v2.order_utils.model.order_data_v2 import OrderDataV2, order_to_json_v2
@@ -66,7 +66,7 @@ def reference_order(wire, funder, signer, signature_type, key, domain_version, e
         side=Side.BUY if wire["side"] == "BUY" else Side.SELL, signatureType=SignatureTypeV2(signature_type),
         timestamp=wire["timestamp"], metadata=wire["metadata"], builder=wire["builder"], expiration="0")
     signed = builder.build_signed_order(order)
-    return order_to_json_v2(signed, owner, "FAK"), builder.build_order_hash(builder.build_order_typed_data(signed))
+    return order_to_json_v2(signed, owner, tif), builder.build_order_hash(builder.build_order_typed_data(signed))
 
 
 class Witness:
@@ -127,7 +127,10 @@ class Witness:
     def accept(self, payload):
         wire = payload["order"]
         cfg = self.cfg
-        assert payload["owner"] == self.api_key and payload["orderType"] == "FAK"
+        tif = cfg.get("tif", "FAK")
+        assert tif in ("FAK", "FOK") and payload["owner"] == self.api_key and payload["orderType"] == tif
+        if "tif" in cfg:
+            self.log({"received_tif": payload["orderType"]})
         assert wire["tokenId"] == cfg["asset_id"] and wire["side"] == "BUY" and wire["maker"] == self.funder
         assert wire["makerAmount"] == "5000000" and wire["takerAmount"] == "10000000"
         assert int(wire["metadata"], 16) and wire["signatureType"] == self.signature_type
@@ -135,7 +138,7 @@ class Witness:
         route = next(r for r in ROUTES if r[0] == version and (version == "v2" or r[1] == neg))
         if self.wallet_type != "EOA":
             expected, oid = reference_order(wire, self.funder, self.signer, self.signature_type,
-                                            self.key, route[3], route[4], self.api_key)
+                                            self.key, route[3], route[4], self.api_key, tif)
             assert payload == expected, "native wire order differs from Polymarket's SDK output"
         else:
             typed = {key: wire[key] for key, _ in FIELDS}
@@ -152,6 +155,7 @@ class Witness:
             oid = hx(keccak(b"\x19" + msg.version + msg.header + msg.body))
         tx = hx(keccak(bytes.fromhex(oid[2:]) + b"controlled inclusion"))
         partial = cfg["case"] == "partial-lost-response"
+        assert not partial or tif == "FAK"
         item = {"id": oid, "metadata": wire["metadata"], "tx": tx, "exchange": route[4], "shares": 12 if partial else 20,
                 "principal": 3_000_000 if partial else 5_000_000, "fee": 120_000 if partial else 200_000}
         with self.lock:
@@ -271,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
                 oid = url.path.split("/")[-1]
                 o = w.orders[oid]
                 result = {"id": oid, "owner": w.api_key, "maker_address": w.funder, "market": w.cfg["condition"],
-                          "asset_id": w.cfg["asset_id"], "side": "BUY", "order_type": "FAK", "status": "MATCHED",
+                          "asset_id": w.cfg["asset_id"], "side": "BUY", "order_type": w.cfg.get("tif", "FAK"), "status": "MATCHED",
                           "size_matched": str(o["shares"])}
             elif url.path == "/data/trades":
                 query = parse_qs(url.query)

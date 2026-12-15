@@ -3635,6 +3635,33 @@ struct BookApplication {
 // producer, product and authorization rather than treating each alias as a new ladder.
 type RecordedLadders = BTreeMap<(MarketKey, RecordedProducer), RecordedLadder>;
 
+/// Shadow uses the same continuity and delta application as recorded data.
+/// Each view is confined to one pinned Reader producer.
+#[cfg(feature = "interval")]
+#[derive(Default)]
+pub(crate) struct IntervalView {
+    view: ReplayMarketView,
+    ladders: RecordedLadders,
+}
+
+#[cfg(feature = "interval")]
+impl IntervalView {
+    pub(crate) fn asks(&self, e: &NormalizedMarketEvent) -> Option<&[Level]> {
+        self.view.books.get(&ReplayMarketView::scope_key(e)).map(|(_, asks, _)| asks.as_slice())
+    }
+    pub(crate) fn update(&mut self, e: &NormalizedMarketEvent) -> Result<Option<Price>> {
+        self.update_projected(e, None)
+    }
+    pub(crate) fn update_projected(&mut self, e: &NormalizedMarketEvent, proof: Option<ArchiveProjection>) -> Result<Option<Price>> {
+        let applied = self.view.apply_with_projection(e, &mut self.ladders, Some("interval"), proof)?;
+        if applied.unknown.is_some() {
+            return Ok(None);
+        }
+        Ok(self.view.books.get(&ReplayMarketView::scope_key(e))
+            .and_then(|(_, asks, _)| asks.first().map(|level| level.price)))
+    }
+}
+
 impl ReplayMarketView {
     fn scope_key(event: &NormalizedMarketEvent) -> (String, String, Product) {
         (
@@ -3716,6 +3743,13 @@ impl ReplayMarketView {
                 applied.unknown = None;
                 applied.depth = Some((version.certified_depth(0), version.certified_depth(1)));
                 let (bids,asks)=crate::market_adapter::CowBook::cut_levels(&version,myrmeon_core::event::MAX_CUT_DEPTH as u32);
+                if clock == Some("interval") && matches!((bids.first(), asks.first()), (Some(b), Some(a)) if b.price >= a.price) {
+                    row.valid = false;
+                    self.books.remove(&key);
+                    applied.unknown = Some("CROSSED_BOOK");
+                    applied.depth = None;
+                    return Ok(applied);
+                }
                 self.books.insert(key, (bids, asks, producer));
             }
             MarketPayload::Quote { .. } => {} // Published prices are available in the typed event; quotes contain no executable sizes.

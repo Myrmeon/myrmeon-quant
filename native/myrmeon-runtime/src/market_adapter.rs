@@ -57,7 +57,7 @@ fn parse_qty(text: &str) -> Result<Qty> {
     Qty::parse(text)
 }
 
-fn levels_from_wire(value: Option<&Json>) -> Result<Vec<Level>> {
+pub(crate) fn levels_from_wire(value: Option<&Json>) -> Result<Vec<Level>> {
     let Some(Json::Array(rows)) = value else {
         return Ok(Vec::new());
     };

@@ -140,6 +140,8 @@ impl Fence {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     pub balances: BTreeMap<String, Cash>,
+    // Expired, flat rolling instruments are outside this observation. Never report them as observed zeros.
+    pub retired: BTreeSet<String>,
     pub locked: BTreeMap<String, Cash>,
     pub positions: BTreeMap<(String, String), Cash>,
     pub orders: BTreeSet<(String, String)>,
@@ -222,6 +224,16 @@ impl Snapshot {
                 return Ok(Some(format!("UNEXPLAINED_LOCK:{name}")));
             }
         }
+        if !self.retired.is_empty() && (product != Product::PredictionClaim ||
+            self.retired.iter().any(|id| self.balances.contains_key(id) ||
+                AssetId::new(id).and_then(|asset| core.ledger().total(&asset)) != Ok(Cash::ZERO)) ||
+            core.active_orders().any(|order|self.retired.contains(order.instrument.as_str()))) {
+            return Err(unavailable());
+        }
+        if product == Product::PredictionClaim && c.descriptor.settlement_assets.iter()
+            .any(|asset|!self.balances.contains_key(asset.as_str()) && !self.retired.contains(asset.as_str())) {
+            return Err(unavailable());
+        }
         if !self.balances.contains_key(c.quote.as_str())
             || product != Product::Perpetual && !self.balances.contains_key(c.base.as_str())
         {
@@ -260,6 +272,7 @@ impl Snapshot {
                 "balance_assets",
                 Json::array(self.balances.keys().map(Json::str).collect()),
             )
+            .set("expired_flat_excluded", Json::int(self.retired.len() as i64))
             .set("position_axes", Json::int(self.positions.len() as i64))
             .set("open_orders", Json::int(self.orders.len() as i64))
             .set(
@@ -270,7 +283,24 @@ impl Snapshot {
             )
     }
 }
-pub(crate) type Read = Box<dyn Fn() -> Result<Snapshot> + Send>;
+pub(crate) type Read = Box<dyn Fn(BTreeSet<String>) -> Result<Snapshot> + Send>;
+
+#[cfg(feature="interval")]
+pub(crate) fn expired_flat(core:&EconomicCore, now:i64)->BTreeSet<String>{
+    let mut skip=BTreeSet::new();
+    if core.rolling_proofs().is_empty() || core.has_unresolved_settlement() || core.has_pending_prediction_redemptions(){return skip;}
+    for (pair,_) in core.rolling_proofs() {
+        if pair.end_ns<=now {
+            for id in &pair.instruments {
+                if AssetId::new(id.as_str()).and_then(|a|core.ledger().total(&a))==Ok(Cash::ZERO) {
+                    skip.insert(id.as_str().to_owned());
+                }
+            }
+        }
+    }
+    for order in core.active_orders(){skip.remove(order.instrument.as_str());}
+    skip
+}
 pub(crate) fn account_assets(c: &crate::service::ServiceConfig) -> BTreeSet<String> {
     let mut names: BTreeSet<_> = c.balances.iter().map(|(name, _)| name.clone()).collect();
     names.insert(c.quote.clone());

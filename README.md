@@ -19,6 +19,8 @@
   <p><strong>Windows x86-64</strong> · MIT License · Local-first</p>
 </div>
 
+**New in 2.2.0** · [Compare public price feeds and execution costs, follow rolling markets in Shadow or Paper](docs/interval-series.md), and [restart selected components after a crash](docs/lane-operations.md#optional-child-process-restart). Automatic restart is optional and grants no trading permissions.
+
 ## Why Myrmeon?
 
 > **The goal of this project is to put the research tools of professional quant teams within reach of individual traders.**

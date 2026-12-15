@@ -9,6 +9,8 @@ struct Cut {
     epoch: u64,
     generation: u64,
     sequence: u64,
+    #[cfg(feature="interval")]
+    registered: usize,
     start: i64,
     wall: i64,
 }
@@ -18,11 +20,15 @@ impl Cut {
             epoch: rt.restore.epoch,
             generation: rt.core().auth_generation(),
             sequence: rt.core().evidence_sequence(),
+            #[cfg(feature="interval")]
+            registered: rt.core().rolling_proofs().len(),
             start: rt.authority.now().ticks_ns,
             wall: rt.authority.utc_now_ns(),
         }
     }
     fn matches(&self, end: Self, ttl: i64) -> bool {
+        #[cfg(feature="interval")]
+        if self.registered!=end.registered {return false}
         self.epoch == end.epoch
             && self.generation == end.generation
             && self.sequence == end.sequence
@@ -31,7 +37,7 @@ impl Cut {
     }
 }
 struct Watch {
-    tx: mpsc::SyncSender<Cut>,
+    tx: mpsc::SyncSender<(Cut,BTreeSet<String>)>,
     rx: mpsc::Receiver<(Cut, Result<Snapshot>)>,
     busy: bool,
     interval: i64,
@@ -47,13 +53,13 @@ struct Watch {
 }
 impl Watch {
     fn spawn(read: Read, interval: i64, ttl: i64) -> Result<Self> {
-        let (tx, input) = mpsc::sync_channel::<Cut>(1);
+        let (tx, input) = mpsc::sync_channel::<(Cut,BTreeSet<String>)>(1);
         let (out, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("account-observer".into())
             .spawn(move || {
-                while let Ok(cut) = input.recv() {
-                    if out.send((cut, read())).is_err() {
+                while let Ok((cut, exclusions)) = input.recv() {
+                    if out.send((cut, read(exclusions))).is_err() {
                         break;
                     }
                 }
@@ -145,7 +151,11 @@ impl Watch {
             }
         }
         if !self.busy && now.start >= self.next {
-            if self.tx.try_send(now).is_ok() {
+            #[cfg(feature="interval")]
+            let exclusions=crate::account_watch::expired_flat(rt.core(),now.wall);
+            #[cfg(not(feature="interval"))]
+            let exclusions=BTreeSet::new();
+            if self.tx.try_send((now,exclusions)).is_ok() {
                 self.busy = true;
             } else {
                 self.retry(now.start, "OBSERVER_UNAVAILABLE");
@@ -214,6 +224,15 @@ pub(super) fn init(rt: &mut Runtime, read: Option<Read>) -> Result<()> {
         flush_core_events(rt);
     }
     Ok(())
+}
+#[cfg(all(feature="interval",feature="polymarket-native"))]
+pub(super) fn registered_pair(rt:&mut Runtime){
+    if let Some(w)=rt.protection.watch.as_mut(){
+        w.verified=None;
+        w.next=0;
+        rt.protection.fence.valid_until=Some(0);
+        rt.gateway.set_risk_fence(rt.protection.fence.clone());
+    }
 }
 pub(super) fn tick(rt: &mut Runtime) {
     if rt.protection.watch.is_none() {
@@ -288,6 +307,15 @@ impl Protection {
                 proposal.auth_generation,
             )
     }
+    #[cfg(feature="interval")]
+    pub(super) fn restart_matched(&self, rt:&Runtime)->bool {
+        !self.uncertain(rt) && self.release.is_none() && self.watch.as_ref().is_some_and(|w|
+            w.outcome=="MATCHED" && w.verified.is_some_and(|cut|cut.matches(Cut::here(rt),w.ttl)))
+    }
+    #[cfg(feature="interval")]
+    pub(super) fn refresh_after_restart(&mut self) {
+        if let Some(w)=&mut self.watch { w.next=0; }
+    }
     pub(super) fn uncertain(&self, rt: &Runtime) -> bool {
         self.blocked
             || self.watch.as_ref().is_some_and(|w| w.suspect.is_some())
@@ -356,6 +384,8 @@ mod tests {
             epoch: 3,
             generation: 5,
             sequence: 8,
+            #[cfg(feature="interval")]
+            registered: 0,
             start: 10,
             wall: 12,
         };
@@ -366,6 +396,8 @@ mod tests {
         };
         assert!(start.matches(end, 10));
         for stale in [
+            #[cfg(feature="interval")]
+            Cut { registered: 1, ..end },
             Cut { epoch: 4, ..end },
             Cut {
                 generation: 6,
@@ -377,7 +409,7 @@ mod tests {
         ] {
             assert!(!start.matches(stale, 10));
         }
-        let mut w = Watch::spawn(Box::new(|| Err(unavailable())), 5, 30).unwrap();
+        let mut w = Watch::spawn(Box::new(|_| Err(unavailable())), 5, 30).unwrap();
         w.verified = Some(start);
         for i in 0..100 {
             w.retry(100 + i, "TIMEOUT");

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Myrmeon",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "identifier": "com.myrmeon.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -33,7 +33,7 @@
     "copyright": "Copyright © 2026 Linz",
     "license": "MIT",
     "licenseFile": "../../LICENSE",
-    "homepage": "https://github.com/Myrmeon/myrmeon-quant",
+    "homepage": "https://github.com/linz1900/myrmeon-quant",
     "shortDescription": "AI-Native Quantitative Research & Trading Platform",
     "icon": [
       "icons/32x32.png",

@@ -1,6 +1,6 @@
 # Start here with Myrmeon
 
-Use the Windows x64 ZIP and its matching SHA-256 from the [latest release](https://github.com/Myrmeon/myrmeon-quant/releases/latest). Follow the instructions in that ZIP for your installed version. GitHub shows the last change to each file in the repository listing. The release tag and the package manifest identify the build.
+Use the Windows x64 ZIP and its matching SHA-256 from the [latest release](https://github.com/linz1900/myrmeon-quant/releases/latest). Follow the instructions in that ZIP for your installed version. GitHub shows the last change to each file in the repository listing. The release tag and the package manifest identify the build.
 
 Already installed? Say **Myrmeon** in your connected Agent. Ask separately to open the desktop, inspect data or resume a study. [Agent entry](AGENTS.md)
 
@@ -13,7 +13,7 @@ Myrmeon is local quantitative research and trading infrastructure for an operato
 3. Follow [Operate a Myrmeon lane](docs/lane-operations.md) for your chosen workflow. Start with the built-in synthetic research catalog and the independently hosted Backtest service. Use the supervised offline Paper sample if the operator has provisioned local PostgreSQL and approved simulated strategy deployment.
 4. Use the controlled native profile for protocol verification against an independent local peer. For production, use the venue-specific Live profiles and the private credential, verification, review and execution steps. Record which checks were verified in each mode. [Release notes](RELEASE-NOTES.md)
 
-Download the Windows ZIP and its checksum from [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases). Initialize with the selected Python 3.12 environment. For research, connect a local MCP host and read the adopted Skills when relevant using `read_research_method`. For trading, start with the [native venue profiles](docs/lane-operations.md#native-execution-and-live) and [trading parameters](docs/runtime-options.md#lane-preparation-and-exchange-pacing). A one-off instruction does not authorize starting a rule that can place more orders later. Use [the shared Agent entry](AGENTS.md) for interactive or unattended work and Strategy Operations.
+Download the Windows ZIP and its checksum from [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases). Initialize with the selected Python 3.12 environment. For research, connect a local MCP host and read the adopted Skills when relevant using `read_research_method`. For trading, start with the [native venue profiles](docs/lane-operations.md#native-execution-and-live) and [trading parameters](docs/runtime-options.md#lane-preparation-and-exchange-pacing). A one-off instruction does not authorize starting a rule that can place more orders later. Use [the shared Agent entry](AGENTS.md) for interactive or unattended work and Strategy Operations.
 
 Get the operator's authorization before administrator installs, system or database changes, data deletion, retention changes or strategy deployment. Venue authentication, private account reads, real sending authorization and actual trading each need operator authority. Have the operator enter secrets in the private native window. The AI client needs its own installation and scoped local grant.
 

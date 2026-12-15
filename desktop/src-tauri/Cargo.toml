@@ -1,10 +1,10 @@
 [package]
 name = "app"
-version = "2.2.0"
+version = "2.2.1"
 description = "Myrmeon Quant desktop workbench (Tauri + React)"
 authors = ["Linz"]
 license = "MIT"
-repository = "https://github.com/Myrmeon/myrmeon-quant"
+repository = "https://github.com/linz1900/myrmeon-quant"
 edition = "2024"
 rust-version = "1.92"
 

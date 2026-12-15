@@ -7,7 +7,7 @@
   <h3>AI-Native Quantitative Research &amp; Trading Platform</h3>
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">Download Windows x64</a></strong> ·
+    <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">Download Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">Release notes</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
@@ -50,7 +50,7 @@ Connect Codex or another compatible local agent through MCP and CLI. Describe yo
 If you use Codex or another local coding agent, paste in the following prompt:
 
 ```text
-Install Myrmeon Quant from https://github.com/Myrmeon/myrmeon-quant.
+Install Myrmeon Quant from https://github.com/linz1900/myrmeon-quant.
 Read INSTALL.md and AGENTS.md, then install the latest official release.
 Set up the desktop app and MCP to use the same local environment,
 and run the included example backtest.
@@ -61,7 +61,7 @@ Do not enable live trading or use real funds.
 
 ### Install it yourself
 
-1. Download the Windows x86-64 package from [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases) and verify its checksum.
+1. Download the Windows x86-64 package from [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases) and verify its checksum.
 2. Follow [INSTALL.md](INSTALL.md) to initialize Myrmeon and launch the desktop app.
 3. Connect your agent as described in the installation guide. See [AGENTS.md](AGENTS.md) for how to use the Parent, Context Management, and Strategy Operations Skills.
 4. Say **Myrmeon** to enter interactive mode. Ask separately to open the desktop or run the included backtest with synthetic data. You don't need an exchange account or real funds to try it.
@@ -183,7 +183,7 @@ The current platform lays the groundwork for further research. Three directions 
 
 ## Availability
 
-The official prebuilt release targets **Windows x86-64**. You can try building from source on Linux or macOS, but neither platform has been fully validated. There are no official packages or announced release dates for either platform. See [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases).
+The official prebuilt release targets **Windows x86-64**. You can try building from source on Linux or macOS, but neither platform has been fully validated. There are no official packages or announced release dates for either platform. See [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases).
 
 Backtesting, paper trading, and selected Live and capital-management workflows have been tested in controlled environments. These tests do not cover real private-account qualification, real-money orders, or successful retrieval of live trading history from real accounts. See [release notes and limitations](RELEASE-NOTES.md).
 
@@ -209,9 +209,9 @@ Myrmeon is released under the [MIT License](LICENSE). Third-party components are
 
 If you find Myrmeon useful, give the repository a star. Feedback, research ideas, and contributions are welcome.
 
-To follow new releases, select **Watch → Custom → Releases** on the [GitHub repository](https://github.com/Myrmeon/myrmeon-quant).
+To follow new releases, select **Watch → Custom → Releases** on the [GitHub repository](https://github.com/linz1900/myrmeon-quant).
 
-[⭐ Star on GitHub](https://github.com/Myrmeon/myrmeon-quant) · [View Releases](https://github.com/Myrmeon/myrmeon-quant/releases) · [Report an issue](https://github.com/Myrmeon/myrmeon-quant/issues)
+[⭐ Star on GitHub](https://github.com/linz1900/myrmeon-quant) · [View Releases](https://github.com/linz1900/myrmeon-quant/releases) · [Report an issue](https://github.com/linz1900/myrmeon-quant/issues)
 
 ---
 

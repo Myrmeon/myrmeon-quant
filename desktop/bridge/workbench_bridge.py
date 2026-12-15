@@ -1611,7 +1611,7 @@ def settings_snapshot(_params):
         "principal": _env("MYRMEON_MCP_PRINCIPAL"),
         "grants": grants,
         "control_configured": bool(_env("MYRMEON_MCP_CONTROL_CONFIG") and Path(_env("MYRMEON_MCP_CONTROL_CONFIG")).is_file()),
-        "version": {"mcp": "2.2.0", "api": "workbench-api/1"},
+        "version": {"mcp": "2.2.1", "api": "workbench-api/1"},
     }
 
 

@@ -10,8 +10,8 @@ import wordmarkDark from "../assets/brand/myrmeon-quant-wordmark-dark.svg";
 
 type Section = "general" | "accounts" | "network" | "storage" | "compute" | "about";
 
-const GITHUB_URL = "https://github.com/Myrmeon/myrmeon-quant";
-const RELEASES_URL = "https://github.com/Myrmeon/myrmeon-quant/releases";
+const GITHUB_URL = "https://github.com/linz1900/myrmeon-quant";
+const RELEASES_URL = "https://github.com/linz1900/myrmeon-quant/releases";
 
 const SECTIONS: { id: Section; zh: string; en: string }[] = [
   { id: "general", zh: "常规", en: "General" },

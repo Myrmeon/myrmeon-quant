@@ -2,7 +2,7 @@
 
 ## Install and connect from an Agent
 
-When asked to install, look for an existing Myrmeon installation before downloading. Use the existing operator-selected installation prefix and workspace. The default prefix is `%LOCALAPPDATA%\Myrmeon\installation`. If the requested version is already active and its fixed `start-mcp.ps1` exists, reuse it. Otherwise, download the Windows ZIP and its SHA-256 file from [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases), verify the hash, then extract a temporary copy to run `scripts/install_release.ps1 -PackagePath $myrZip -Prefix $myrPrefix`. Use the returned `install_dir` as `$myrProgram` for Python and workspace setup, and `mcp_launcher` for connecting. Reuse the same prefix when upgrading or rolling back.
+When asked to install, look for an existing Myrmeon installation before downloading. Use the existing operator-selected installation prefix and workspace. The default prefix is `%LOCALAPPDATA%\Myrmeon\installation`. If the requested version is already active and its fixed `start-mcp.ps1` exists, reuse it. Otherwise, download the Windows ZIP and its SHA-256 file from [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases), verify the hash, then extract a temporary copy to run `scripts/install_release.ps1 -PackagePath $myrZip -Prefix $myrPrefix`. Use the returned `install_dir` as `$myrProgram` for Python and workspace setup, and `mcp_launcher` for connecting. Reuse the same prefix when upgrading or rolling back.
 
 Reuse a compatible Python environment and initialize the workspace as described below. When the operator asks to install and enable local research, pass `-Initialize -EnableLocalResearch` once. If the workspace already exists, pass only `-EnableLocalResearch`. The request to enable research is the operator's confirmation. Register only the clients the operator requested. A second client can reuse the same launcher, Python and workspace. If a client already has a conflicting `myrmeon` entry, review it and preserve its user-defined permissions. With the absolute paths from installation:
 
@@ -47,7 +47,7 @@ $myrProgram = Join-Path (Join-Path $myrHome 'installation') ([IO.Path]::GetFileN
 Get-FileHash -LiteralPath $myrZip -Algorithm SHA256
 ```
 
-Compare that hash with the checksum for the same ZIP on [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases). The executables are unsigned. Choose a new program directory before extracting.
+Compare that hash with the checksum for the same ZIP on [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases). The executables are unsigned. Choose a new program directory before extracting.
 
 ```powershell
 if (Test-Path -LiteralPath $myrProgram) { throw 'Choose a new program directory' }

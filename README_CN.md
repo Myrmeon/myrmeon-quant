@@ -8,7 +8,7 @@
   <p><strong>Research · Learn · Backtest · Trade</strong></p>
   <p>AI 原生量化研究与交易平台</p>
   <p>
-    <strong><a href="https://github.com/Myrmeon/myrmeon-quant/releases/latest">下载 Windows x64</a></strong> ·
+    <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">下载 Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#自主交易与资本管理">自主交易</a> ·
@@ -51,7 +51,7 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 使用 Codex 或其他本地编程 Agent？直接复制以下 Prompt：
 
 ```text
-请从 https://github.com/Myrmeon/myrmeon-quant 安装 Myrmeon Quant。
+请从 https://github.com/linz1900/myrmeon-quant 安装 Myrmeon Quant。
 阅读 INSTALL.md 和 AGENTS.md，使用当前官方发行包，
 在同一套本地环境中配置桌面工作台和 MCP，并运行随包示例回测。
 保留已有用户数据，仅在必要授权或凭据需要我确认时询问我。
@@ -60,7 +60,7 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 
 ### 手动安装
 
-1. 从 [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases) 下载 Windows x86-64 发行包，并核对校验和。
+1. 从 [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases) 下载 Windows x86-64 发行包，并核对校验和。
 2. 按照 [INSTALL.md](INSTALL.md) 完成初始化，通过随包启动入口打开桌面工作台。
 3. 按安装文档接入本地 Agent，授予所需的研究和数据权限，再通过 [AGENTS.md](AGENTS.md) 选择工作区采用的 Parent、Context Management 或 Strategy Operations 方法。
 4. 对 Agent 说「Myrmeon 启动」即可进入交互模式。需要时再要求打开工作台或运行随包合成数据示例回测。这个示例不需要真实交易所账户或真实资金。
@@ -182,7 +182,7 @@ Rust 原生交易内核将行情采集、策略计算、订单执行与持久化
 
 ## 平台与发行状态
 
-官方预编译发行包面向 **Windows x86-64**。Linux 和 macOS 可自行尝试源码构建，暂不提供正式兼容性保证、预编译包或发布日期承诺。详见 [GitHub Releases](https://github.com/Myrmeon/myrmeon-quant/releases)。
+官方预编译发行包面向 **Windows x86-64**。Linux 和 macOS 可自行尝试源码构建，暂不提供正式兼容性保证、预编译包或发布日期承诺。详见 [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases)。
 
 回测、Paper 及指定 Live 和资本管理路径已通过受控环境验证。当前发行证据不包含真实私有账户资格验证、真实资金下单或 Live 历史正向数据验证。详见[发行说明与限制](RELEASE-NOTES.md)。
 
@@ -208,9 +208,9 @@ Myrmeon 采用 [MIT License](LICENSE)。随包第三方组件遵循各自的许�
 
 如果你喜欢 Myrmeon Quant，欢迎在 GitHub 上为项目加星 ⭐。也欢迎提出反馈、研究想法和贡献建议。
 
-如需接收新版本通知，请打开 [GitHub 仓库](https://github.com/Myrmeon/myrmeon-quant)，选择 **Watch → Custom → Releases**。
+如需接收新版本通知，请打开 [GitHub 仓库](https://github.com/linz1900/myrmeon-quant)，选择 **Watch → Custom → Releases**。
 
-[⭐ 在 GitHub 上加星](https://github.com/Myrmeon/myrmeon-quant) · [查看发行版本](https://github.com/Myrmeon/myrmeon-quant/releases) · [反馈问题](https://github.com/Myrmeon/myrmeon-quant/issues)
+[⭐ 在 GitHub 上加星](https://github.com/linz1900/myrmeon-quant) · [查看发行版本](https://github.com/linz1900/myrmeon-quant/releases) · [反馈问题](https://github.com/linz1900/myrmeon-quant/issues)
 
 ---
 

@@ -946,7 +946,7 @@ production readiness; the package contains no live venue credentials or capital.
 Start with [installation](INSTALL.md) or [中文说明](README_CN.md). The local Agent can
 read adopted research methods through [RSI Workspace](RSI-WORKSPACE.md). See
 [runtime options](docs/runtime-options.md) for configuration and [Paper benchmark evidence](docs/benchmarks/ema-paper-20261210.md)
-for the historical local measurements. The official project is [Myrmeon Quant](https://github.com/Myrmeon/myrmeon-quant).
+for the historical local measurements. The official project is [Myrmeon Quant](https://github.com/linz1900/myrmeon-quant).
 
 ## Capital Pool
 

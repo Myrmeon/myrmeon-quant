@@ -26,6 +26,10 @@ impl BinanceTransport {
                 lease.confirm(&client.verified_account()?)?;
             }
             client.verify_position_mode()?;
+            let mut assets=assets.clone();
+            if client.scope.product==Product::Spot {
+                assets.extend(client.scope.extra.read().map_err(|_|unavailable())?.values().map(|(base,_)|base.clone()));
+            }
             let mut snap = observe(&client.scope, &assets, &symbol, |path| {
                 client.read_query(get(path))
             })?;
@@ -140,6 +144,9 @@ fn observe(
             {
                 return Err(unavailable());
             }
+            if snap.position_marks.insert(symbol.to_owned(),price).is_some_and(|p|p!=price) {
+                return Err(unavailable());
+            }
             if symbol == requested && scope.instruments.iter().any(|v| v.as_str() == symbol) {
                 if snap.mark.is_some_and(|p| p != price) {
                     return Err(unavailable());
@@ -155,7 +162,7 @@ fn observe(
     })?;
     for row in rows(&orders)? {
         let instrument = row.str_field("symbol")?;
-        if spot && !scope.instruments.iter().any(|s| s.as_str() == instrument) {
+        if spot && !scope.includes(&InstrumentId::new(instrument)?) {
             continue;
         }
         snap.order(instrument, &row.int_field("orderId")?.to_string())?;

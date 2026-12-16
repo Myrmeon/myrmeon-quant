@@ -1,5 +1,7 @@
 # Myrmeon capability manual
 
+In the source candidate, [custom data](docs/custom-observations.md) feeds typed observations into the native plan. [Custom strategies](docs/custom-strategies.md) use a linked registry, a staged Python file or an independently compiled Rust executable. See [manual contracts](docs/manual-live.md) for desktop review and order controls.
+
 Myrmeon 2.2.0 adds public market discovery, cross-source Shadow and virtual series Paper. Rolling execution supports up to 288 windows under a separate, expiring series approval. Managed outcome subscriptions and future-window recovery require explicit configuration. Real-money execution remains unverified. See [interval series](docs/interval-series.md).
 
 Use [Start here](START-HERE.md) and [Install](INSTALL.md) for first deployment, [AGENTS.md](AGENTS.md) for workflows and [Release notes](RELEASE-NOTES.md) for this package's evidence and limits.

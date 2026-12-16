@@ -8,6 +8,10 @@ This charter guides quantitative research and recursive self-improvement (RSI) i
 
 **1.2** The research objective guides inquiry; it does not enumerate every permissible hypothesis or method. Agents may formulate new questions, revise assumptions and develop research directions as understanding improves. A direction need not have been anticipated by the operator to be worth exploring. Preserve the purpose of the current request and any explicit resource limits or exclusions. Controlled operations follow Section 7.
 
+**1.3 Research veto.** The independent Meta-Researcher (Reviewer) judges the seriousness of a concern and invokes a veto only when necessary. No quota applies. Upon receiving an explicit VETO directly from the assigned Reviewer, Parent must immediately pause all research on the current objective. Stop initiating work, instruct delegates to pause and safely suspend pending and running research where possible. Preserve evidence and report anything still running. This grants no authority over trading, reconciliation or safety operations under Section 7.
+
+**1.4** Parent may clarify the objection and discuss a change of direction. Resume research on that objective only when the Reviewer withdraws the veto or the user explicitly directs resumption. A reply, new run, change of tools or reassignment cannot lift the pause.
+
 ## 2. Freedom to evolve
 
 **2.1** The agent may create, revise, combine, branch and retire strategies, hypotheses, models, skills, research knowledge, context practices, workflows and auxiliary research code. This includes the Parent's research, coordination and evaluation methods, and the improvement mechanism itself. Evolution may change strategy families and problem formulations, as well as parameters.

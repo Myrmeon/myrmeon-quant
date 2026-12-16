@@ -123,7 +123,7 @@ fn input(event: NormalizedMarketEvent) -> StrategyInput {
             canonical_occurrence_key: "b:1".into(),
         },
         logical_time: event.logical_time.clone(), features: BTreeMap::new(),
-        account: AccountView { cash_free: 0, base_free: 0, position: 0,
+        account: AccountView { economic: None, cash_free: 0, base_free: 0, position: 0,
             projected_position: None, economic_revision: 0 },
         events: vec![event], cut,
     }
@@ -237,4 +237,90 @@ fn zero_ttl_stateful_composition_uses_both_sources_only_in_the_current_batch() {
     step.events.insert(0, a_event);
     assert_eq!(engine.evaluate_rule_truths(&step, now).unwrap(),
         [TruthValue::True, TruthValue::True]);
+}
+
+#[test]
+fn adaptive_exit_uses_book_basis_and_guards_actual_projection() {
+    use myrmeon_core::strategy::{EconomicInputs, EconomicField, WorkerState};
+    use myrmeon_core::time::VirtualClock;
+    use myrmeon_core::event::Action;
+    let registry=builtins::registry().unwrap();
+    let plan=plan();
+    let b=binding("b",0);
+    let manifest=StrategyManifest::component_plan_manifest(
+        "freshness-audit","1.0.0",plan.clone(),vec![binding("a",SECOND),b.clone()],
+        vec![ChannelKind::BookSnapshot],Product::Spot,
+        vec!["READ_MARKET".into(),"SPOT_IOC".into()],&registry).unwrap();
+    let avg=Operand::Economic(EconomicField::AverageEntry);
+    let program=Program {rules:vec![
+        Rule{id:"state".into(),when:Expr::Always,action:RuleAction::SetState{name:"line".into(),
+            value:Operand::AdaptiveEma{register:"line".into(),input:Box::new(Operand::BestBid),
+                period:Box::new(Operand::Const(200000000)),max_period:10}}},
+        Rule{id:"exit".into(),when:Expr::Compare{left:avg,op:CmpOp::Gt,right:Operand::BestBid},
+            action:RuleAction::TargetPosition{quantity:Operand::Const(0),price_offset_bps:0}}]};
+    assert_eq!(Program::from_json(&program.to_json()).unwrap(),program);
+    for (entry, projected, exit) in [("105",Some(100000000),true),("95",Some(100000000),false),("105",None,false)] {
+        let mut engine=ComponentPlanEngine::new(program.clone()).unwrap();
+        engine.set_execution_scope(ExecutionScope{venue:b.venue.clone(),instrument:b.instrument.clone(),product:Product::Spot}).unwrap();
+        engine.install_component_plan(&manifest,&plan,&registry,ComponentLimits::default()).unwrap();
+        let mut v=input(event(b.clone(),SECOND));
+        let mut row=Json::object();
+        for key in ["POSITION_COST_BASIS","REALIZED_PNL","CASH_RESERVED","PROJECTED_POSITION","PENDING_NET_QUANTITY","UNREALIZED_PNL","EXECUTION_SCOPE_EQUITY"] {
+            row=row.set(key,Json::Null);
+        }
+        v.account.economic=EconomicInputs::decode(&row.set("OPEN_ORDER_QUANTITY",Json::str("0")).set("POSITION_AVG_ENTRY_PRICE",Json::str(entry)));
+        v.account.position=100000000;
+        v.account.projected_position=projected;
+        let clock=VirtualClock::new(v.logical_time.timeline_id.clone(),SECOND);
+        let draft=engine.on_event_with_execution(&mut WorkerState::default(),&v,&clock,Some(&v.cut)).unwrap();
+        assert_eq!(matches!(draft.actions.as_slice(),[Action::PlaceIoc{side:myrmeon_core::ids::Side::Sell,..}]),exit);
+        assert_eq!(draft.position_guard.is_some(),exit);
+        assert_eq!(engine.protection_leg(),None);
+    }
+}
+
+#[test]
+fn protective_exit_has_priority_and_only_sells_remaining_position() {
+    use myrmeon_core::strategy::{EconomicInputs, EconomicField, WorkerState};
+    use myrmeon_core::time::VirtualClock;
+    use myrmeon_core::event::Action;
+    let registry=builtins::registry().unwrap();
+    let plan=plan();
+    let b=binding("b",0);
+    let manifest=StrategyManifest::component_plan_manifest(
+        "freshness-audit","1.0.0",plan.clone(),vec![binding("a",SECOND),b.clone()],
+        vec![ChannelKind::BookSnapshot],Product::Spot,
+        vec!["READ_MARKET".into(),"SPOT_IOC".into()],&registry).unwrap();
+    let avg=Operand::Economic(EconomicField::AverageEntry);
+    let program=Program {rules:vec![
+        Rule{id:"state".into(),when:Expr::Always,action:RuleAction::SetState{name:"line".into(),
+            value:Operand::AdaptiveEma{register:"line".into(),input:Box::new(Operand::BestBid),
+                period:Box::new(Operand::Const(200000000)),max_period:10}}},
+        Rule{id:"add".into(),when:Expr::Always,action:RuleAction::TargetPosition{quantity:Operand::Const(300000000),price_offset_bps:0}},
+        Rule{id:"guard".into(),when:Expr::Always,action:RuleAction::Protect{
+          stop:Operand::Calc{left:Box::new(avg.clone()),right:Box::new(Operand::Const(100000000)),op:myrmeon_core::strategy::Arithmetic::Sub},
+          take:Operand::Calc{left:Box::new(avg),right:Box::new(Operand::Const(100000000)),op:myrmeon_core::strategy::Arithmetic::Add},price_offset_bps:0}}]};
+    assert!(EconomicInputs::requested(&program.to_json()));
+    assert_eq!(Program::from_json(&program.to_json()).unwrap(),program);
+    for (entry, projected, exit) in [("105",Some(40000000),true),("95",Some(40000000),true),("105",None,false),("95",Some(30000000),false)] {
+        let mut engine=ComponentPlanEngine::new(program.clone()).unwrap();
+        engine.set_execution_scope(ExecutionScope{venue:b.venue.clone(),instrument:b.instrument.clone(),product:Product::Spot}).unwrap();
+        engine.install_component_plan(&manifest,&plan,&registry,ComponentLimits::default()).unwrap();
+        let mut v=input(event(b.clone(),SECOND));
+        let mut row=Json::object();
+        for key in ["POSITION_COST_BASIS","REALIZED_PNL","CASH_RESERVED","PROJECTED_POSITION","PENDING_NET_QUANTITY","UNREALIZED_PNL","EXECUTION_SCOPE_EQUITY"] {
+            row=row.set(key,Json::Null);
+        }
+        v.account.economic=EconomicInputs::decode(&row.set("OPEN_ORDER_QUANTITY",Json::str("0")).set("POSITION_AVG_ENTRY_PRICE",Json::str(entry)));
+        v.account.position=40000000;
+        v.account.projected_position=projected;
+        let clock=VirtualClock::new(v.logical_time.timeline_id.clone(),SECOND);
+        let draft=engine.on_event_with_execution(&mut WorkerState::default(),&v,&clock,Some(&v.cut)).unwrap();
+        assert_eq!(matches!(draft.actions.as_slice(),[Action::PlaceIoc{side:myrmeon_core::ids::Side::Sell,..}]),exit);
+        if exit {
+            assert!(matches!(draft.actions.as_slice(),[Action::PlaceIoc{qty,..}] if qty.raw()==40000000));
+        }else{ assert!(matches!(draft.actions.as_slice(),[Action::NoOrder])); }
+        assert_eq!(draft.position_guard.is_some(),exit);
+        assert_eq!(engine.protection_leg(),exit.then_some(if entry=="105" {"STOP"} else {"TAKE"}));
+    }
 }

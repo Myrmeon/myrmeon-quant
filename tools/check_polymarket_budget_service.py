@@ -22,7 +22,15 @@ DEADLINE = 4_000_000_000
 
 
 def read(path):
-    return json.loads(path.read_bytes())
+    # A Windows replace can briefly deny a new open of the retiring file.
+    # Retry only known rotating snapshots. Never retry any submitted operation.
+    for attempt in range(6):
+        try:
+            return json.loads(path.read_bytes())
+        except (PermissionError, FileNotFoundError):
+            if attempt==5 or os.name!="nt" or path.name not in ("worker-state.json","service-status.json"):
+                raise
+            time.sleep(.01)
 
 
 def read_lines(path):
@@ -70,7 +78,7 @@ class Children:
             p.wait(timeout=6)
 
 
-def replay_input(path, asset, condition):
+def replay_input(path, asset, condition, roundtrip=False):
     start = time.time_ns()
     with path.open("w", encoding="utf-8") as f:
         for i in range(300):
@@ -81,6 +89,11 @@ def replay_input(path, asset, condition):
             else:
                 wire = {"event_type": "price_change", "market": condition, "timestamp": str(at // 1_000_000),
                         "price_changes": [{"asset_id": asset, "side": "BUY", "price": "0.25", "size": str(100 + i)}]}
+            if roundtrip and i>=45:
+                wire["price_changes"][0].update(price="0.60")
+                if i==45:
+                    wire["price_changes"][:0]=[dict(asset_id=asset,side="SELL",price="0.50",size="0"),
+                                               dict(asset_id=asset,side="SELL",price="0.65",size="100")]
             f.write(json.dumps({"text": json.dumps(wire), "received_at_ns": at, "available_at_ns": at}) + "\n")
 
 
@@ -202,6 +215,49 @@ async def case(args, version, name):
                 "execution_scope": scope, "source_bindings": bindings, "component_plan": language["empty_plan"],
                 "program": {"schema": "myrmeon-strategy-ir/1", "rules": [rule]}, "decision_triggers": ["BOOK_DELTA"], "order_deadline_ns": DEADLINE})
             save(directory / "composed.json", composed)
+            if getattr(args, "strategy_language", None) in ("RUST", "PYTHON", "RUST_PROCESS") or name=="roundtrip":
+                assert native
+                examples = str(ROOT / "examples" / "custom-strategy")
+                if examples not in sys.path:
+                    sys.path.insert(0, examples)
+                from contract import rules_for
+                language_id = args.strategy_language
+                callback = language_id == "PYTHON"
+                external_rust = language_id == "RUST_PROCESS"
+                process_digest = None
+                if callback or external_rust:
+                    from research.prepare_paper_callback import prepare
+                    if external_rust:
+                        staged = prepare(root, args.rust_process, language="RUST_PROCESS")
+                        process_digest = staged["source_sha256"]
+                        (root/"python-profile.json").rename(root/"operator-profile.json")
+                    else:
+                        prepare(root, ROOT / "examples/custom-strategy/inventory_target.py")
+                        (root/"python-profile.json").unlink()
+                        save(root/"operator-profile.json", dict(python=os.environ["MYRMEON_TEST_ISOLATED_PYTHON"]))
+                    children.env["MYRMEON_OPERATOR_ROOT"]=str(root)
+                def compile_native(spec):
+                    return json.loads(subprocess.check_output([binary("myrmeon-replay"), "--research"],
+                                      input=json.dumps(spec).encode(),timeout=15))
+                registry = compile_native(dict(action="rust_functions"))
+                if language_id=="graph":
+                    rules=[rule,dict(id="exit",when=dict(kind="AND",items=[
+                        dict(kind="COMPARE",op="GT",left=dict(kind="BASE_FREE"),right=dict(kind="CONST",value="0")),
+                        dict(kind="COMPARE",op="GE",left=dict(kind="BEST_BID"),right=dict(kind="CONST",value="0.60"))]),
+                        action=dict(kind="PLACE_NATIVE",side="SELL",quantity=dict(kind="BASE_FREE"),
+                                    price=dict(kind="BEST_BID"),native_order=dict(order_type="FAK")))]
+                else:
+                    rules = rules_for(language_id, registry, rule["action"], python_worker=callback,
+                                      process_sha256=process_digest)
+                spec = dict(action="compose", strategy_id=STRATEGY, strategy_version="budget-1",
+                    execution_scope=scope, source_bindings=bindings, component_plan=language["empty_plan"],
+                    program=dict(schema="myrmeon-strategy-ir/1",rules=rules),
+                    decision_triggers=["BOOK_DELTA"],order_deadline_ns=DEADLINE)
+                if callback:spec["python_worker"]=True
+                if external_rust:spec["rust_worker"]=True
+                composed=compile_native(spec)
+                assert composed["ok"],composed.get("validation")
+                save(directory/"custom-composed.json",composed)
             req = composed["request"]
             assert "PREDICTION_BUDGET_BUY" in req["manifest"]["authorized_capabilities"]
             digest = next(r["sha256"] for r in composed["validation"]["digests"]["values"] if r["name"] == "manifest")
@@ -233,7 +289,7 @@ async def case(args, version, name):
                 save(directory / "worker.json", worker)
                 start("worker", "myrmeon-strategy-worker")
                 await children.ready("worker")
-            replay_input(directory / "wire.jsonl", claim["asset_id"], info["condition"])
+            replay_input(directory / "wire.jsonl", claim["asset_id"], info["condition"],name=="roundtrip")
             start("reader", "myrmeon-reader")
             await children.ready("reader")
             if not native:
@@ -283,7 +339,7 @@ async def case(args, version, name):
             rows = await until(settled, "durable financial settlement")
             save(directory/"journal-financial-events.json", rows)
             fills = [r for r in rows if r["type"] == "FILL_APPLIED"]
-            assert len(fills) == 1
+            assert len(fills) == 1, [(f["stream_epoch"], f["payload"]["qty"], f["payload"]["fee"],f["payload"].get("native_trade_id")) for f in fills]
             fill = fills[0]["payload"]
             principal_value = Decimal("3") if name=="partial-lost-response" else Decimal("5")
             qty = Decimal("12") if name=="partial-lost-response" else Decimal("20") if native else Decimal("10")
@@ -320,6 +376,29 @@ async def case(args, version, name):
                     account={"cash_free":None,"base_free":None}
                 else:
                     account=await until(account_settled,"Worker independently observing settled balances")
+                if name=="roundtrip":
+                    def flat():
+                        a=read(directory/"worker-state.json")["account"]
+                        return a if Decimal(a["base_free"])==0 and Decimal(a["cash_free"])==Decimal("26.60") else None
+                    account=await until(flat,"confirmed sale at 0.60",seconds=15)
+                    def both_closed():
+                        rows=events()
+                        status=read(directory/"service-status.json")
+                        r=status["responsibilities"]
+                        if (status["fills"]==2 and not status["open_orders"] and not r["position_count"]
+                                and not r["reserved"] and r["journal_durable"]==r["economic_sequence"]):
+                            return rows
+                    final=await until(both_closed,"both orders durable and flat")
+                    both=[r for r in final if r["type"]=="FILL_APPLIED"]
+                    assert len(both)==2 and len({r["order_ref"] for r in both})==2
+                    sale=both[1]["payload"]
+                    assert Decimal(sale["qty"])==20 and Decimal(sale["report"]["gross_quote"])==12
+                    assert Decimal(sale["fee"])==Decimal("0.20")
+                    witness=read_lines(directory/"peer.jsonl")
+                    assert [r["wire"]["side"] for r in witness if "post" in r]==["BUY","SELL"]
+                    terminal_refs={e["order_ref"] for e in final if e["type"]=="ORDER_TERMINAL"}
+                    assert terminal_refs=={f["order_ref"] for f in both},[e["type"] for e in final[-15:]]
+                    assert not any("error" in r for r in witness)
                 result.update(status=terminal["state"],released_pusd=terminal["released"],post_count=1,order_hash=post["id"],
                               unfinalized_fill_count=0, closing_pusd=account["cash_free"],closing_shares=account["base_free"], signed_metadata=post["metadata"],
                               managed_credentials=True, independent_l1_l2=wallet_type == "EOA",
@@ -378,6 +457,8 @@ async def case(args, version, name):
                 actual={r["asset"]:(Decimal(r["free"]), Decimal(r["reserved"])) for r in comparisons["ledger"]["strategies"][0]["balances"]}
                 assert actual=={k:(Decimal(v["free"]), Decimal(v["reserved"])) for k,v in balances.items()}
                 result.update(backtest_task=task["task_id"],backtest_recorded_events=len(archive),backtest_same_balances=True)
+            if name=="roundtrip":
+                result.update(post_count=2,fee_pusd="0.40",status="FLAT")
             if credentials:
                 children.close()
                 hits = [path.name for path in directory.rglob("*") if path.is_file() and
@@ -396,6 +477,8 @@ async def main(args):
     args.out.mkdir(parents=True, exist_ok=False)
     results=[]
     for version, name in [("v1","full"), ("v2","partial-lost-response"), ("v2","crash-before-response"), ("v2","paper")]:
+        if args.rust_process and name == "paper":
+            continue
         if not args.case or args.case == name:
             results.append(await case(args,version,name))
     from importlib.metadata import version
@@ -409,9 +492,16 @@ if __name__=="__main__":
     for k in ("out","bin-dir","examples","pg-config","eth-python","market-data"):
         p.add_argument("--"+k,type=Path,required=True)
     p.add_argument("--case",choices=("full","partial-lost-response","crash-before-response","paper"))
+    p.add_argument("--rust-process",type=Path,help="Use the standalone inventory_target fixture in controlled native cases")
     p.add_argument("--pg-libraries",type=Path)
     p.add_argument("--wallet-type", choices=("EOA", "POLY_PROXY", "GNOSIS_SAFE", "UUPS_DEPOSIT", "BEACON_DEPOSIT"), default="EOA")
     a=p.parse_args()
+    if not __debug__:
+        p.error("Run without -O. This fixture requires assertions.")
+    if a.rust_process:
+        if a.case == "paper":
+            p.error("Use check_strategy_paper.py for standalone Rust Paper validation")
+        a.strategy_language = "RUST_PROCESS"
     if a.pg_libraries:
         sys.path.insert(0,str(a.pg_libraries))
     asyncio.run(main(a))

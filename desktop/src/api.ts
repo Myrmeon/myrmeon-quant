@@ -601,3 +601,66 @@ export function paperActivate(laneId: string, taskId: string, approvalRef: strin
     laneId, taskId, approvalRef, commandId: commandId ?? null,
   });
 }
+
+export type ManualLiveReview = { account_only?: boolean; id: string; review_sha256: string; summary: string; status: string };
+export type OperatorOrder = {
+  id: string; revision: string; instrument: string; side: string; order_type: string;
+  state: string; price: string; filled: string; quantity: string | null;
+  cancel_state: string | null; cancelable: boolean;
+  time_in_force?: string | null; reduce_only?: boolean; position_side?: string | null;
+};
+export type OperatorStatus = {
+  account_activation?:string;
+  personal?: {request_id:string; request:string; write:string; order:string|null; reason:string|null; detail?:unknown;
+    liability:string; phase:string|null; state:string|null; withdraw:boolean; journal_sequence:number|null};
+  venue?: string; product?: string; position_count?: number | null;
+  positions?: {asset?: string; instrument?: string; quantity: string; side?: string; margin?: string}[] | null;
+  id: string; account: string; strategy: string; instrument: string; outcome: string; expires_at: string;
+  observed_at_ns: string; revision: string; restored: boolean; stopped: boolean; stop_durable: boolean | null;
+  send_control: string; lease_active: boolean; reducing: boolean; reduction_durable: boolean;
+  draining: boolean; exit_supported: boolean; handoff_protection?: boolean; exit_phase: string; attempts: number;
+  additional_book?: boolean; continuous?: boolean; contract?: string; account_matched?: boolean; retirement_verified?: boolean; economic_sequence?: string;
+  group_exit_ready?: boolean;
+  unsettled?: boolean | null;
+  ticket_wait?: string | null;
+  orders: OperatorOrder[] | null; truncated: boolean; orders_state: string; economic_state: string;
+  unknown_count: number; durable_prefix: string; journal_blocked: boolean;
+  balances: {asset: string; free: string; reserved: string; settlement_due?: string}[] | null;
+};
+export type OperatorReceipt = {id: string; strategy: string; receipt: string; submitted: number};
+export function submittedContracts() {
+  return invoke<OperatorReceipt[]>("manual_live_contract", { request: null }).catch(e => { throw normalise(e); });
+}
+export function ticketMarket(market_id:string,asset_id="") {
+  return invoke<{market:Record<string,unknown>;asset_id?:string;fee_bps?:string;tick_size?:string;asks?:string;bids?:string}>(
+    "manual_live_contract",{request:{operation:"PUBLIC_TICKET_MARKET",market_id,asset_id}}).catch(e=>{throw normalise(e);});
+}
+export function orderTemplate(id:string) {
+  return invoke<{id:string;account:string;fields:Record<string,string>;expires_at:string}>("manual_live_contract",
+    {request:{id,operation:"TICKET_TEMPLATE"}}).catch(e=>{throw normalise(e);});
+}
+export function operatorHistory(id:string, section:string, offset:number) {
+  return invoke<{id:string; data:Record<string,unknown>[]; next_offset:number|null}>("manual_live_contract",
+    {request:{id,operation:"HISTORY",section,offset:String(offset)}}).catch(e=>{throw normalise(e);});
+}
+export function operatorContract(request: Record<string,string>) {
+  return invoke<OperatorStatus>("manual_live_contract", { request }).catch(e => { throw normalise(e); });
+}
+export function listProposals() {
+  return invoke<{id:string; received:number}[]>("contract_inbox", {operation:"list"}).catch(e=>{throw normalise(e);});
+}
+export function readProposal(proposalId:string) {
+  return invoke<{principal:string; contract:Record<string,unknown>}>("contract_inbox", {operation:"read",proposalId}).catch(e=>{throw normalise(e);});
+}
+export function archiveProposal(proposalId:string) {
+  return invoke("contract_inbox", {operation:"archive",proposalId}).catch(e=>{throw normalise(e);});
+}
+export function importStrategyFile(language: string, digest: string) {
+  return invoke<{imported:boolean; digest?:string}>("manual_strategy_import", { language, digest }).catch(error => { throw normalise(error); });
+}
+export function manualLiveReview(intent: Record<string, unknown>, account: string | null, language: "zh" | "en") {
+  return invoke<ManualLiveReview>("manual_live_review", { intent, account, language }).catch(error => { throw normalise(error); });
+}
+export function manualLiveConfirm(id: string, reviewSha256: string) {
+  return invoke<{status: string; execution_id?: string}>("manual_live_confirm", { id, reviewSha256 }).catch(error => { throw normalise(error); });
+}

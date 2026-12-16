@@ -1,6 +1,6 @@
 use myrmeon_core::error::Result;
 use myrmeon_core::fixed::Cash;
-use myrmeon_core::ids::{AssetId, Product};
+use myrmeon_core::ids::{AssetId, InstrumentId, Product};
 use myrmeon_core::json::Json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -300,11 +300,11 @@ pub(super) fn verify_opening(
     Ok(())
 }
 
-pub(super) fn risk_settings(client: &mut Client, config: &crate::service::ServiceConfig) -> Result<()> {
+pub(super) fn risk_settings(client: &Client, config: &crate::service::ServiceConfig, rules_map:&mut std::collections::BTreeMap<InstrumentId,super::TradingRules>) -> Result<()> {
     use myrmeon_core::fixed::SCALE;
     let bound = i128::from(config.fee_bps.raw()) * (SCALE / 10_000);
     let symbol_query = |path, symbol: &str| RequestSpec { method: Method::GET, path, fields: vec![("symbol",symbol.to_owned())] };
-    for symbol in &client.scope.instruments {
+    for symbol in rules_map.keys().cloned().collect::<Vec<_>>().iter() {
         match config.product {
             Product::Spot => {
                 let fees = client.read_query(symbol_query("/api/v3/account/commission",symbol.as_str()))?;
@@ -325,7 +325,7 @@ pub(super) fn risk_settings(client: &mut Client, config: &crate::service::Servic
                         }
                     }
                 }
-                client.rules.get_mut(symbol).ok_or_else(|| invalid("missing Spot symbol rules"))?
+                rules_map.get_mut(symbol).ok_or_else(|| invalid("missing Spot symbol rules"))?
                     .maker_fee_supported = maker_fee_supported;
             }
             Product::Perpetual => {
@@ -337,7 +337,7 @@ pub(super) fn risk_settings(client: &mut Client, config: &crate::service::Servic
                 if !supported("takerCommissionRate") {
                     return Err(invalid("venue taker commission is outside USD-M fee accounting"));
                 }
-                let rules = client.rules.get_mut(symbol).ok_or_else(|| invalid("missing USD-M symbol rules"))?;
+                let rules = rules_map.get_mut(symbol).ok_or_else(|| invalid("missing USD-M symbol rules"))?;
                 rules.maker_fee_supported = supported("makerCommissionRate");
                 rules.rpi_fee_supported = supported("rpiCommissionRate");
                 let settings = client.read_query(symbol_query("/fapi/v1/symbolConfig",symbol.as_str()))?;
@@ -415,8 +415,8 @@ fn verify_standard_usdm_wallet(client: &Client) -> WalletProof<()> {
     Err(CapitalWalletEvidenceError::response(&response))
 }
 
-pub(super) fn capital_funding_window(client: &Client, from: u64, through: u64) -> Result<Json> {
-    let instrument = client.scope.instruments.first().ok_or_else(|| invalid("USD-M funding instrument unavailable"))?;
+pub(super) fn capital_funding_window(client: &Client, primary: &str, from: u64, through: u64) -> Result<Json> {
+    let instrument = client.scope.instruments.iter().find(|i| i.as_str()==primary).ok_or_else(|| invalid("USD-M funding instrument unavailable"))?;
     let asset = client.scope.quote.as_str();
     let account = client.credential.as_ref().ok_or_else(|| invalid("USD-M funding account unavailable"))?;
     // Funding observation must not change the order transport's retry state.
@@ -455,8 +455,8 @@ pub(super) fn capital_funding_window(client: &Client, from: u64, through: u64) -
         let seen_before = facts.len();
         for row in income {
             if row.str_field("incomeType")? != "FUNDING_FEE" || row.str_field("asset")? != asset
-                || row.str_field("symbol")? != instrument.as_str() {
-                return Err(invalid("USD-M funding income is outside the sole reviewed margin book"));
+                || !client.scope.includes(&InstrumentId::new(row.str_field("symbol")?)?) {
+                return Err(invalid("USD-M funding income is outside reviewed margin books"));
             }
             let id = row.uint_field::<u64>("tranId")?;
             let time = row.uint_field::<u64>("time")?;
@@ -465,7 +465,7 @@ pub(super) fn capital_funding_window(client: &Client, from: u64, through: u64) -
                 .ok_or_else(|| invalid("USD-M funding income outside the requested cutoff"))?;
             let fact = Json::object().set("kind", Json::str("FUNDING"))
                 .set("id", Json::str(id.to_string())).set("at_ns", Json::int(at))
-                .set("instrument", Json::str(instrument.as_str())).set("asset", Json::str(asset))
+                .set("instrument", Json::str(row.str_field("symbol")?)).set("asset", Json::str(asset))
                 .set("amount", Json::str(cash(row, "income")?.to_canonical()));
             if facts.insert(id, fact.clone()).is_some_and(|old| old != fact) {
                 return Err(invalid("conflicting USD-M funding transaction ID"));
@@ -490,7 +490,7 @@ pub(super) fn capital_funding_window(client: &Client, from: u64, through: u64) -
 pub(super) fn verify_capital_usdm_scope(client: &Client, config: &crate::service::ServiceConfig) -> WalletProof<()> {
     use CapitalWalletEvidenceError::Contradiction;
     let unavailable = CapitalWalletEvidenceError::unavailable;
-    if client.scope.product != Product::Perpetual || client.scope.instruments.len() != 1 || client.scope.perp_hedge_mode {
+    if client.scope.product != Product::Perpetual || client.scope.instruments.is_empty() || client.scope.instruments.len()>1 && !config.personal_books() || client.scope.perp_hedge_mode {
         return Err(Contradiction("CAPITAL_USDM_ROUTE_OR_CONFIG_MISMATCH"));
     }
     let credential = client.credential.as_ref()
@@ -527,9 +527,12 @@ pub(super) fn verify_capital_usdm_scope(client: &Client, config: &crate::service
     }
     balances(rows, &["balance", "availableBalance", "crossWalletBalance", "crossUnPnl"])
         .map_err(|_| unavailable("CAPITAL_USDM_WALLET_EVIDENCE_INCOMPLETE"))?;
+    let mut symbols=client.scope.symbols().map_err(|_| unavailable("SYMBOL_SCOPE_UNAVAILABLE"))?;
+    symbols.insert(InstrumentId::new(&config.instrument).map_err(|_|unavailable("INVALID_SYMBOL"))?);
+    for symbol in &symbols {
     let settings = read(RequestSpec { method: Method::GET, path: "/fapi/v1/symbolConfig",
-        fields: vec![("symbol", config.instrument.clone())] })?;
-    let row = settings.as_array().and_then(|rows| rows.iter().find(|row| row.str_field("symbol") == Ok(config.instrument.as_str())))
+        fields: vec![("symbol", symbol.as_str().to_owned())] })?;
+    let row = settings.as_array().and_then(|rows| rows.iter().find(|row| row.str_field("symbol") == Ok(symbol.as_str())))
         .ok_or_else(|| unavailable("CAPITAL_USDM_MARGIN_TERMS_UNOBSERVED"))?;
     let auto_margin = row.get("isAutoAddMargin").and_then(|value| value.as_bool().or_else(||
         value.as_str().and_then(|text| text.parse::<bool>().ok())))
@@ -539,6 +542,7 @@ pub(super) fn verify_capital_usdm_scope(client: &Client, config: &crate::service
     if margin != "CROSSED" || auto_margin
         || leverage * i128::from(config.perp_margin.initial_margin_bps.raw()) < 10_000 {
         return Err(Contradiction("CAPITAL_USDM_MARGIN_TERMS_MISMATCH"));
+    }
     }
     Ok(())
 }

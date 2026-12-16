@@ -128,6 +128,32 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn adaptive_stop_finishes_partial_after_rebound_without_duplicate_exit() {
+    let mut f = Fixture::new("SPOT", &[(100,99,100),(120,95,96),(125,95,96),(140,100,101),(160,100,101)]);
+    let path = f.dir.join("book.jsonl");
+    let mut rows = fs::read_to_string(&path).unwrap().lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap()).collect::<Vec<_>>();
+    rows[1]["bids"][0]["qty"] = json!("0.6");
+    fs::write(path,rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+    let mut entry = target("1","EQ","open");
+    entry["when"] = json!({"kind":"COMPARE","left":{"kind":"BEST_BID"},"op":"EQ","right":{"kind":"CONST","value":"99"}});
+    entry["action"]["quantity"] = json!({"kind":"CALC","op":"DIV","left":{"kind":"CASH_FREE"},"right":{"kind":"CONST","value":"500"}});
+    let avg = json!({"kind":"ECONOMIC","field":"POSITION_AVG_ENTRY_PRICE"});
+    let exit = json!({"id":"guard","when":{"kind":"ALWAYS"},"action":{"kind":"PROTECT_POSITION_IOC","price_offset_bps":0,
+        "stop":{"kind":"CALC","op":"SUB","left":avg,"right":{"kind":"CONST","value":"2"}},
+        "take":{"kind":"CALC","op":"ADD","left":avg,"right":{"kind":"CONST","value":"5"}}}});
+    f.config["strategy"]["program"]["rules"] = json!([entry,exit]);
+    f.config["fill_visibility_ns"] = json!(10);
+    let report=f.run();
+    let fills=report["fills_log"].as_array().unwrap();
+    assert_eq!(fills.len(),3,"{fills:?}");
+    assert_eq!(fills[1]["qty"],"0.6");
+    assert_eq!(fills[2]["qty"],"0.4");
+    assert_eq!(fills[2]["price"],"100");
+    assert_eq!(report["orders_log"].as_array().unwrap().len(),3);
+}
+
 fn prediction_budget() -> Fixture {
     let mut f = Fixture::new("PREDICTION_CLAIM", &[]);
     f.config["base"] = json!("BTCUSDT");
@@ -695,17 +721,17 @@ fn prediction_projection_cannot_install_as_a_worker_with_a_valid_backtest_grant(
     }
 }
 
+fn check_balances(report: &Value, cash: &str, shares: &str) {
+    let balances = report["ledger"]["strategies"][0]["balances"].as_array().unwrap();
+    assert_eq!(balances.len(), 2);
+    for row in balances {
+        assert_eq!(row["reserved"], "0");
+        assert_eq!(row["free"], if row["asset"] == "pUSD" { cash } else { shares });
+    }
+}
+
 #[test]
 fn prediction_projection_charges_quote_fees_on_each_side() {
-    fn check_balances(report: &Value, cash: &str, shares: &str) {
-        let balances = report["ledger"]["strategies"][0]["balances"].as_array().unwrap();
-        assert_eq!(balances.len(), 2);
-        for row in balances {
-            assert_eq!(row["reserved"], "0");
-            assert_eq!(row["free"], if row["asset"] == "pUSD" { cash } else { shares });
-        }
-    }
-
     let mut buy = immediate_fixture(vec![immediate_rule("buy", "FOK", "BUY", "total_pusd", "2.604")]).unwrap();
     buy.config["fee_bps"] = json!(500);
     let report = buy.run();
@@ -729,4 +755,131 @@ fn prediction_projection_charges_quote_fees_on_each_side() {
     let rejected = immediate_fixture(vec![rule]).unwrap().run();
     assert_eq!(rejected["orders_log"][0]["venue_disposition"], "PREDICTION_WIRE_GRID", "{}", rejected["orders_log"]);
     check_balances(&rejected, "100", "4");
+}
+
+fn prediction_exit(sell: bool) -> Fixture {
+    let mut buy = immediate_rule("open", "FOK", "BUY", "total_pusd", "2.50");
+    buy["when"] = json!({"kind":"COMPARE","left":{"kind":"BEST_BID"},"op":"EQ",
+        "right":{"kind":"CONST","value":"0.40"}});
+    let mut rules = vec![buy];
+    if sell {
+        let mut exit = immediate_rule("close", "FAK", "SELL", "quantity", "5");
+        exit["when"] = json!({"kind":"COMPARE","left":{"kind":"BASE_FREE"},"op":"GT",
+            "right":{"kind":"CONST","value":"0"}});
+        exit["action"]["quantity"] = json!({"kind":"BASE_FREE"});
+        rules.push(exit);
+    }
+    let mut f = immediate_fixture(rules).unwrap();
+    // Every share must come from the opening fill, including any later redemption.
+    f.config.as_object_mut().unwrap().remove("inventory");
+    let claim = f.config["base"].as_str().unwrap().to_owned();
+    f.config["balances"][claim] = json!("0");
+    f.config["research_window"] = json!({"start_ns":100,"end_ns":140});
+    f.config["prediction_settlement"] = json!({
+        "available_at_ns":140,"payout_per_share":"1","evidence":"synthetic resolution"
+    });
+    let books = [(100, "0.40", "5"), (120, "0.48", "2"), (130, "0.49", "5")]
+        .map(|(t, bid, qty)| {
+            json!({"ts_ns":t,
+                "bids":[{"price":bid,"qty":qty},{"price":"0.39","qty":"10"}],
+                "asks":[{"price":"0.50","qty":"5"},{"price":"0.51","qty":"5"}]})
+            .to_string()
+        });
+    fs::write(f.dir.join("book.jsonl"), books.join("\n")).unwrap();
+    f
+}
+
+#[test]
+fn prediction_hold_redeems_only_with_resolution_evidence_without_a_sell_fill() {
+    let mut f = prediction_exit(false);
+    for (payout, received, closing, pnl) in [
+        ("1", "5", "102.5", "2.5"),
+        ("0", "0", "97.5", "-2.5"),
+        ("0.5", "2.5", "100", "0"),
+    ] {
+        f.config["prediction_settlement"]["payout_per_share"] = json!(payout);
+        let r = f.run();
+        let settlement = &r["prediction_settlement"];
+        assert_eq!(settlement["status"], "SIMULATED_REDEEMED");
+        assert_eq!(settlement["shares"], "5");
+        assert_eq!(settlement["received"], received);
+        assert_eq!(r["orders"], 1);
+        assert_eq!(r["execution_summary"]["venue_fills"], 1);
+        assert_eq!(r["fills_log"].as_array().unwrap().len(), 1);
+        assert_eq!(r["fills_log"][0]["side"], "BUY");
+        assert_eq!(r["fills_log"][0]["qty"], "5");
+        assert_eq!(r["ledger"]["strategies"][0]["lots"], 0);
+        assert_eq!(r["ledger"]["strategies"][0]["net_realized_pnl"], pnl);
+        assert_eq!(r["equity_summary"]["closing_equity"], closing);
+        assert_eq!(r["equity_curve"].as_array().unwrap().last().unwrap()["at_ns"], 140);
+        check_balances(&r, closing, "0");
+    }
+
+    f.config.as_object_mut().unwrap().remove("prediction_settlement");
+    let held = f.run();
+    assert!(held["prediction_settlement"].is_null());
+    assert_eq!(held["equity_summary"]["closing_equity"], "99.95");
+    assert_eq!(held["ledger"]["strategies"][0]["net_realized_pnl"], "0");
+    check_balances(&held, "97.5", "5");
+}
+
+#[test]
+fn prediction_hold_defers_settlement_until_the_buy_report_is_visible() {
+    let mut f = prediction_exit(false);
+    f.config["fill_visibility_ns"] = json!(41);
+    let r = f.run();
+    assert_eq!(r["prediction_settlement"]["status"], "UNSETTLED_INCOMPLETE_EXECUTION");
+    assert!(r["prediction_settlement"].get("received").is_none());
+    assert_eq!(r["execution_summary"]["venue_fills"], 1);
+    assert_eq!(r["execution_summary"]["open_order_obligations"], 1);
+    let pending = &r["execution_summary"]["unreported_venue_fills"][0];
+    assert_eq!(pending["side"], "BUY");
+    assert_eq!(pending["qty"], "5");
+    assert_eq!(pending["scheduled_report_visible_at_ns"], 141);
+    assert_eq!(r["fills_log"], json!([]));
+    assert_eq!(r["data_quality"]["result_may_be_presented_as_complete"], false);
+    assert_eq!(r["equity_summary"]["closing_equity"], "100");
+
+    f.config["fill_visibility_ns"] = json!(40);
+    let visible = f.run();
+    assert_eq!(visible["fills_log"][0]["visible_at_ns"], 140);
+    assert_eq!(visible["prediction_settlement"]["status"], "SIMULATED_REDEEMED");
+    check_balances(&visible, "102.5", "0");
+}
+
+#[test]
+fn prediction_partial_fak_sells_only_the_residual_or_redeems_it_at_cutoff() {
+    let mut f = prediction_exit(true);
+    let r = f.run();
+    let orders = r["orders_log"].as_array().unwrap();
+    assert_eq!(orders.len(), 3, "{orders:?}");
+    assert_eq!(orders[1]["qty"], "5");
+    assert_eq!(orders[1]["filled_qty"], "2");
+    assert_eq!(orders[1]["state"], "CANCELED");
+    assert_eq!(orders[2]["qty"], "3");
+    assert_eq!(orders[2]["state"], "FILLED");
+    let fills = r["fills_log"].as_array().unwrap();
+    assert_eq!(fills.len(), 3);
+    assert_eq!(fills[0]["side"], "BUY");
+    assert_eq!(fills[0]["qty"], "5");
+    assert_eq!(fills[1]["side"], "SELL");
+    assert_eq!(fills[1]["qty"], "2");
+    assert_eq!(fills[1]["price"], "0.48");
+    assert_eq!(fills[2]["side"], "SELL");
+    assert_eq!(fills[2]["qty"], "3");
+    assert_eq!(fills[2]["price"], "0.49");
+    assert_eq!(r["prediction_settlement"]["status"], "NO_INVENTORY");
+    assert_eq!(r["prediction_settlement"]["received"], "0");
+    check_balances(&r, "99.93", "0");
+
+    // A book arriving at the resolution instant cannot execute another exit.
+    f.config["research_window"]["end_ns"] = json!(130);
+    f.config["prediction_settlement"]["available_at_ns"] = json!(130);
+    let partial = f.run();
+    assert_eq!(partial["orders"], 2);
+    assert_eq!(partial["fills_log"].as_array().unwrap(), &fills[..2]);
+    assert_eq!(partial["prediction_settlement"]["status"], "SIMULATED_REDEEMED");
+    assert_eq!(partial["prediction_settlement"]["shares"], "3");
+    assert_eq!(partial["prediction_settlement"]["received"], "3");
+    check_balances(&partial, "101.46", "0");
 }

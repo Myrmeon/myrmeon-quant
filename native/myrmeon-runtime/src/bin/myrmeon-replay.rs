@@ -45,6 +45,35 @@ const OUTCOME_ABORTED: &str = "ABORTED";
 const OUTCOME_REFUSED: &str = "REFUSED";
 const DATA_QUALITY_PREFIX: &str = "DATA_QUALITY_NOT_ACCEPTED";
 
+fn callback(spec:&myrmeon_core::strategy::custom::Spec, inputs:&myrmeon_core::strategy::custom::Inputs,
+    time_ns:i64,trigger:myrmeon_core::ids::Digest) -> Result<myrmeon_core::strategy::custom::Outputs,EconError> {
+    use std::io::{BufRead,Read,Write};
+    use myrmeon_core::fixed::Cash;
+    if spec.events {return Err(EconError::Unsupported("event callbacks require --strategy-profile"));}
+    let invalid=||EconError::Unsupported("incomplete or invalid strategy callback response");
+    let frame=Json::object().set("schema",Json::str("myrmeon-strategy-step/1"))
+        .set("name",Json::str(&spec.name)).set("version",Json::int(spec.version))
+        .set("source_sha256",Json::str(spec.digest.hex()))
+        .set("time_ns",Json::str(time_ns.to_string()))
+        .set("inputs",Json::Object(inputs.iter().map(|(k,v)|
+            (k.clone(),Json::str(Cash::from_raw(*v).to_canonical()))).collect()));
+    let id=myrmeon_core::ids::Digest::of_json(&frame.clone().set("trigger",Json::str(trigger.hex()))).hex();
+    {
+        let mut out=std::io::stdout().lock();
+        writeln!(out,"{}",frame.set("id",Json::str(&id)).canonical_string())
+            .and_then(|_|out.flush()).map_err(|_|invalid())?;
+    }
+    let mut line=String::new();
+    std::io::stdin().lock().take(16385).read_line(&mut line).map_err(|_|invalid())?;
+    if line.len()>16384 || !line.ends_with('\n'){return Err(invalid())}
+    let reply=Json::parse(&line)?;
+    reply.config_fields("strategy reply",&["id","outputs"])?;
+    if reply.str_field("id")?!=id{return Err(invalid())}
+    let values=reply.get("outputs").and_then(Json::as_object).ok_or_else(invalid)?;
+    values.iter().map(|(key,v)|Ok((key.clone(),if *v==Json::Null {None}
+        else {Some(Cash::parse(v.as_str().ok_or_else(invalid)?)?.raw())}))).collect()
+}
+
 fn main() {
     if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE [--out FILE] | --check-config FILE | --research") {
         return;
@@ -70,10 +99,14 @@ fn main() {
     }
 
     let mut args = std::env::args().skip(1);
+    let mut external=false;
+    let mut profile=false;
     let mut config: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--strategy-stdio" if !external && !profile => external=true,
+            "--strategy-profile" if !external && !profile => profile=true,
             "--config" => config = args.next().map(PathBuf::from),
             "--out" => output = args.next().map(PathBuf::from),
             other => {
@@ -87,7 +120,17 @@ fn main() {
         std::process::exit(EXIT_USAGE);
     };
     let config_identity = config_identity(&config);
-    let result = {
+    let result = if profile {
+        let Some(path)=output.as_deref() else {
+            eprintln!("--strategy-profile requires --out");std::process::exit(EXIT_USAGE)
+        };
+        myrmeon_runtime::run_profile_replay(&config,path)
+    } else if external {
+        let Some(path)=output.as_deref() else {
+            eprintln!("--strategy-stdio requires --out");std::process::exit(EXIT_USAGE)
+        };
+        backtest::run_external(&config,path,callback)
+    } else {
         let mut stdout = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
         backtest::run_report(&config, output.as_deref(), &mut stdout)
     };
@@ -143,7 +186,7 @@ fn main() {
                         eprintln!("could not write refusal record to {}: {save_err}", path.display());
                     }
                 }
-                println!("{}", refusal.canonical_string());
+                if !external {println!("{}", refusal.canonical_string());}
                 eprintln!(
                     "data-quality refusal ({DATA_QUALITY_PREFIX}): no complete performance \
                      result exists; refusing to report success"

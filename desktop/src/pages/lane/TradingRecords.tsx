@@ -327,9 +327,9 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
                       : activeRecord.source === "worker_trace" ? "laneWorkerTrace" : "laneRealtime")}
                     {installation?.stage ? ` · ${installation.stage}` : ""}
                   </p>
-                  <LaneReport language={language} section={section} data={activeRecord.data}
+                  <LaneReport key={activeLane.lane_id+title+pageOffset} language={language} section={section} data={activeRecord.data}
                               view={activeRecord.view} />
-                  {installation && (pageOffsets.length > 1 || activeRecord.next_offset != null) ? (
+                  {(installation || mode === "LIVE") && (pageOffsets.length > 1 || activeRecord.next_offset != null) ? (
                     <div className="toolbar">
                       <button className="ghost" disabled={pageOffsets.length < 2}
                               onClick={() => setPageOffsets((offsets) => offsets.slice(0, -1))}>{t(language, "lanePrevPage")}</button>

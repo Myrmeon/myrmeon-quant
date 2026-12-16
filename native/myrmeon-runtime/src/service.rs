@@ -233,6 +233,7 @@ pub struct ServiceConfig {
     #[cfg(feature="interval")]
     rolling_opening:Option<Json>,
     pub execution_authorizations: Vec<myrmeon_core::strategy::ExecutionAuthorization>,
+    pub fixed_usdm_books: bool,
     pub spot_instruments: BTreeMap<String, (String, BTreeSet<String>)>,
     pub spot_fees: myrmeon_core::event::SpotFeePolicy,
     pub mode: Mode,
@@ -334,6 +335,41 @@ impl ServiceConfig {
             }
         }
         Ok(())
+    }
+
+    // Supplement the original private book in place. Never bootstrap a second
+    // ledger, expose a delegated endpoint, or mix margin strategies.
+    fn manual_ticket_owner(&self) -> bool {
+        self.allocations.is_empty() && self.inventory.is_empty()
+            && self.single_contract.as_ref().is_some_and(|s| s.strategy.as_str()=="single-order")
+            && self.execution_risk.as_ref().is_some_and(|r| r.bool_field("account_watch")==Ok(true))
+    }
+
+    pub(crate) fn personal_order_owner(&self) -> bool {
+        let enabled = self.mode == Mode::Live;
+        #[cfg(feature="capital-controlled-fixtures")]
+        let enabled = enabled || (self.mode == Mode::LiveControlled && self.capital_fixture.is_some());
+        enabled && !self.capital_management && self.recovery.is_some()
+            && self.execution_authorizations.is_empty() && self.single_contract.is_none()
+            && !self.perp_hedge_mode
+            && matches!(self.allocations.as_slice(), [(name, _, _)] if name == "desk-tickets")
+            && self.execution_risk.as_ref().is_some_and(|r|
+                r.str_field("manual_operator")==Ok("personal-order-v1")
+                && r.bool_field("account_watch")==Ok(true) && r.get("manual_exit").is_none())
+    }
+
+    pub(crate) fn personal_books(&self) -> bool {
+        if self.personal_order_owner() { return true; }
+        let enabled = self.mode == Mode::Live;
+        #[cfg(feature="capital-controlled-fixtures")]
+        let enabled = enabled || self.capital_fixture.is_some();
+        enabled && !self.capital_management && self.recovery.is_some()
+            && (self.product != Product::Perpetual || (!self.spot_instruments.is_empty() || self.manual_ticket_owner() || self.fixed_usdm_books && self.execution_risk.as_ref().is_some_and(|r|r.bool_field("account_watch")==Ok(true))) && !self.perp_hedge_mode)
+            && self.execution_authorizations.len() == 1
+            && self.execution_risk.as_ref().is_some_and(|risk| {
+                risk.str_field("manual_operator").ok() == Some(self.execution_authorizations[0].authorization_ref.as_str())
+                    && (risk.get("manual_exit").is_none() || risk.bool_field("account_watch") == Ok(true))
+            })
     }
 
     pub(crate) fn live_grant_details(&self) -> Json {
@@ -477,7 +513,11 @@ impl ServiceConfig {
             .map(myrmeon_core::perp_execution::PerpExecutionPolicy::from_json).collect::<Result<Vec<_>>>()?;
         if !perp_execution_policies.is_empty() && (product != Product::Perpetual
             || perp_execution_policies.iter().any(|policy| policy.instrument.as_str() != instrument
-                || !allocations.iter().any(|(strategy, _, _)| strategy == policy.strategy.as_str()))
+                || !(allocations.iter().any(|(strategy, _, _)| strategy == policy.strategy.as_str())
+                    || (allocations.is_empty() && inventory.is_empty()
+                        && domain.config_str("margin_policy").ok().flatten()==Some("FIXED_USDM_BOOKS_V1")
+                        && policy.strategy.as_str()=="desk-tickets" && policy.close_sides.is_empty()
+                        && policy.estimate_opening && policy.authority_ref=="personal-market-v1")))
             || !mode.uses_native_venue() && perp_execution_policies.iter().any(|policy| !policy.close_sides.is_empty()))
         {
             return Err(EconError::InvalidInput("USD-M execution policy disagrees with the installed account, strategy or mode".into()));
@@ -495,12 +535,18 @@ impl ServiceConfig {
                 let symbol = row.str_field("instrument")?;
                 let base = row.str_field("base")?;
                 myrmeon_core::core::validate_instrument_assets(&venue_name, product, symbol, base, row.str_field("quote")?)?;
-                if product == Product::Perpetual || row.str_field("quote")? != value.str_field("quote")? || symbol == instrument {
+                if (product == Product::Perpetual && (perp_hedge_mode || !matches!(mode,Mode::Live|Mode::LiveControlled)
+                    || domain.config_str("margin_policy")? != Some("FIXED_USDM_BOOKS_V1"))) || row.str_field("quote")? != value.str_field("quote")? || symbol == instrument {
                     return Err(EconError::InvalidInput("spot market settlement scope".into()));
                 }
                 let mut members = BTreeSet::new();
                 for tag in row.config_array("strategies")?.ok_or_else(||EconError::InvalidInput("spot market strategy authorization required".into()))? {
                     members.insert(StrategyId::new(tag.as_str().ok_or_else(|| EconError::InvalidInput("strategy authorization".into()))?)?.as_str().to_owned());
+                }
+                if product == Product::Perpetual && (members.len()!=1 || spot_instruments.len()>=63
+                    || spot_instruments.values().any(|(_,existing): &(String,BTreeSet<String>)| existing==&members)
+                    || allocations.iter().any(|(s,_,_)|members.contains(s))) {
+                    return Err(EconError::Unsupported("duplicate or ambiguous USD-M book"));
                 }
                 if spot_instruments.insert(symbol.into(),(base.to_owned(), members)).is_some() {return Err(EconError::InvalidInput("duplicate spot instrument".into()));}
             }
@@ -550,9 +596,16 @@ impl ServiceConfig {
         // Validate optional managed recovery memory budgets at startup, before a
         // strategy is allowed to accumulate a recovery suffix.
         worker_history_limits(value.config_object("strategy_management")?)?;
+        if allocations.is_empty() && !perp_execution_policies.is_empty()
+            && !(single_contract.as_ref().is_some_and(|c| c.strategy.as_str()=="single-order")
+                && execution_authorizations.len()==1
+                && value.get("execution_risk").is_some_and(|r| r.bool_field("account_watch")==Ok(true)
+                    && r.str_field("manual_operator")==Ok(execution_authorizations[0].authorization_ref.as_str()))) {
+            return Err(EconError::Unsupported("unbound personal perpetual book"));
+        }
         let capital_management = value.config_bool("capital_management")?.unwrap_or(false);
         #[cfg(feature = "capital-controlled-fixtures")]
-        let capital_fixture = if capital_management && mode == Mode::LiveControlled {
+        let capital_fixture = if (capital_management || value.get("capital_fixture_authority_dir").is_some()) && mode == Mode::LiveControlled {
             let loopback = |addr: &str| addr.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback());
             if !matches!(requested_adapter, Some("BINANCE_NATIVE_LOOPBACK" | "POLYMARKET_NATIVE_LOOPBACK"))
                 || !loopback(value.str_field("bind")?) || !loopback(journal.str_field("addr")?)
@@ -588,6 +641,7 @@ impl ServiceConfig {
             perp_execution_policies,
             cut_deadline_ns: if mode == Mode::Paper && product == Product::Perpetual { jsonutil::cut_deadline(&value)? } else { 0 },
             execution_authorizations,
+            fixed_usdm_books: domain.config_str("margin_policy")? == Some("FIXED_USDM_BOOKS_V1"),
             spot_instruments,
             spot_fees: myrmeon_core::event::SpotFeePolicy::from_config(&value)?,
             mode,
@@ -3557,6 +3611,10 @@ struct Session {
     managed_adoption: bool,
     clean_restore_only: bool,
     buy_budget_authorized: bool,
+    economic_inputs: bool,
+    callback_events: bool,
+    // Updated on the Service thread only. A different Worker never inherits this mark.
+    economic_mark: std::cell::Cell<Option<(u64, myrmeon_core::fixed::Price, i64, i64)>>,
     native_rules: Vec<myrmeon_core::strategy::RuleAction>,
     ioc_authorized: bool,
     declared_window_ns:Option<i64>,
@@ -3844,6 +3902,9 @@ struct SingleExecution {
 
 fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
     let deny = |reason: &str| EconError::InvalidInput(reason.into());
+    if runtime.config.manual_ticket_owner() {
+        return Err(deny("TICKET_BOOK_ONLY"));
+    }
     let contract = runtime.config.single_contract.as_ref().ok_or_else(|| deny("SINGLE_CONTRACT_UNAVAILABLE"))?;
     let request = message.get("request").ok_or_else(|| deny("SINGLE_CONTRACT_IDENTITY_REQUIRED"))?;
     if message.str_field("principal")? != contract.principal || request.str_field("execution_id")? != contract.id
@@ -3884,6 +3945,12 @@ fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
         .set("receipt", state.receipt.as_ref().map_or(Json::Null, DecisionReceipt::to_json)))
 }
 
+mod operator;
+mod personal;
+mod personal_gateway;
+mod exit_journal;
+mod exit_guard;
+
 struct Runtime {
     #[cfg(feature = "interval")]
     interval_paper: Option<crate::interval_paper::Pin>,
@@ -3920,6 +3987,11 @@ struct Runtime {
     durable_fences: BTreeMap<StrategyId, &'static str>,
     restart_grants: BTreeMap<StrategyId, (Digest, Digest)>,
     single_execution: Option<SingleExecution>,
+    idle_revisions: Option<(u64,u64)>,
+    // Transient only. A restart must reconcile a durable pending cancel, never resend it.
+    personal: personal::Queue,
+    personal_gateway: personal_gateway::Pending,
+    operator_cancel: Option<(u64, myrmeon_core::cancel::CancelIntent, bool)>,
     // Only controlled rolling series. Never replay this transient send queue.
     #[cfg(feature = "interval")]
     pending_series: VecDeque<(u64, (myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>, Option<Digest>))>,
@@ -3939,7 +4011,7 @@ struct Runtime {
     /// Reader-declared capability/binding facts, keyed by reader session.
     reader_sources: BTreeMap<u64, ReaderSource>,
     /// Alias -> declared binding across all announced readers (delivery matching).
-    source_bindings: BTreeMap<String, SourceBinding>,
+    source_bindings: BTreeMap<String, BTreeMap<InstrumentId, SourceBinding>>,
     market_stats: MarketStats,
     reader_ingress: Arc<ReaderIngressMetrics>,
     economic_publisher: Option<crate::economic_checkpoint::Publisher>,
@@ -4022,12 +4094,28 @@ impl Runtime {
         LogicalTime::new(self.timeline.clone(),self.logical_horizon)
     }
     fn admit_scoped(&mut self, session: &AuthenticatedSession, proposal: &DecisionProposal, logical: &LogicalTime, mono: &MonoTime, reference: &BTreeMap<InstrumentId, Price>, books: &BTreeMap<InstrumentId, MarketCut>, deadline:Option<i64>) -> Result<DomainAdmission> {
-        if self.protection.deny(self.core(),proposal, mono) {
+        // Authenticate before spending a private exit attempt. Ordinary traffic
+        // still uses the original single routing pass.
+        let exit = if self.protection.reducing(&proposal.strategy_instance) {
+            self.domains.route_authenticated(session,proposal)?;
+            true
+        } else { false };
+        let denied = self.protection.deny(self.core(),proposal, mono);
+        if denied || (exit && !operator::attempt(self,proposal,logical,mono)?) {
             let risk_domain=self.domains.route_authenticated(session,proposal)?;
-            let admission=self.core_mut().record_rejection(proposal,"RISK_RESTRICTED","account evidence or protection gate",logical,mono)?;
+            let detail = if denied { self.protection.restriction(proposal,mono) } else { "EXIT_POLICY_BLOCKED" };
+            let admission=self.core_mut().record_rejection(proposal,"RISK_RESTRICTED",detail,logical,mono)?;
             return Ok(DomainAdmission {risk_domain,admission});
         }
-        if self.groups.is_empty() { return self.domains.admit_authenticated_books(session,proposal,logical,mono,reference,books,deadline); }
+        let deadline = if exit && proposal.actions.iter().any(Action::is_placement) {
+            operator::limit_deadline(self,&proposal.strategy_instance,mono,deadline)?
+        } else { deadline };
+        let staged = if exit { exit_journal::Staged::prepare(self,proposal)? } else { None };
+        if self.groups.is_empty() {
+            let result = self.domains.admit_authenticated_books(session,proposal,logical,mono,reference,books,deadline)?;
+            exit_journal::Staged::commit(staged,self,&result,logical,mono)?;
+            return Ok(result);
+        }
         let domain = self.domains.route_authenticated(session,proposal)?;
         let intents = self.domains.cross_domain_intents(&domain,proposal)?;
         let relevant: Vec<_> = self.groups.iter().filter(|group|
@@ -4049,10 +4137,12 @@ impl Runtime {
         }
         let result = self.domains.admit_authenticated_books(session,proposal,logical,mono,reference,books,deadline)?;
         if result.admission.installed && result.admission.receipt.disposition == Disposition::Accepted {
-            for (mut state,plan) in prepared {
+            for (state,plan) in &mut prepared {
                 state.owner.commit(&plan);
             }
         }
+        drop(prepared);
+        exit_journal::Staged::commit(staged,self,&result,logical,mono)?;
         Ok(result)
     }
 
@@ -4325,6 +4415,7 @@ fn attach_observability(runtime: &Runtime, status: Json) -> Json {
                         runtime
                             .source_bindings
                             .values()
+                            .flat_map(|routes| routes.values())
                             .map(SourceBinding::to_json)
                             .collect(),
                     ),
@@ -4370,7 +4461,13 @@ fn attach_observability(runtime: &Runtime, status: Json) -> Json {
         .set("domains", lane_status_json(runtime))
 }
 
-fn account_view_for(runtime: &Runtime, strategy: &StrategyId, execution: Option<&InstrumentId>) -> Json {
+fn visible_mark(runtime: &Runtime, session: &Session, now: i64) -> Option<myrmeon_core::fixed::Price> {
+    let (reader, price, visible, freshness) = session.economic_mark.get()?;
+    (runtime.reader_sources.contains_key(&reader)
+        && (0..=freshness).contains(&now.checked_sub(visible)?)).then_some(price)
+}
+
+fn account_view_for(runtime: &Runtime, mark: Option<myrmeon_core::fixed::Price>, economic: bool, strategy: &StrategyId, execution: Option<&InstrumentId>) -> Json {
     let quote = AssetId::new(runtime.config.quote.clone()).ok();
     let base = execution.and_then(|i| runtime.core().instrument_base(i)).cloned();
     let position = execution.and_then(|i| runtime.core().strategy_position(strategy, i));
@@ -4386,6 +4483,15 @@ fn account_view_for(runtime: &Runtime, strategy: &StrategyId, execution: Option<
     let mut view = protocol::account_view(cash_free, base_free, position.map_or(Cash::ZERO, |(settled, _)| settled),
         runtime.core().financial_revision(), runtime.core().auth_generation());
     if position.is_none() { view = view.set("position", Json::Null); }
+    if economic {
+        let values = execution.zip(quote.as_ref()).zip(position).and_then(|((i,q),p)|
+            myrmeon_core::strategy::EconomicInputs::capture(runtime.core(), strategy, i, q, p)
+                .map(|v| v.marked(runtime.core(),strategy,i,q,p.0,mark)));
+        view = view.set("economic", values.map_or(Json::Null, |x| {
+            let row = x.json();
+            if operator::exit_requested(runtime, strategy) { row.set("EXIT_REQUESTED",Json::str("1")) } else { row }
+        }));
+    }
     view.set("projected_position", position.and_then(|(_, projected)| projected)
         .map_or(Json::Null, |q| Json::str(q.to_canonical())))
 }
@@ -4416,6 +4522,7 @@ fn attach_execution_book(runtime: &Runtime, session: &Session, message: Json, ti
 /// Whether one declared subscription binding is exactly the fact an event carries.
 fn subscription_matches_event(binding: &SourceBinding, event: &NormalizedMarketEvent) -> bool {
     binding.alias == event.binding.alias
+        && (binding.channel != ChannelKind::Custom || binding.authorized_scope == event.binding.authorized_scope)
         && binding.channel == event.kind
         && binding.venue == event.binding.venue
         && binding.product == event.binding.product
@@ -4476,7 +4583,14 @@ fn broadcast_cut(
         if !session.wants_cut() || !session_subscribes_cut(session, cut) || (!session.subscriptions.is_empty() && !session.subscriptions.iter().any(|b|b.venue==cut.venue && b.instrument==cut.instrument && b.product==product)) {
             continue;
         }
-        let view = account_view_for(runtime, strategy, session.execution_instrument.as_ref());
+        let mark=if session.economic_inputs && runtime.config.product!=Product::Perpetual {
+            dispatch_execution_book(runtime,session,&cut.cut_ref.logical_time)
+                .filter(|b| b.cut_ref.original_deadline_ns>cut.cut_ref.logical_time.ticks_ns)
+                .and_then(|b|b.bids.first()).map(|l|l.price)
+        } else if session.economic_inputs {
+            visible_mark(runtime,session,cut.cut_ref.logical_time.ticks_ns)
+        } else {None};
+        let view = account_view_for(runtime, mark, session.economic_inputs, strategy, session.execution_instrument.as_ref());
         let mut message = protocol::market_cut(cut, Some(view)).set("source_product",Json::str(product.as_str()));
         #[cfg(feature = "interval")]
         if let Some(ready)=runtime.interval_paper.as_ref().and_then(|p|p.pair_book_ready(&cut.instrument)) {
@@ -4538,10 +4652,31 @@ fn broadcast_market_events(
             continue;
         }
         // Only an explicitly relayed exact boundary can select a pinned book.
-        let view = account_view_for(runtime, strategy, session.execution_instrument.as_ref());
-        let mut message = protocol::market_event(&target, boundary, Some(view));
         let observation = protocol::typed_observation_time(&target);
         let execution = observation.as_ref().and_then(|time| dispatch_execution_book(runtime, session, time));
+        let mark=if !session.economic_inputs {None}
+            else if runtime.config.product==Product::Perpetual {
+                for e in &target {
+                    if Some(&e.binding.instrument) != session.execution_instrument.as_ref()
+                        || e.binding.venue.as_str() != runtime.config.venue_name
+                        || e.binding.product != Product::Perpetual || e.kind != ChannelKind::PerpMark {
+                        continue;
+                    }
+                    session.economic_mark.set(match e.payload {
+                        myrmeon_core::market::MarketPayload::PerpMark{price}
+                            if e.continuity.status == myrmeon_core::market::QualityStatus::Complete
+                                && price.is_positive() && e.logical_time.timeline_id == runtime.timeline =>
+                            session.subscriptions.iter().find(|b| subscription_matches_event(b,e)
+                                && b.authorized_scope == e.binding.authorized_scope)
+                                .map(|b| (reader_id,price,e.available_at_ns,b.freshness_ns.min(e.binding.freshness_ns))),
+                        _ => None,
+                    });
+                }
+                observation.as_ref().and_then(|t| visible_mark(runtime,session,t.ticks_ns))
+            }else{execution.filter(|b|observation.as_ref().is_some_and(|t|b.cut_ref.original_deadline_ns>t.ticks_ns))
+                .and_then(|b|b.bids.first()).map(|l|l.price)};
+        let view = account_view_for(runtime,mark,session.economic_inputs,strategy,session.execution_instrument.as_ref());
+        let mut message = protocol::market_event(&target, boundary, Some(view));
         if let Some(book) = execution {
             message = message.set("execution_book", book.to_json())
                 .set("execution_product", Json::str(runtime.config.product.as_str()));
@@ -4818,6 +4953,9 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
                 runtime.journal_wait_since = Some(Instant::now());
             }
             if progress.durable_advanced > 0 {
+                operator::release_confirmed(runtime);
+                personal_gateway::release_confirmed(runtime);
+                exit_guard::release(runtime);
                 if let Some(state) = runtime.single_execution.as_mut() {
                     if state.receipt.as_ref().is_some_and(|receipt| receipt.accepted_cursor <= runtime.journal.durable_prefix()) {
                         if let Some((order, ticket)) = state.pending.take() {
@@ -4945,6 +5083,12 @@ fn publish_recovery_progress(runtime: &mut Runtime) {
 }
 
 fn flush_core_events(runtime: &mut Runtime) {
+    if exit_journal::sync(runtime).is_err() {
+        runtime.gateway.stop();
+        runtime.stopped = true;
+        runtime.send_control = "UNKNOWN_CONTROL";
+        observe_journal_failure(runtime, "EXIT_GROUP_RECONCILIATION_REQUIRED");
+    }
     // I05: one durable Journal stream per real risk domain. This revision configures exactly
     // one economic lane, so every produced batch belongs to that lane's stream. A batch from
     // a foreign stream is retained (never merged into the configured stream) and reported as
@@ -4952,8 +5096,31 @@ fn flush_core_events(runtime: &mut Runtime) {
     for mut batch in runtime.domains.drain_events() {
         if batch.risk_domain == runtime.risk_domain {
             protection::loss::financial(runtime,&batch.events);
+            if !runtime.protection.guards.active.is_empty() {
+                for id in batch.events.iter().filter_map(|e| e.order_ref) {
+                    if exit_guard::sync(runtime,id).is_err() {
+                        runtime.gateway.stop();
+                        runtime.stopped=true;
+                        runtime.send_control="UNKNOWN_CONTROL";
+                        observe_journal_failure(runtime,"PROTECTION_GROUP_RECONCILIATION_REQUIRED");
+                        break;
+                    }
+                }
+            }
             if runtime.core().pending_event_count()>0 {
                 batch.events.extend(runtime.core_mut().drain_events());
+            }
+            for e in &batch.events {
+                let Some(strategy) = &e.strategy_instance else { continue };
+                let Some(s) = runtime.worker_by_strategy.get(strategy).and_then(|id|runtime.sessions.get(id)) else {continue};
+                if s.callback_events {
+                    if let Some(row)=crate::python_worker::observation(e) {
+                        let msg=protocol::message("STRATEGY_EVENT").set("event",row);
+                        if !s.writer.enqueue(encode_frame(&msg),true,true) {
+                            abort_session_outbox(&s.writer.shared,"STRATEGY_EVENT_DELIVERY_FAILED");
+                        }
+                    }
+                }
             }
             sync_journal(runtime, batch.events);
             #[cfg(feature = "interval")]
@@ -5046,7 +5213,7 @@ impl Diagnostics {
                         let _=release.recv();
                         Ok(())
                     }
-                    Diagnostic::Snapshot(path,value)=>jsonutil::save(&path,&value),
+                    Diagnostic::Snapshot(path,value)=>jsonutil::publish_snapshot(&path,&value),
                     Diagnostic::Fault(path,value)=>faults::append(&path,&value)
                         .map_err(|_|EconError::InvalidInput("MYRMEON_FAULT_LOG_WRITE_FAILED".into())),
                     Diagnostic::Append(path,value)=>(||{
@@ -5283,6 +5450,11 @@ fn handle_stop(
     scope: &str,
     reason: &str,
 ) {
+    let ack = stop_sending(runtime, command, scope, reason);
+    send_to_id(&runtime.sessions, session_id, &ack);
+}
+
+fn stop_sending(runtime: &mut Runtime, command: &ControlCommand, scope: &str, reason: &str) -> Json {
     if runtime.stopped && runtime.gateway.is_stopped() {
         if let Ok(saved) = jsonutil::load(&runtime.config.stop_file) {
             if saved.str_field("schema") == Ok("myrmeon-stop-revoke/1")
@@ -5306,8 +5478,7 @@ fn handle_stop(
                 } else {
                     control_result(&command.command_id, "BLOCKED", "IDEMPOTENCY_CONFLICT")
                 };
-                send_to_id(&runtime.sessions, session_id, &reply);
-                return;
+                return reply;
             }
         }
     }
@@ -5393,8 +5564,8 @@ fn handle_stop(
         .set("gateway_stopped", Json::Bool(runtime.gateway.is_stopped()))
             .set("sent_count", Json::int(runtime.gateway.sent_count() as i64)),
     );
-    send_to_id(&runtime.sessions, session_id, &ack);
     write_status(runtime);
+    ack
 }
 
 /// I06: strategy-tag STOP. Closes exactly one real strategy's send authority and leaves
@@ -5408,28 +5579,22 @@ fn handle_strategy_stop(
     tag: &str,
     reason: &str,
 ) {
+    let receipt = apply_strategy_stop(runtime, command, scope, tag, reason);
+    send_to_id(&runtime.sessions, session_id, &receipt);
+}
+
+fn apply_strategy_stop(runtime: &mut Runtime, command: &ControlCommand, scope: &str, tag: &str, reason: &str) -> Json {
     let started = std::time::Instant::now();
     let Ok(strategy) = StrategyId::new(tag.to_string()) else {
-        send_to_id(
-            &runtime.sessions,
-            session_id,
-            &control_result(&command.command_id, "BLOCKED", "INVALID_STRATEGY_TAG"),
-        );
-        return;
+        return control_result(&command.command_id, "BLOCKED", "INVALID_STRATEGY_TAG");
     };
     let known = lifecycle::managed(runtime,tag) || capital::managed(runtime, &strategy) || runtime.worker_by_strategy.contains_key(&strategy)
         || runtime.stopped_strategies.contains(&strategy);
     if !known {
-        send_to_id(
-            &runtime.sessions,
-            session_id,
-            &control_result(&command.command_id, "BLOCKED", "UNKNOWN_STRATEGY"),
-        );
-        return;
+        return control_result(&command.command_id, "BLOCKED", "UNKNOWN_STRATEGY");
     }
     if let Some(receipt) = lifecycle::replay_stop(runtime,&command.command_id,&strategy,reason) {
-        send_to_id(&runtime.sessions,session_id,&receipt);
-        return;
+        return receipt;
     }
     let request = gateway::StrategyStopRequest {
         command_id: command.command_id.clone(),
@@ -5451,12 +5616,7 @@ fn handle_strategy_stop(
                 .set("strategy", Json::str(strategy.as_str().to_string()))
                 .set("reason", Json::str(rejected)),
         );
-        send_to_id(
-            &runtime.sessions,
-            session_id,
-            &control_result(&command.command_id, "BLOCKED", rejected),
-        );
-        return;
+        return control_result(&command.command_id, "BLOCKED", rejected);
     };
     let record = outcome.record.clone();
     // Durable revocation log BEFORE the ACK: a failed fsync keeps the ACK DEGRADED and
@@ -5566,8 +5726,8 @@ fn handle_strategy_stop(
     let ack = if lifecycle::save_stop(runtime,&command.command_id,&strategy,reason,&ack).is_err() {
         ack.set("status",Json::str("DEGRADED")).set("durable_ack",Json::Bool(false)).set("receipt_error",Json::str("STOP_RECEIPT_PERSIST_FAILED"))
     } else {ack};
-    send_to_id(&runtime.sessions, session_id, &ack);
     write_status(runtime);
+    ack
 }
 
 /// R01/R04 recovery: only a completed restore plus a trusted, consumed approval may reopen.
@@ -5995,7 +6155,7 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         let valid = manifest.digest() == contract.manifest && message.get("program").is_some_and(|raw| {
             Digest::of_json(raw) == contract.program && Program::from_json(raw).ok().is_some_and(|program| {
                 let [rule] = program.rules.as_slice() else { return false; };
-                let RuleAction::PlaceNative { price, quantity, total_pusd, native_order, .. } = &rule.action else { return false; };
+                let RuleAction::PlaceNative { dynamic:None, price, quantity, total_pusd, native_order, .. } = &rule.action else { return false; };
                 rule.when == Expr::Always && native_order.exchange_order_count() == 1 && price.iter().chain(quantity).chain(total_pusd)
                     .all(|operand| matches!(operand, Operand::Const(_)))
             })
@@ -6039,7 +6199,7 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
     let mut unmatched: Vec<Json> = Vec::new();
     if !subscriptions.is_empty() && !runtime.source_bindings.is_empty() {
         for binding in &subscriptions {
-            let declared = runtime.source_bindings.get(&binding.alias);
+            let declared = runtime.source_bindings.get(&binding.alias).and_then(|routes| routes.get(&binding.instrument));
             let supported = match declared {
                 Some(declared) => {
                     declared.channel == binding.channel
@@ -6121,11 +6281,14 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
             send_to_id(&runtime.sessions, session_id, &protocol::error_message("NATIVE_EXECUTION_AUTHORIZATION_REQUIRED", "native rule program, adapter and effective execution grant required"));
             return true;
         };
+        let pinned_ioc = runtime.config.single_contract.is_none()
+            && program.supports_native_ioc(&runtime.config.venue_name,runtime.config.product)
+            && program.verify(&manifest).is_ok();
         let rules: Vec<_> = program.rules.into_iter().filter_map(|rule| {
             matches!(rule.action, RuleAction::PlaceNative { .. }).then_some(rule.action)
         }).collect();
-        if rules.is_empty() {
-            send_to_id(&runtime.sessions, session_id, &protocol::error_message("NATIVE_RULES_REQUIRED", "native capability requires an installed PLACE_NATIVE rule"));
+        if rules.is_empty() && !pinned_ioc {
+            send_to_id(&runtime.sessions, session_id, &protocol::error_message("NATIVE_RULES_REQUIRED", "native capability requires a pinned venue order or supported IOC program"));
             return true;
         }
         rules
@@ -6137,8 +6300,18 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         Product::Perpetual => "PERP_IOC",
         Product::PredictionClaim => "PREDICTION_IOC",
     };
+    let economic_inputs = message.get("program").is_some_and(myrmeon_core::strategy::EconomicInputs::requested);
+    if economic_inputs && runtime.core_mut().restore_managed_lot_basis(&strategy).is_err() {
+        send_to_id(&runtime.sessions, session_id, &protocol::error_message("ECONOMIC_INPUT_UNAVAILABLE","book or cost basis unavailable"));
+        return true;
+    }
     let installed_generation = runtime.core().auth_generation();
     if let Some(session) = runtime.sessions.get_mut(&session_id) {
+        session.economic_inputs = economic_inputs;
+        session.callback_events = message.get("program").and_then(|v|v.get("rules"))
+            .and_then(Json::as_array).and_then(|v|v.first()).and_then(|v|v.get("action"))
+            .is_some_and(|a|a.str_field("kind")==Ok("CUSTOM_STRATEGY") && a.get("events")==Some(&Json::Bool(true)));
+        session.economic_mark.set(None);
         session.execution_instrument = Some(symbol);
         session.strategy = Some(strategy.clone());
         session.buy_budget_authorized=grant.is_some()
@@ -6769,7 +6942,29 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         || proposal.decision_key.strategy_id != proposal.strategy_instance {
         return refuse_proposal(runtime, session_id, &proposal, "INSTALLED_VERSION_MISMATCH");
     }
+    // Other workers may have committed only empty decisions since the cut.
+    // A gap (even one financial event), reattachment after restart or any
+    // non-empty action invalidates this proof. All normal admission checks run.
+    let unchanged = runtime.config.personal_books() && runtime.idle_revisions
+        .is_some_and(|(from, through)| through == runtime.core().financial_revision()
+            && (from..=through).contains(&proposal.predecessor_revision));
+    if session.economic_inputs && !unchanged && proposal.predecessor_revision != runtime.core().financial_revision()
+        && proposal.actions.iter().any(|a|matches!(a,Action::PlaceIoc{..}|Action::PlaceNative{..}|Action::BuyFakBudget{..})) {
+        return refuse_proposal(runtime,session_id,&proposal,"ECONOMIC_INPUT_CHANGED");
+    }
     let capital_managed = capital::managed(runtime, &proposal.strategy_instance);
+    if let Some(marker) = message.get("protection_leg") {
+        let single = runtime.config.single_contract.as_ref()
+            .is_some_and(|contract| contract.strategy == proposal.strategy_instance)
+            || capital::single(runtime, &proposal.strategy_instance).is_some();
+        #[cfg(feature="interval")]
+        let series = runtime.interval_paper.as_ref().is_some_and(|pin| pin.strategy == proposal.strategy_instance);
+        #[cfg(not(feature="interval"))]
+        let series = false;
+        if let Err(reason) = exit_guard::validate_route(marker, &proposal, single, series) {
+            return refuse_proposal(runtime, session_id, &proposal, reason);
+        }
+    }
     if !capital_managed && !runtime.restart_grants.is_empty() && (!runtime.restart_grants.get(&proposal.strategy_instance)
         .is_some_and(|(manifest, program)| session.manifest_digest == Some(*manifest) && session.program_digest == Some(*program))
         || session.ready_generation != Some(runtime.core().auth_generation())) {
@@ -6886,8 +7081,13 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             } else { execution };
             execution == Some(instrument) && session.native_rules.iter().any(|rule| {
                 matches!(rule, myrmeon_core::strategy::RuleAction::PlaceNative {
-                    side: approved_side, total_pusd: approved_budget, reduce_only: approved_reduction, native_order: approved_terms, ..
-                } if side == approved_side && reduce_only == approved_reduction && native_order == approved_terms
+                    side: approved_side, total_pusd: approved_budget, reduce_only: approved_reduction, native_order: approved_terms, dynamic, ..
+                } if side == approved_side && reduce_only == approved_reduction && dynamic.as_ref().map_or_else(||native_order == approved_terms,|d|{
+                        proposal.actions.len()==1 && d.permits(approved_terms,native_order)
+                            && runtime.core().strategy_position(&proposal.strategy_instance,instrument)
+                                .is_some_and(|(settled,p)|p==Some(settled))
+                            && runtime.core().cached_gross_units(&proposal.strategy_instance,instrument)==Some(Cash::ZERO)
+                    })
                     && total_pusd.is_some() == approved_budget.is_some())
             })
         })
@@ -6991,6 +7191,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
     // Worker never declares a risk domain; a proposal that does not belong to an authorized
     // real-account lane is rejected before any responsibility is installed.
     let current_auth_generation = runtime.core().auth_generation();
+    let before = runtime.core().financial_revision();
     let lane_domain = runtime.risk_domain.clone();
     let routing: Result<myrmeon_core::multidomain::DomainAdmission> =
         if proposal.auth_generation != current_auth_generation {
@@ -7015,6 +7216,19 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                 runtime.admit_scoped(&session, &proposal, &logical, &mono, &reference, &execution_books,deadline)
             })
         };
+    if runtime.capital_owner.is_some() {
+        let after = runtime.core().financial_revision();
+        if after != before {
+            runtime.idle_revisions = if before.checked_add(1) == Some(after)
+                && proposal.actions.iter().all(|a| matches!(a, Action::NoOrder))
+                && routing.as_ref().is_ok_and(|r| r.risk_domain == runtime.risk_domain
+                    && r.admission.receipt.economic_revision == after
+                    && r.admission.receipt.order_refs.is_empty()
+                    && matches!(r.admission.receipt.disposition, myrmeon_core::event::Disposition::Accepted)) {
+                Some((runtime.idle_revisions.filter(|&(_, end)| end == before).map_or(before, |(start,_)| start),after))
+            } else { None };
+        }
+    }
     if routing.as_ref().is_ok_and(|r| matches!(r.admission.receipt.disposition,
         myrmeon_core::event::Disposition::Conflict { .. })) {
         // The original decision may have outlived its submitting Worker. Use the Core's
@@ -7068,32 +7282,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             }
             let queued_mono_ns = runtime.authority.now().ticks_ns;
             for cancel in &admission.cancel_intents {
-                let outcome = runtime
-                    .gateway
-                    .submit_cancel(cancel.clone(), queued_mono_ns);
-                if !matches!(outcome, gateway::SubmitAttemptOutcome::PendingHandoff) {
-                    let mono = runtime.authority.now();
-                    let logical = runtime.visible_time(&mono, None);
-                    let fact = myrmeon_core::event::TransportFact {
-                        writer_id: format!("cancel-queue-{}", cancel.attempt().hex()),
-                        writer_sequence: 1,
-                        attempt_id: cancel.attempt(),
-                        logical_order_id: cancel.target().logical_order_id,
-                        kind: myrmeon_core::event::TransportKind::CancelProvenNotSent,
-                        wire_digest: Digest::of(outcome.as_str().as_bytes()),
-                        clock: mono.clone(),
-                        causal_ref: None,
-                    };
-                    if let Err(err) = runtime
-                        .core_mut()
-                        .install_transport_fact(&fact, &logical, &mono)
-                    {
-                        runtime.diagnostics.append(
-                            runtime.config.status_file.with_extension("install-errors.log"),
-                            &protocol::error_message("CANCEL_QUEUE", &err.to_string()),
-                        );
-                    }
-                }
+                operator::queue_cancel(runtime, cancel, queued_mono_ns, true);
             }
             // Normal accepted decisions still submit immediately. A single contract
             // releases its first placement only from the verified Journal ACK path.
@@ -7113,6 +7302,9 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             } else {
                 for order in &submission_refs {
                     let ticket = market_tickets.get(&order.instrument).cloned();
+                    if operator::defer_authorized_exit(runtime, order, &ticket, receipt.accepted_cursor,capital_lease.map(|hash|(session_id,hash))) {
+                        continue;
+                    }
                 #[cfg(feature = "interval")]
                 if runtime.interval_paper.as_ref().is_some_and(|pin| pin.strategy == order.strategy_instance)
                     && runtime.config.interval_paper.as_ref().is_some_and(|s| matches!(s.str_field("schema"),Ok("interval-controlled/3"|"interval-live/3")))
@@ -7131,6 +7323,12 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                     runtime.pending_series.push_back((through, (order.clone(), ticket, capital_lease)));
                     continue;
                 }
+                    if let Some(leg)=message.get("protection_leg") {
+                        if exit_guard::queue(runtime,&proposal,order,leg,ticket,capital_lease.map(|hash|(session_id,hash)),&logical,&mono).is_err() {
+                            exit_guard::seal(runtime,order.logical_order_id,&mono);
+                        }
+                        continue;
+                    }
                     submit_placement_with_capital(runtime, order, ticket, queued_mono_ns, capital_lease);
                 }
             }
@@ -7209,7 +7407,7 @@ fn declared_binding<'a>(
     runtime: &'a Runtime,
     event: &NormalizedMarketEvent,
 ) -> std::result::Result<&'a SourceBinding, &'static str> {
-    let Some(declared) = runtime.source_bindings.get(&event.binding.alias) else {
+    let Some(declared) = runtime.source_bindings.get(&event.binding.alias).and_then(|routes| routes.get(&event.binding.instrument)) else {
         return Err("UNDECLARED_SOURCE");
     };
     if declared.channel != event.kind
@@ -7274,11 +7472,18 @@ fn handle_reader_capability(runtime: &mut Runtime, session_id: u64, message: &Js
     }
     // Reject alias identity conflicts instead of letting two feeds overwrite each other.
     for binding in &capability.bindings {
-        if let Some(existing) = runtime.source_bindings.get(&binding.alias) {
-            if existing.venue != binding.venue
+        if let Some(routes) = runtime.source_bindings.get(&binding.alias) {
+            // Native Readers reuse e.g. spot-book on each instrument. Only
+            // independently installed account routes may share that name.
+            let installed = |b: &SourceBinding| runtime.config.personal_books()
+                && b.product == runtime.config.product
+                && runtime.core().instrument_base(&b.instrument).is_some();
+            if routes.values().any(|existing| existing.venue != binding.venue
                 || existing.product != binding.product
-                || existing.instrument != binding.instrument
+                || (existing.instrument != binding.instrument && !(installed(existing) && installed(binding)))
                 || existing.channel != binding.channel
+                || existing.schema_version != binding.schema_version
+                || existing.authorized_scope != binding.authorized_scope)
             {
                 send_to_id(
                     &runtime.sessions,
@@ -7300,7 +7505,8 @@ fn handle_reader_capability(runtime: &mut Runtime, session_id: u64, message: &Js
     for binding in &capability.bindings {
         runtime
             .source_bindings
-            .insert(binding.alias.clone(), binding.clone());
+            .entry(binding.alias.clone()).or_default()
+            .insert(binding.instrument.clone(), binding.clone());
     }
     runtime.reader_sources.insert(
         session_id,
@@ -7552,7 +7758,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
         let paired=runtime.interval_paper.as_ref().is_some_and(|p|p.pair_book_ready(&cut.instrument).is_some());
         #[cfg(not(feature="interval"))]
         let paired=false;
-        if paired || runtime.restore.current_writer.is_some() && runtime.restore.epoch > 1 {
+        if paired || runtime.config.personal_order_owner() || runtime.restore.current_writer.is_some() && runtime.restore.epoch > 1 {
             let cut_window = cut.cut_ref.original_deadline_ns.saturating_sub(cut.cut_ref.available_at_ns.max(cut.cut_ref.logical_time.ticks_ns));
             let delivery_age = message.get("published_utc_ns").and_then(Json::as_i64)
                 .map_or(0, |published| runtime.authority.utc_now_ns().saturating_sub(published).max(0));
@@ -8481,7 +8687,22 @@ pub(crate) fn configured_core(config: &ServiceConfig, timeline: &TimelineId) -> 
         core.set_auth_generation(1);
         return Ok(core);
     }
-    for (symbol,(base,_)) in &config.spot_instruments { core.install_spot_instrument(InstrumentId::new(symbol)?, AssetId::new(base)?)?; }
+    if config.product == Product::Perpetual && (!config.spot_instruments.is_empty()
+        || config.fixed_usdm_books && config.personal_books() && !config.manual_ticket_owner()) {
+        if !config.personal_books() || config.binance.is_none() ||
+            !config.execution_risk.as_ref().is_some_and(|r| r.bool_field("account_watch")==Ok(true)) {
+            return Err(EconError::Unsupported("perpetual books require a monitored owner"));
+        }
+        let mut bindings=vec![(InstrumentId::new(&config.instrument)?,AssetId::new(&config.base)?,
+            if config.manual_ticket_owner() || config.personal_order_owner() { StrategyId::new("desk-tickets")? } else { config.execution_authorizations[0].strategy_id.clone() })];
+        for (symbol,(base,owners)) in &config.spot_instruments {
+            if owners.len()!=1 { return Err(EconError::Unsupported("one owner required per perpetual instrument")); }
+            bindings.push((InstrumentId::new(symbol)?,AssetId::new(base)?,StrategyId::new(owners.first().unwrap())?));
+        }
+        core.bind_perp_books(bindings)?;
+    } else {
+        for (symbol,(base,_)) in &config.spot_instruments { core.install_spot_instrument(InstrumentId::new(symbol)?, AssetId::new(base)?)?; }
+    }
     core.set_auth_generation(1);
     Ok(core)
 }
@@ -9183,17 +9404,25 @@ fn run_lane(
     });
     #[cfg(feature = "polymarket-native")]
     let mut managed_redemption = None;
+    #[cfg(feature = "polymarket-native")]
+    let mut ticket_transport = None;
     let mut capital_venue_funding_verified = false;
     let mut capital_usdm_transport = None;
+    let mut personal_binance = None;
     let mut capital_usdm_scope = None;
     let mut observer=None;
     let (transport, simulated_venue, credential_writes): (Arc<dyn gateway::VenueTransport>, _, _) = match (&config.binance,&config.polymarket) {
         (Some(native),None) => {
-            let venue = crate::binance::BinanceTransport::new(&config, native, venue_sink, restart)?;
-            if protection::watching(&config)? {observer=Some(venue.watch(&config));}
+            let mut expanded=config.clone();
+            for (id,row) in core.personal_markets() {
+                capital::add_binance_route(&mut expanded,id,row)?;
+            }
+            let venue = crate::binance::BinanceTransport::new(&expanded, native, venue_sink, restart)?;
+            if config.personal_books() {personal_binance=Some(venue.clone());}
+            if protection::watching(&config)? {observer=Some(venue.watch(&expanded));}
             if fresh_live || config.capital_management && !restart { venue.verify_live_opening(&config)?; }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
-            if config.capital_management {
+            if config.capital_management || config.personal_books() {
                 capital_venue_funding_verified = match config.product {
                     Product::Spot => venue.verify_capital_spot_fee_scope().is_ok(),
                     Product::Perpetual => {
@@ -9236,6 +9465,14 @@ fn run_lane(
         #[cfg(feature="polymarket-native")]
         (None, Some(native)) => {
             let venue=crate::polymarket::transport::Transport::new(&config,native,venue_sink)?;
+            if config.personal_books() && (config.manual_ticket_owner() || config.personal_order_owner()) {
+                for (id, row) in core.personal_markets() {
+                    venue.install_ticket_market(id, row)?;
+                }
+                ticket_transport = Some(venue.clone());
+            } else if !core.personal_markets().is_empty() {
+                return Err(EconError::Unsupported("ticket markets require the original personal account"));
+            }
             #[cfg(feature="interval")]
             {rolling=controlled_series::rolling::open(&config,venue.clone(),&core,local_addr.to_string())?;}
             if protection::watching(&config)? {observer=Some(venue.watch());}
@@ -9243,7 +9480,7 @@ fn run_lane(
             let verify_opening_funding = fresh_live || (config.capital_management && !restart);
             if verify_opening_funding { venue.verify_live_opening(&config)?; }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
-            if config.capital_management {
+            if config.capital_management || config.personal_books() {
                 capital_venue_funding_verified = verify_opening_funding || venue.verify_capital_claim_funding(&config).is_ok();
             }
             if restart && restore.durable_digest.is_some() {
@@ -9501,6 +9738,11 @@ fn run_lane(
             .set("verified_durable_prefix", Json::int(restore.durable_prefix as i64))
             .set("produced_prefix", Json::int(restore.durable_prefix as i64)));
     }
+    let restored_exit_stop = if restart && core_was_stopped && restore.reconciled_in_memory {
+        operator::restored_exit_stop(&config, &core, restore.durable_prefix)
+    } else {
+        None
+    };
     domains.replace_core(&risk_domain, core)?;
     let paper_stop_witness = paper_margin::stop_witness(&config);
     let economic_publisher = match periodic_store {
@@ -9535,14 +9777,14 @@ fn run_lane(
         #[cfg(feature="interval")]
         series_worker: None,
         protection:Default::default(),
-        stop_durability:None,
+        stop_durability:restored_exit_stop,
         faults: faults::Context::beside(&config.status_file, Some(config.mode.as_str()),
             Some(config.scope.as_str()), Some(&config.logical_run)),
         journal_incident: None,
         journal_wait_since: None,
         margin_read_only,
         lifecycle: lifecycle::Manager::open(&config,local_addr.to_string())?,
-        capital_owner: config.capital_management.then(|| capital::Owner::new(
+        capital_owner: (config.capital_management || config.personal_books()).then(|| capital::Owner::new(
             local_addr.to_string(), tx.clone(), capital_venue_funding_verified, capital_usdm_scope,
             capital::owner_credential_binding(&config), capital_usdm_transport)),
         diagnostics:Diagnostics::new(),
@@ -9559,6 +9801,10 @@ fn run_lane(
         durable_fences: BTreeMap::new(),
         restart_grants: BTreeMap::new(),
         single_execution,
+        idle_revisions: None,
+        personal: Default::default(),
+        personal_gateway: Default::default(),
+        operator_cancel: None,
         #[cfg(feature = "interval")]
         pending_series: VecDeque::new(),
         execution_books: BTreeMap::new(),
@@ -9613,6 +9859,13 @@ fn run_lane(
         },
         run_id: run_id.clone(),
     };
+    #[cfg(feature="polymarket-native")]
+    if let Some(venue) = ticket_transport {
+        capital::restore_ticket_markets(&mut runtime, venue)?;
+    }
+    if let Some(venue)=personal_binance {
+        capital::restore_symbols(&mut runtime,venue)?;
+    }
     #[cfg(all(feature="interval",feature="polymarket-native"))]
     controlled_series::rolling::restore(&mut runtime)?;
     if restart {
@@ -9631,6 +9884,7 @@ fn run_lane(
     // later moves D. This must happen before any produced event is handed to the transport.
     handle_journal_welcome(&mut runtime, &journal_welcome);
     protection::init(&mut runtime,observer)?;
+    exit_guard::restore(&mut runtime)?;
     // I04: accepted orders replayed without any actual-writer claim are ambiguous, not
     // silently pending. Hold each obligation explicitly until independent evidence arrives.
     {
@@ -9784,11 +10038,13 @@ fn run_lane(
         #[cfg(feature="interval")]
         controlled_series::check_resume(&mut runtime);
             if runtime.last_status_write.elapsed() >= Duration::from_millis(500) {
+                operator::finish_if_clear(&mut runtime);
                 write_status(&runtime);
                 runtime.last_status_write = Instant::now();
             }
             lifecycle::poll_workers(&mut runtime, &tx);
             capital::maintenance(&mut runtime);
+            personal::advance(&mut runtime);
             durable_maintenance(&mut runtime);
             if eviction_enabled { order_archive::retire_batch(&mut runtime); }
         }
@@ -10012,6 +10268,7 @@ fn run_lane(
                         id, runtime.config.status_file.with_extension("writer-lifecycle.jsonl"))),
                     strategy: None,
                     buy_budget_authorized:false,
+                    economic_inputs: false, callback_events:false, economic_mark: Default::default(),
                     native_rules:Vec::new(),
                     ioc_authorized:true,
                     manifest_digest: None,
@@ -10668,6 +10925,12 @@ mod i05_merge_tests {
 
     const TIMELINE: &str = "tl-i05-service-test";
 
+    mod operator_sim {
+        include!("service/operator_sim_tests.rs");
+        include!("service/exit_journal_tests.rs");
+        include!("service/exit_guard_tests.rs");
+    }
+
     fn service_config(risk_domain: &str, account: &str, instrument: &str) -> ServiceConfig {
         let strategy = format!("strategy-{risk_domain}");
         ServiceConfig {
@@ -10681,7 +10944,7 @@ mod i05_merge_tests {
             perp_hedge_mode: false,
             perp_execution_policies: Vec::new(),
             cut_deadline_ns: 5_000_000_000,
-            execution_authorizations:Vec::new(),            spot_instruments: Default::default(),
+            execution_authorizations:Vec::new(),            fixed_usdm_books:false, spot_instruments: Default::default(),
             spot_fees: Default::default(),
             mode: Mode::Paper,
             bind: "127.0.0.1:0".into(),
@@ -10799,6 +11062,34 @@ mod i05_merge_tests {
         assert!(view.compare(&core,None).is_err());
         view.retired.insert(held.as_str().into());
         assert!(view.compare(&core,None).is_err());
+    }
+
+    #[test]
+    fn operator_recovery_requires_exact_private_binding() {
+        let mut config = service_config("owner", "synthetic", "TEST");
+        let timeline = TimelineId::new(TIMELINE).unwrap();
+        let mut core = prepare_core(&config, &timeline);
+        let owner = strategy_of(&config);
+        let clock = AuthorityClockHandle::new("operator-restart");
+        let before = core.to_state_json();
+        core.drain_events();
+        let record = Json::object().set("strategy",Json::str(owner.as_str()))
+            .set("contract",Json::str("operator-example")).set("state",Json::str("REDUCING"))
+            .set("started_ns",Json::int(1));
+        core.change_risk("manual-reducing",0,"local-operator","REDUCE_ONLY",None,record,
+            &LogicalTime::new(timeline,1), &clock.now()).unwrap();
+        let mut recovered = EconomicCore::from_state_json(&before).unwrap();
+        recovered.replay_events(&core.drain_events()).unwrap();
+        assert!(operator::restore(&config,&recovered).is_err());
+        config.product=Product::PredictionClaim;
+        config.polymarket=Some(Json::object());
+        config.mode=Mode::LiveControlled;
+        config.execution_authorizations.push(myrmeon_core::strategy::ExecutionAuthorization::new(
+            "operator-example", owner.clone(),"1",Digest::of(b"synthetic"),1,1).unwrap());
+        config.execution_risk=Some(Json::object().set("manual_operator",Json::str("operator-example")));
+        assert_eq!(operator::restore(&config,&recovered).unwrap(),Some(owner));
+        config.execution_authorizations[0].authorization_ref="operator-other".into();
+        assert!(operator::restore(&config,&recovered).is_err());
     }
 
     fn strategy_of(config: &ServiceConfig) -> StrategyId {

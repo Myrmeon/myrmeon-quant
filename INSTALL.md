@@ -94,6 +94,12 @@ If the required runtime or dependencies are missing, install x64 CPython 3.12 on
 $myrPython = & "$myrProgram/scripts/Prepare-MyrmeonPython.ps1" -VenvPath $myrVenv -InstallMissing
 ```
 
+## Personal trading in the desktop
+
+After workspace setup, launch `scripts/Start-Myrmeon-Desktop.ps1` with your chosen ConfigRoot, DataRoot and Python once. The installed `desktop/Myrmeon.exe` uses the saved desktop settings when opened directly. Open Accounts to configure a supported account. Use a dedicated loopback PostgreSQL 16 database for the Journal. Place its connection object in `<ConfigRoot>/pg.json` with host, port, database, user and password. Keep it private. The research storage configuration alone does not configure the Journal.
+
+Use **Live trading → Order**, **Import contract** or **Agent proposals**. The desktop owns the review and confirmation. The optional sealed profile is described in [Manual Live](docs/manual-live.md). Existing sealed profiles and active account owners stay in their original locations. Keep the old package for recovery and never start a second writer against the same account.
+
 ## Initialize or adopt operator configuration
 
 The setup entry applies to the current shell. Set a fresh private ConfigRoot for this edition and retain the DataRoot that holds your reports, Skills and research memory. `-Initialize` creates missing configuration and data directories and puts new MCP and strategy runtime state under `<ConfigRoot>/runtime`. It registers missing raw and history roots in `storage.json` while preserving existing values. To use established raw or history locations, supply their existing storage settings file with `-StorageConfig` to workspace setup and desktop launch. The setup reads that file without rewriting it. Daily use omits `-Initialize`. Venue credentials use the distinct per-user Windows DPAPI store. [Install alongside an earlier edition](docs/MIGRATION.md)

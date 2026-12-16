@@ -218,7 +218,7 @@ const D: Dictionary = {
   laneOtherFees: ["其他资产手续费", "Non-quote fees"],
   laneAmount: ["金额", "Amount"],
   tabPaper: ["模拟交易", "Paper Trading"],
-  tabLive: ["实盘记录", "Live Trading Records"],
+  tabLive: ["实盘交易", "Live trading"],
   paperChannelOps: ["通道运维（启动 / 停止 / 关闭）", "Channel operations (start / stop / shut down)"],
   laneDiagnostics: ["诊断信息（内部错误码）", "Diagnostics (internal codes)"],
   laneTechnicalInfo: ["技术详情（principal / 文件元数据）", "Technical details (principal / file metadata)"],

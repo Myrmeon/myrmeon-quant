@@ -369,6 +369,7 @@ impl CapitalContract {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapitalAllocationSpec {
+    pub pending_symbol: Option<InstrumentId>,
     pub allocation_id: String,
     pub strategy: StrategyId,
     pub amount: Cash,
@@ -381,11 +382,16 @@ impl CapitalAllocationSpec {
             allocation_id: identifier(row.str_field("allocation_id")?)?,
             strategy: StrategyId::new(identifier(row.str_field("strategy_id")?)?)?,
             amount: cash(row, "amount")?,
+            pending_symbol: row.config_str("pending_symbol")?.map(InstrumentId::new).transpose()?,
             allow_additional_principal: row.bool_field("allow_additional_principal")?,
         })
     }
 
     fn write(&self, row: Json) -> Json {
+        let row = match &self.pending_symbol {
+            Some(id) => row.set("pending_symbol", Json::str(id.as_str())),
+            None => row,
+        };
         row.set("allocation_id", Json::str(&self.allocation_id))
             .set("strategy_id", Json::str(self.strategy.as_str()))
             .set("amount", cash_json(self.amount))
@@ -935,7 +941,8 @@ impl CapitalState {
         self.receipt(&self.pending.as_ref()?.command_id)
     }
 
-    pub(crate) fn confirmed_contract(&self, strategy: &StrategyId) -> Option<&CapitalContract> {
+    /// Durable, non-revoked identity only. New exposure still requires active_contract.
+    pub fn confirmed_contract(&self, strategy: &StrategyId) -> Option<&CapitalContract> {
         if self.pending.as_ref().is_some_and(|pending| {
             pending.all_managed || pending.affected_strategies.contains(strategy)
         }) {

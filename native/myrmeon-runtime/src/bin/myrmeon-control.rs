@@ -40,6 +40,7 @@ fn run() -> Result<Json> {
         }
     }
     let get = |key: &str| options.get(key).map(String::as_str);
+    let agent = std::env::var_os("MYRMEON_AGENT_CONTROL").is_some();
     if get("--action") == Some("capital-scoped") {
         if options.len() != 3 {
             return Err(EconError::Unsupported("capital-scoped requires --capability and --request"));
@@ -50,10 +51,32 @@ fn run() -> Result<Json> {
         if std::fs::metadata(request_path).map_err(|e| EconError::InvalidInput(e.to_string()))?.len() > 2_000_000 {
             return Err(EconError::InvalidInput("capital request too large".into()));
         }
-        return control_client::scoped_capital(&jsonutil::load(Path::new(capability))?, &jsonutil::load(request_path)?);
+        let capability = jsonutil::load(Path::new(capability))?;
+        let request = jsonutil::load(request_path)?;
+        if agent && capability.str_field("mode")? == "LIVE"
+            && request.str_field("action")? == "ACTIVATE_CONTRACT"
+        {
+            return Err(EconError::Unsupported("LIVE_PROPOSAL_REQUIRED"));
+        }
+        return control_client::scoped_capital(&capability, &request);
     }
     let path = Path::new(get("--config").ok_or(EconError::Unsupported("missing --config"))?);
-    let config = ControlClientConfig::load(path)?;
+    // Check ownership on the same document as the endpoint and control token.
+    // This is a restriction on the MCP transport, never a source of authority.
+    let config_doc = jsonutil::load(path)?;
+    if agent
+        && (matches!(get("--action"),Some("operator-contract" | "personal-order"))
+            || (get("--action") != Some("status")
+                && config_doc.str_field("principal").ok() == Some("private-operator")))
+    {
+        return Err(EconError::Unsupported("PERSONAL_CONTRACT_READ_ONLY"));
+    }
+    if agent && config_doc.str_field("mode")? == "LIVE"
+        && !matches!(get("--action"), Some("status" | "strategy-status" | "strategy-view"))
+    {
+        return Err(EconError::Unsupported("LIVE_PROPOSAL_REQUIRED"));
+    }
+    let config = ControlClientConfig::from_document(&config_doc)?;
     let boot =
         boot_namespace(&config.boot_file).map_err(|e| EconError::InvalidInput(e.to_string()))?;
     let action = get("--action").ok_or(EconError::Unsupported("missing --action"))?;
@@ -127,7 +150,7 @@ fn run() -> Result<Json> {
             }
             msg
         }
-        "install-strategy" | "activate-strategy" | "restore-clean-strategy" | "strategy-status" | "strategy-view" | "arm-single-execution" => {
+        "install-strategy" | "activate-strategy" | "restore-clean-strategy" | "strategy-status" | "strategy-view" | "arm-single-execution" | "operator-contract" | "personal-order" => {
             let request = if let Some(file) = get("--request") {
                 let bytes = std::fs::metadata(file)
                     .map_err(|e| EconError::InvalidInput(e.to_string()))?
@@ -141,7 +164,6 @@ fn run() -> Result<Json> {
             } else {
                 Json::object()
             };
-            let config_doc = jsonutil::load(path)?;
             Json::object()
                 .set("type", Json::str("STRATEGY_CONTROL"))
                 .set("protocol", Json::str("myrmeon-strategy-control/1"))
@@ -364,13 +386,13 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("history-live") {
         let arguments: Vec<_> = std::env::args().skip(2).collect();
         let result = match arguments.as_slice() {
-            [lane, section, offset, limit] => match (offset.parse(), limit.parse()) {
-                (Ok(offset), Ok(limit)) => myrmeon_runtime::history::read_live(
-                    std::path::Path::new(lane), section, offset, limit),
+            [lane, section, offset, limit, extra @ ..] if extra.len() <= 1 => match (offset.parse(), limit.parse()) {
+                (Ok(offset), Ok(limit)) => myrmeon_runtime::history::read_live_contract(
+                    std::path::Path::new(lane), section, offset, limit, extra.first().map(String::as_str)),
                 _ => Err(EconError::InvalidInput("HISTORY_PAGE_INVALID".into())),
             },
             _ => Err(EconError::InvalidInput(
-                "usage: myrmeon-control history-live ABSOLUTE_LANE SECTION OFFSET LIMIT".into())),
+                "usage: myrmeon-control history-live ABSOLUTE_LANE SECTION OFFSET LIMIT [CONTRACT]".into())),
         };
         match result {
             Ok(reply) => println!("{}", reply.canonical_string()),

@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Myrmeon manual contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "execution", "limits", "validity"],
+  "dependentRequired": {"wind_down": ["strategy"]},
+  "if": {"properties":{"execution":{"properties":{"venue":{"const":"binance"}}}}},
+  "then": {"properties":{"limits":{"required":["max_position_notional"]}}},
+  "else": {"properties":{"limits":{"not":{"required":["max_position_notional"]}}}},
+  "oneOf": [{"required": ["strategy"], "not": {"required": ["single_execution"]}}, {"required": ["single_execution"], "not": {"required": ["strategy"]}}],
+  "properties": {
+    "wind_down": {
+      "type": "object", "additionalProperties": false,
+      "description": "Continuous strategy only. Requires an EXIT_REQUESTED reduction rule. PERP requires reduce_only for either direction.",
+      "required": ["max_attempts","interval_ms","timeout_ms"],
+      "properties": {
+        "max_attempts": {"type":"integer","minimum":1,"maximum":10000},
+        "cancel_opening": {"type":"boolean","default":false},
+        "handoff_protection": {"type":"boolean","default":false,"description":"On Close and stop, cancel eligible pre-existing protection and reduction orders before reconciling residual inventory. A local interruption can leave the position unprotected."},
+        "interval_ms": {"type":"integer","minimum":1,"maximum":86400000},
+        "timeout_ms": {"type":"integer","minimum":1,"maximum":86400000}
+      }
+    },
+    "schema": {"const": "myrmeon-manual-contract/1"},
+    "account": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"},
+    "strategy": {"type": "object", "description": "The exact native validation request returned by compose_strategy. Native validation remains authoritative."},
+    "single_execution": {
+      "type": "object", "additionalProperties": false, "required": ["id", "order"],
+      "properties": {"id": {"type": "string"}, "order": {"type": "object", "description": "Prediction budget FAK/FOK buy or Binance fixed quantity LIMIT with GTC, IOC or FOK."}}
+    },
+    "execution": {"oneOf": [{
+      "type": "object", "additionalProperties": false,
+      "required": ["venue", "product", "market", "asset_id", "outcome", "tick_size"],
+      "properties": {
+        "venue": {"const": "polymarket"},
+        "product": {"const": "PREDICTION_CLAIM"},
+        "market": {"type": "object", "description": "Original verified venue market metadata."},
+        "asset_id": {"type": "string"}, "outcome": {"type": "string"},
+        "tick_size": {"type": "string", "description": "Positive decimal in venue price units."}
+      }
+    }, {
+      "type":"object", "additionalProperties":false,
+      "required":["venue","product","instrument","base","quote"],
+      "properties":{
+        "venue":{"const":"binance"}, "product":{"enum":["SPOT","PERP"]},
+        "instrument":{"type":"string","pattern":"^[A-Z0-9]{2,40}$"},
+        "base":{"type":"string","pattern":"^[A-Z0-9]{1,20}$"},
+        "quote":{"type":"string","pattern":"^[A-Z0-9]{1,20}$"},
+        "initial_margin_bps":{"type":"integer","minimum":1,"maximum":10000},
+        "maintenance_margin_bps":{"type":"integer","minimum":1,"maximum":10000},
+        "inventory":{"type":"object","additionalProperties":false,"required":["qty","cost"],
+          "properties":{"qty":{"type":"string"},"cost":{"type":"string"}}}
+      },
+      "if":{"properties":{"product":{"const":"PERP"}}},
+      "then":{"required":["initial_margin_bps","maintenance_margin_bps"],"not":{"required":["inventory"]}},
+      "else":{"not":{"anyOf":[{"required":["initial_margin_bps"]},{"required":["maintenance_margin_bps"]}]}}
+    }]},
+    "limits": {
+      "type": "object", "additionalProperties": false, "required": ["capital", "max_order", "fee_upper_bps"],
+      "properties": {
+        "capital": {"type": "string", "description": "Fixed capital in collateral units. Use pUSD for predictions and the quote asset for Binance."},
+        "max_position_notional": {"type":"string","pattern":"^(?:[1-9][0-9]*(?:[.][0-9]{1,8})?|0[.](?=[0-9]*[1-9])[0-9]{1,8})$"},
+        "max_order": {"type": "string", "description": "Decimal per-order and in-flight ceiling in collateral units."},
+        "fee_upper_bps": {"type": "integer", "minimum": 0, "maximum": 10000}
+      }
+    },
+    "validity": {
+      "type": "object", "additionalProperties": false, "required": ["expires_at"],
+      "properties": {"expires_at": {"type": "string", "format": "date-time", "description": "Expiry with timezone. No new submissions after expiry. Existing liabilities remain."}}
+    }
+  }
+}

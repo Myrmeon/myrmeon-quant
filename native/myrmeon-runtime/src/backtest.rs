@@ -1365,7 +1365,7 @@ fn run_once(
                 cut.validate()?;
                 last_book_deadline = Some(cut.cut_ref.original_deadline_ns);
                 hasher.update(&cut.cut_ref.digest().as_bytes()[..]);
-                let account_view = plan_account_view(&core, &strategy, config)?;
+                let account_view = plan_account_view(false, &core, &strategy, config)?;
                 let trigger = TriggerKey {
                     mode: Mode::Backtest,
                     logical_run: LogicalRunId::new(config.logical_run.clone())?,
@@ -1632,6 +1632,7 @@ pub struct PlanSemanticSummary {
 }
 
 fn plan_account_view(
+    economic: bool,
     core: &EconomicCore,
     strategy: &StrategyId,
     config: &BacktestConfig,
@@ -1641,6 +1642,10 @@ fn plan_account_view(
     let base_asset = AssetId::new(config.base.clone())?;
     let position = core.strategy_position(strategy, &InstrumentId::new(&config.instrument)?);
     Ok(AccountView {
+        economic: if economic {
+            let instrument = InstrumentId::new(&config.instrument)?;
+            position.and_then(|p|myrmeon_core::strategy::EconomicInputs::capture(core,strategy,&instrument,&quote_asset,p))
+        } else { None },
         cash_free: book
             .map(|b| b.assets.balance(&quote_asset).free.raw())
             .unwrap_or(0),
@@ -2245,7 +2250,7 @@ pub fn run_plan(
 ) -> Result<PlanSemanticSummary> {
     // The public analysis/test API explicitly exposes traces even when the report
     // omits them. Preserve that contract; CLI reports do not need these vectors.
-    Ok(run_plan_inner(config, mode, execution, boundary, true, Capture::Resident)?.0)
+    Ok(run_plan_inner(config, mode, execution, boundary, true, Capture::Resident,None)?.0)
 }
 
 fn run_plan_inner(
@@ -2253,7 +2258,12 @@ fn run_plan_inner(
     boundary: PlanDriverBoundary,
     retain_summary_trace: bool,
     capture: Capture,
+    callback: Option<myrmeon_core::strategy::custom::External>,
 ) -> Result<(PlanSemanticSummary, Spills)> {
+    if callback.is_some()!=config.program.requires_external_strategy()
+        || callback.is_some() && (mode!=Mode::Backtest || boundary!=PlanDriverBoundary::Backtest) {
+        return Err(EconError::Unsupported("Python strategies require an explicit offline replay driver"));
+    }
     let project_prediction = config.manifest.authorized_capabilities.iter()
         .any(|c| c == myrmeon_core::native_order::NativeOrder::PREDICTION_REPLAY);
     if project_prediction && (mode != Mode::Backtest || execution != PlanExecutionModel::SimulatedIoc
@@ -2337,6 +2347,7 @@ fn run_plan_inner(
             config.source_bindings.clone(),config.decision_triggers.clone(),config.product,config.authorized_capabilities.clone(),&registry)?
     };
     let mut engine = ComponentPlanEngine::new(config.program.clone())?;
+    if let Some(callback) = callback {engine.bind_replay_callback(callback)?;}
     engine.set_execution_scope(ExecutionScope {
         venue: VenueId::new(config.venue.clone())?,
         instrument: InstrumentId::new(config.instrument.clone())?,
@@ -2446,6 +2457,20 @@ fn run_plan_inner(
         )?;
     }
     let strategy = StrategyId::new(config.strategy_id.clone())?;
+    let callbacks = |core: &mut myrmeon_core::core::EconomicCore, engine: &mut ComponentPlanEngine| -> Result<()> {
+        if let Some(spec) = config.program.custom().filter(|s| s.events) {
+            for e in core.drain_events() {
+                if e.strategy_instance.as_ref() != Some(&strategy) { continue; }
+                if let Some(row) = crate::python_worker::observation(&e) {
+                    crate::python_worker::observe(spec,true,engine.callback_memory.as_mut()
+                        .ok_or(EconError::Unsupported("missing callback memory"))?,&row)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    let economic_inputs = myrmeon_core::strategy::EconomicInputs::requested(&config.program.to_json());
+    if economic_inputs { core.restore_managed_lot_basis(&strategy)?; }
     let scope = ScopeId::new(format!("{}-{}", config.venue, config.instrument))?;
     let logical_run = LogicalRunId::new(config.logical_run.clone())?;
     let mut component_trace = TraceRows::new(trace_capture);
@@ -2508,6 +2533,7 @@ fn run_plan_inner(
             venue.dispatch(driver.scheduler(), &scheduled, &at, &mut core, book_available, |order| {
                 replay_violation(execution_rules.as_ref(),order)
             })?;
+            callbacks(&mut core,&mut engine)?;
             if venue.fills != before {
                 equity.observe(&core, valuation, at.ticks_ns)?;
             }
@@ -2562,7 +2588,7 @@ fn run_plan_inner(
         }
         market_events += group_size;
         decision_steps += 1;
-        let account_view = plan_account_view(&core, &strategy, config)?;
+        let account_view = plan_account_view(economic_inputs, &core, &strategy, config)?;
         let carrier = if typed_archive {
             crate::worker::carrier_from_events(&events, None, config.cut_deadline_ns)?
         } else {
@@ -2576,7 +2602,7 @@ fn run_plan_inner(
             channel: ChannelId::new(step.event.binding.channel.as_str())?,
             canonical_occurrence_key: step.event.logical_occurrence(),
         };
-        let input = StrategyInput {
+        let mut input = StrategyInput {
             cut: carrier.clone(),
             trigger: trigger.clone(),
             logical_time: step.logical_time.clone(),
@@ -2619,6 +2645,10 @@ fn run_plan_inner(
         let execution_cut = decision_execution_book(&execution_book, &driver, config.product, &step.logical_time);
         let perp_mark = fresh_mark(last_mark, step.logical_time.ticks_ns);
         let mark = valuation_price(config.product, perp_mark, execution_cut);
+        if let Some(v)=account_view.economic {
+            input.account.economic=Some(v.marked(&core,&strategy,&InstrumentId::new(&config.instrument)?,
+                &AssetId::new(config.quote.clone())?,Cash::from_raw(account_view.position),mark));
+        }
         if !equity_started && !config.is_warmup(step.logical_time.ticks_ns) {
             equity_started = true;
             equity.start(&core, mark, step.logical_time.ticks_ns)?;
@@ -2678,7 +2708,11 @@ fn run_plan_inner(
             input.trigger = trigger.clone();
         }
         quality.apply_to(&mut engine);
+        if let Some(m) = &engine.callback_memory { crate::python_worker::set_state(m)?; }
         let mut draft = engine.on_event_with_execution(&mut state, &input, clock, execution_cut)?;
+        if let Some(m) = &mut engine.callback_memory {
+            *m = m.clone().set("state", Json::str(crate::python_worker::state()));
+        }
         // Replay budgets cannot spend a fractional pUSD micro-unit. Always round down
         // at the order boundary, keeping the strategy's arithmetic at full precision.
         for action in &mut draft.actions {
@@ -2793,6 +2827,7 @@ fn run_plan_inner(
         let deadline=step.event.available_at_ns.checked_add(window).ok_or(EconError::Overflow("research trigger validity"))?;
         let receipt=core.admit_at_trigger_deadline(&proposal,&step.logical_time,
             &MonoTime::new("replay",step.logical_time.ticks_ns),reference_price,deadline)?;
+        callbacks(&mut core,&mut engine)?;
         StrategyEngine::on_decision_receipt(&mut engine, &mut state, &receipt);
         let disposition = plan_disposition_tag(&receipt);
         let actions_json = plan_actions_json(&draft.actions);
@@ -3116,7 +3151,12 @@ fn run_plan_inner(
         .set("input_io", input_io)
         .set("consumed_events", Json::int(market_events as i64))
         .set("accounting",Json::str("Input rows are decoded archive records. Processed events count selected occurrences actually delivered to the strategy, including declared warmup."));
-    let report = Json::object()
+    let header = match &engine.callback_memory {
+        Some(m) => Json::object().set("callback_state_sha256",
+            Json::str(Digest::of(m.str_field("state")?.as_bytes()).hex())),
+        None => Json::object(),
+    };
+    let report = header
         .set("schema", Json::str("myrmeon-mc-replay-report/1"))
         .set("execution_summary", execution_summary)
         .set("execution_digest", Json::str(execution_digest))
@@ -3385,7 +3425,7 @@ fn save_report_document(path: &Path, report: &Json, spills: &Spills) -> Result<(
     Ok(())
 }
 
-fn run_plan_config(config: &BacktestConfig, capture: Capture) -> Result<(Json, Spills)> {
+fn run_plan_config(config: &BacktestConfig, capture: Capture,callback:Option<myrmeon_core::strategy::custom::External>) -> Result<(Json, Spills)> {
     let runs = config.runs.max(1);
     let mut digests = Vec::new();
     let mut first = None;
@@ -3398,6 +3438,7 @@ fn run_plan_config(config: &BacktestConfig, capture: Capture) -> Result<(Json, S
             PlanDriverBoundary::Backtest,
             false,
             capture,
+            callback,
         )?;
         digests.push(
             Json::object()
@@ -3467,7 +3508,7 @@ fn run_plan_config(config: &BacktestConfig, capture: Capture) -> Result<(Json, S
 pub fn run(config_path: &Path, output: Option<&Path>) -> Result<Json> {
     let config = BacktestConfig::load(config_path)?;
     if config.component_plan.is_some() {
-        let (report, spills) = run_plan_config(&config, Capture::Resident)?;
+        let (report, spills) = run_plan_config(&config, Capture::Resident,None)?;
         if let Some(path) = output {
             save_report_document(path, &report, &spills)?;
         }
@@ -3476,12 +3517,24 @@ pub fn run(config_path: &Path, output: Option<&Path>) -> Result<Json> {
     run_legacy_config(config, output)
 }
 
+/// An explicit local research driver owns the callback. The strategy has no
+/// ability to choose an executable, file path, mode or destination.
+pub fn run_external(config_path:&Path, output:&Path, callback:myrmeon_core::strategy::custom::External)->Result<Json>{
+    let config=BacktestConfig::load(config_path)?;
+    if config.mode!=Mode::Backtest || config.component_plan.is_none() || !config.program.requires_external_strategy(){
+        return Err(EconError::Unsupported("expected a Python component-plan backtest"));
+    }
+    let (report,spills)=run_plan_config(&config,Capture::Spill,Some(callback))?;
+    save_report_document(output,&report,&spills)?;
+    Ok(report.get("outcome").cloned().unwrap_or(Json::Null))
+}
+
 /// Stream the CLI report to the requested file and stdout, then return only the outcome.
 /// The file contains canonical bytes and stdout adds the CLI's trailing newline.
 pub fn run_report(config_path: &Path, output: Option<&Path>, stdout: &mut impl std::io::Write) -> Result<Json> {
     let config = BacktestConfig::load(config_path)?;
     let (report, spills) = if config.component_plan.is_some() {
-        run_plan_config(&config, Capture::Spill)?
+        run_plan_config(&config, Capture::Spill,None)?
     } else {
         (run_legacy_config(config, None)?, Spills::new())
     };

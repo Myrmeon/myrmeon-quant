@@ -229,18 +229,14 @@ pub fn no_order_rule(id: &str, when: Json) -> Json {
     Json::object()
         .set("id", Json::str(id))
         .set("when", when)
-        .set(
-            "action",
-            Json::object().set("kind", Json::str("NO_ORDER")),
-        )
+        .set("action", Json::object().set("kind", Json::str("NO_ORDER")))
 }
 
 pub fn program(rules: Vec<Json>) -> Program {
     Program::from_json(
-        &Json::object().set("schema", Json::str("myrmeon-strategy-ir/1")).set(
-            "rules",
-            Json::array(rules),
-        ),
+        &Json::object()
+            .set("schema", Json::str("myrmeon-strategy-ir/1"))
+            .set("rules", Json::array(rules)),
     )
     .unwrap()
 }
@@ -260,9 +256,7 @@ pub fn plan(instances: Vec<Json>, edges: Vec<(String, String)>) -> CalculationPl
                 Json::array(
                     edges
                         .into_iter()
-                        .map(|(from, to)| {
-                            Json::array(vec![Json::str(from), Json::str(to)])
-                        })
+                        .map(|(from, to)| Json::array(vec![Json::str(from), Json::str(to)]))
                         .collect(),
                 ),
             )
@@ -289,15 +283,13 @@ pub fn instance(
                 inputs
                     .into_iter()
                     .map(|(port, alias, field)| {
-                        Json::object()
-                            .set("port", Json::str(port))
-                            .set(
-                                "source",
-                                Json::object()
-                                    .set("kind", Json::str("SOURCE_FIELD"))
-                                    .set("alias", Json::str(alias))
-                                    .set("field", Json::str(field)),
-                            )
+                        Json::object().set("port", Json::str(port)).set(
+                            "source",
+                            Json::object()
+                                .set("kind", Json::str("SOURCE_FIELD"))
+                                .set("alias", Json::str(alias))
+                                .set("field", Json::str(field)),
+                        )
                     })
                     .collect(),
             ),
@@ -397,6 +389,7 @@ pub fn input(
         logical_time: LogicalTime::new(timeline(), at_ns),
         features: Default::default(),
         account: AccountView {
+            economic: None,
             cash_free: Cash::parse(cash_free).unwrap().raw(),
             base_free: Cash::parse(base_free).unwrap().raw(),
             position: 0,

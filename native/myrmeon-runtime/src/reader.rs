@@ -22,6 +22,8 @@
 pub use crate::market_adapter;
 #[path = "reader_capture.rs"]
 mod capture;
+mod custom;
+pub use custom::custom_binding;
 
 use crate::jsonutil;
 use crate::protocol;
@@ -54,6 +56,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct ReaderConfig {
+    pub custom_source: Option<Json>,
     pub service_addr: String,
     pub capture_duration_ms: Option<u64>,
     pub token: String,
@@ -234,7 +237,13 @@ impl ReaderConfig {
                 "refresh_history must be in 64..=65536".into(),
             ));
         }
-        let (service_addr, token, boot_file) = if archive_only {
+        let custom_source = value.config_object("custom_source")?.cloned();
+        let is_custom = value.config_str("feed_mode")? == Some("custom");
+        if is_custom != custom_source.is_some() || is_custom && (archive_only || public_ws || wire_protocol.is_some()
+            || value.config_str("wire_public_addr")?.is_some() || value.config_str("wire_loopback_addr")?.is_some()) {
+            return Err(EconError::Unsupported("custom_source requires isolated feed_mode custom"));
+        }
+        let (service_addr, token, boot_file) = if archive_only || custom::archive_only(custom_source.as_ref())? {
             (String::new(), String::new(), PathBuf::new())
         } else {
             (
@@ -244,6 +253,7 @@ impl ReaderConfig {
             )
         };
         Ok(ReaderConfig {
+            custom_source,
             service_addr,
             capture_duration_ms,
             token,
@@ -1177,6 +1187,9 @@ fn run_legacy(
 
 /// Resolve the same wire bindings as startup without connecting to a market or Service.
 pub fn declared_bindings(config: &ReaderConfig) -> Result<Vec<SourceBinding>> {
+    if config.custom_source.is_some() {
+        return Ok(vec![custom::binding(config)?]);
+    }
     if config.wire_protocol.as_deref() == Some("polymarket") {
         let market = config.polymarket_market.as_ref().ok_or(EconError::Unsupported("Gamma market binding required"))?;
         let outcome = crate::polymarket::market_outcomes(market)?.into_iter()
@@ -1377,6 +1390,7 @@ fn qualification_statement(config: &ReaderConfig, adapter: &dyn ReaderFeed) -> J
 }
 
 fn feed_identity(config: &ReaderConfig) -> String {
+    if config.custom_source.is_some() {return format!("custom:{}", config.instrument);}
     let protocol = config
         .wire_protocol
         .clone()
@@ -2214,6 +2228,7 @@ fn run_wire(
     faults: &Arc<crate::faults::Observer>,
 ) -> Result<()> {
     let managed_pair = pair.is_some();
+    let cancellation=pair.as_ref().map(|p|p.cancel.clone());
     let identity = ReaderScope::new(config)?;
     let mut adapter: Box<dyn ReaderFeed> = if config.wire_protocol.as_deref() == Some("polymarket") {
         let mut feed = crate::polymarket::feed::Feed::new(config, archive)?;
@@ -2325,6 +2340,7 @@ fn run_wire(
     let mut gap_generation = None;
     let refresh_poll = Duration::from_millis(config.refresh_poll_ms);
     while config.limit == 0 || (stats.events as usize) < config.limit {
+        if cancellation.as_ref().is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)){break;}
         let step = if refresh.enabled && adapter.is_public_ws_source() {
             adapter.next_event_poll(refresh_poll)?
         } else {
@@ -2537,6 +2553,7 @@ fn run_wire(
             | MarketPayload::PerpFunding { .. }
             | MarketPayload::PerpOpenInterest { .. }
             | MarketPayload::Observation { .. }
+            | MarketPayload::Custom(_)
             | MarketPayload::Empty => {
                 enqueue_raw(archive, &raw_event_record(&event), stats);
                 if dedup.observe(&event) {
@@ -2575,12 +2592,15 @@ pub fn run(config_path: &Path) -> Result<()> {
 }
 
 pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::feed::PairInput>) -> Result<()> {
-    let archive_only = config.capture_duration_ms.is_some();
+    let archive_only = config.capture_duration_ms.is_some() || custom::archive_only(config.custom_source.as_ref())?;
     std::fs::create_dir_all(&config.raw_dir)
         .map_err(|e| EconError::InvalidInput(format!("raw dir: {e}")))?;
     // A network source (controlled loopback or real public feed) is always the wire path;
     // only a file-backed dataset needs fixture-shape detection.
-    let mode = if config.wire_public_ws.is_some()
+    let mode = if config.custom_source.is_some() {
+        custom::binding(&config)?;
+        "custom".to_string()
+    } else if config.wire_public_ws.is_some()
         || config.wire_public_addr.is_some()
         || config.wire_loopback_addr.is_some()
     {
@@ -2623,7 +2643,9 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
         Arc::new(crate::faults::Observer::spawn(fault_context.clone())));
     let mut stats = PublishStats::new();
     let execution: Result<()> = (|| {
-        if mode == "legacy" {
+        if mode == "custom" {
+            custom::run(&config, &outbox, &archive, &mut stats, &mut capture)
+        } else if mode == "legacy" {
             let rows = load_rows(&config.dataset)?;
             if rows.is_empty() {
                 return Err(EconError::InvalidInput("reader dataset is empty".into()));
@@ -2646,7 +2668,9 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
             .set("last_progress", Json::object().set("frames_written", Json::int(publish_outcome.written as i64))
                 .set("frames_undelivered", Json::int(publish_outcome.undelivered_count as i64))));
     }
-    let report_mode = if archive_only {
+    let report_mode = if mode == "custom" {
+        if archive_only { "custom-archive-only" } else { "custom" }
+    } else if archive_only {
         "wire-public-ws-archive-only"
     } else if mode == "legacy" {
         "legacy-historical-fixture"
@@ -2721,7 +2745,9 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
     } else {
         "UNDELIVERED"
     };
-    let dataset_quality = if !raw_ok {
+    let dataset_quality = if mode == "custom" && !execution_ok {
+        "INCOMPLETE_CUSTOM_STREAM"
+    } else if !raw_ok {
         archive_report.integrity.as_str()
     } else if stats.gaps > 0 {
         "SOURCE_GAPS"
@@ -2887,6 +2913,7 @@ pub fn legacy_row_cut_for_test(
 /// Convenience for tests: a reader config with controlled defaults (no file I/O).
 pub fn test_config(dataset: &Path, venue: &str, instrument: &str) -> ReaderConfig {
     ReaderConfig {
+        custom_source: None,
         service_addr: "127.0.0.1:1".into(),
         capture_duration_ms: None,
         token: "test".into(),

@@ -213,7 +213,7 @@ Write-Host "packaging $packageName (version $Version, toolchain $($record.toolch
 $binaryManifest = New-Object System.Collections.Generic.List[object]
 $workspaceReleaseChecks = New-Object System.Collections.Generic.List[object]
 $expectedReleaseNames = @(
-    'myrmeon-control', 'myrmeon-journal', 'myrmeon-reader', 'myrmeon-replay', 'myrmeon-sim-venue',
+    'myrmeon-control', 'myrmeon-journal', 'myrmeon-reader', 'myrmeon-replay', 'myrmeon-paper-exit', 'myrmeon-sim-venue',
     'myrmeon-strategy-worker', 'myrmeon-supervisor', 'myrmeon-trading-service'
 )
 foreach ($binary in $record.binaries) {
@@ -462,7 +462,7 @@ console executables - **installing and running them does not require Rust**.
 
 | Path | Purpose |
 | --- | --- |
-| `bin\` | 8 release binaries (`myrmeon-control`, `myrmeon-journal`, `myrmeon-reader`, `myrmeon-replay`, `myrmeon-sim-venue`, `myrmeon-strategy-worker`, `myrmeon-supervisor`, `myrmeon-trading-service`) |
+| `bin\` | 9 release binaries (`myrmeon-paper-exit`, `myrmeon-control`, `myrmeon-journal`, `myrmeon-reader`, `myrmeon-replay`, `myrmeon-sim-venue`, `myrmeon-strategy-worker`, `myrmeon-supervisor`, `myrmeon-trading-service`) |
 | `sbom\` | CycloneDX 1.5 SBOM + raw cargo metadata |
 | `docs\` | this document, UNINSTALL, ROLLBACK, RELEASE-NOTES, BUILD-PROVENANCE |
 | `sample\` | self-contained deterministic backtest used by the clean-environment smoke |
@@ -570,7 +570,7 @@ no live venue credentials or capital.
 
 ## Contents
 
-* 8 Rust binaries (see `bin/`, hashes in `SHA256SUMS` and `RELEASE-MANIFEST.json`)
+* 9 Rust binaries (see `bin/`, hashes in `SHA256SUMS` and `RELEASE-MANIFEST.json`)
 * Local stdio MCP product (mcp/README.md), compiled registry, validator and interval helpers and three recorded research datasets
 * CycloneDX 1.5 SBOM derived from `cargo metadata --format-version 1 --locked`
 * Install / uninstall / rollback notes
@@ -580,7 +580,7 @@ no live venue credentials or capital.
 ## Verification performed when this package was produced
 
 * Pinned-toolchain release build succeeded (`cargo +1.100.1 build --release --locked`).
-* All 8 binaries hash-verified against the build record before packaging.
+* All 9 binaries hash-verified against the build record before packaging.
 * Package extracted into a clean scratch directory and `scripts/smoke.ps1` executed
   with a restricted `PATH` (no `cargo`/`rustc`/`rustup` available): PASS.
 * Raw logs: the clean-environment smoke result for this package is recorded in the release build records.
@@ -614,7 +614,7 @@ repository and to the hashes in ``RELEASE-MANIFEST.json`` / ``SHA256SUMS``.
 
 | Label | Meaning |
 | --- | --- |
-| ``CURRENT_RELEASE`` | The 8 EXE files shipped in ``bin\`` of this package; built by ``tools/build_release.ps1`` with pinned Rust @RUSTC@ from source digest ``@NATIVE_DIGEST@``. |
+| ``CURRENT_RELEASE`` | The 9 EXE files shipped in ``bin\`` of this package; built by ``tools/build_release.ps1`` with pinned Rust @RUSTC@ from source digest ``@NATIVE_DIGEST@``. |
 | ``SHIPPED_MCP_HELPER`` | Registry, validator and interval helper under ``bin/examples/``, verified against the same build record. |
 | ``HISTORICAL_ISOLATED_BUILD`` | The pre-R1 private build directory (``mcp/build/target/release``) if present in the source tree. It is NOT the current release and must never be used as current qualification evidence. |
 | ``HISTORICAL_DEBUG`` | Debug binaries (``native/target/debug``). Not release qualification. |
@@ -971,7 +971,7 @@ runs `myrmeon-control.exe`, and reproduces the shipped deterministic backtest di
 
 | Path | Content |
 | --- | --- |
-| `bin\` | 8 release binaries |
+| `bin\` | 9 release binaries |
 | `sbom\` | CycloneDX 1.5 SBOM + raw `cargo metadata` |
 | `docs\` | INSTALL, UNINSTALL, ROLLBACK, RELEASE-NOTES, BUILD-PROVENANCE, IDENTITY-LABELS |
 | `sample\` | deterministic backtest config, dataset, expected report, control example |
@@ -1040,7 +1040,7 @@ Write-Host ("third-party licence bundle: {0} components, {1} files verified" -f 
 # --------------------------------------------------------------------------------------
 $denyPathPatterns = @(
     '^review/', '^evidence/',
-    '^tools/(?!research/(?:README\.md|interval_summary\.py|binance/(?:README\.md|tardis_snapshot_replay\.py)|polymarket/(?:README\.md|capture\.py|holdout\.py|import_external\.py|project_capture\.py|record_reader\.py|replay_segments\.py|stream\.py))$)',
+    '^tools/(?!check_custom_strategy\.py$|research/(?:paper_exit_group\.py|prepare_paper_callback\.py|rust-strategy/(?:Cargo\.toml|src/lib\.rs)|myrmeon_(?:callback_host|strategy|export|source|intents)\.py|README\.md|interval_summary\.py|binance/(?:README\.md|tardis_snapshot_replay\.py)|polymarket/(?:README\.md|capture\.py|holdout\.py|import_external\.py|project_capture\.py|record_reader\.py|replay_segments\.py|stream\.py))$)',
     ('^docs/' + 'HANDOFF-'),
     '^desktop/(verify|dist|src|src-tauri|docs)/'
 )

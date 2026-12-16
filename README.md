@@ -19,6 +19,16 @@
   <p><strong>Windows x86-64</strong> · MIT License · Local-first</p>
 </div>
 
+**Windows x64** · [Compare declarative, Rust and Python strategies in Replay and Paper](docs/custom-strategies.md). [Estimate exit costs](docs/wind-down-design.md), [track linked exits in the Journal](docs/local-order-groups.md) and [simulate coordinated reductions](docs/exit-schedule.md).
+
+Myrmeon also supports [custom observations](docs/custom-observations.md), a [standalone Rust strategy project](examples/custom-strategy/process/src/main.rs) and [desktop order entry and contract import](docs/manual-live.md). Build the strategy separately and bind its executable by digest. The independent process uses the same native risk checks and ledger.
+
+**2.3.0** combines research, Paper and personal Live in one desktop. After account and PostgreSQL setup, open Live trading to enter an order, import a contract or review an Agent proposal. Trade directly without switching Windows accounts or running an Agent. Agent requests for Live orders and changes are drafts. Once you confirm, the native engine runs independently. [Workflow and limits](docs/manual-live.md)
+
+Activating a new personal account sends no order. Confirm each ticket separately. Withdraw a waiting request or cancel a working order by its original ID. After a disconnect, check that ID before submitting anything else.
+
+One personal service can host reviewed Binance Spot symbols, Polymarket outcomes or fixed one-way USD-M strategy assignments within a product. Strategies share the account ceiling and track allocations separately. Recovery requires independent venue evidence and preserves consumed tickets. [Account reuse and recovery](docs/manual-live.md#reuse-a-personal-account)
+
 **New in 2.2.0** · [Compare public price feeds and execution costs, follow rolling markets in Shadow or Paper](docs/interval-series.md), and [restart selected components after a crash](docs/lane-operations.md#optional-child-process-restart). Automatic restart is optional and grants no trading permissions.
 
 ## Why Myrmeon?

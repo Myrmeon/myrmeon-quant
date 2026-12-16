@@ -1304,6 +1304,12 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
         if field(msg, "action") == Some("arm-single-execution") {
             return super::arm_single_execution(rt, msg);
         }
+        if field(msg, "action") == Some("personal-order") {
+            return super::personal::dispatch(rt, msg);
+        }
+        if field(msg, "action") == Some("operator-contract") {
+            return super::operator::dispatch(rt, msg);
+        }
         let m = rt
             .lifecycle
             .as_ref()

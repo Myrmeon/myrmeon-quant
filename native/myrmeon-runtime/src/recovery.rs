@@ -2329,6 +2329,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    mod gateway_recovery_checks { include!("recovery_gateway_tests.rs"); }
     const DOMAIN: &str = "recovery-risk-test";
 
     fn test_timeline() -> TimelineId {

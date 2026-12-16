@@ -93,6 +93,16 @@ pub struct RiskView {
 }
 
 impl RiskLimits {
+    /// A personally reviewed single ticket may repair an impossible local
+    /// floor. The original ceilings and every other risk check still apply.
+    pub fn with_ticket_floor(&self, floor: Cash) -> Result<Self> {
+        let ceiling = self.max_order_notional.min(self.max_in_flight_notional);
+        if self.min_order_notional <= ceiling || !floor.is_positive() || floor > ceiling {
+            return Err(EconError::Unsupported("INVALID_TICKET_FLOOR_REPAIR"));
+        }
+        Ok(Self { min_order_notional: floor, ..self.clone() })
+    }
+
     pub fn check_order(
         &self,
         side: Side,
@@ -244,6 +254,25 @@ impl TokenBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impossible_ticket_floor_repair_preserves_every_ceiling() {
+        let mut limits = RiskLimits::default();
+        let one=Cash::parse("1").unwrap();
+        let cap=Cash::parse("0.05").unwrap();
+        limits.min_order_notional=one;
+        assert!(limits.with_ticket_floor(cap).is_err());
+        limits.max_order_notional=cap;
+        limits.max_in_flight_notional=cap;
+        for bad in ["0","-0.01","0.05000001"] {
+            assert!(limits.with_ticket_floor(Cash::parse(bad).unwrap()).is_err());
+        }
+        let fixed=limits.with_ticket_floor(cap).unwrap();
+        assert_eq!(limits.min_order_notional,one);
+        limits.min_order_notional=cap;
+        assert_eq!(limits,fixed);
+        assert!(fixed.with_ticket_floor(Cash::parse("0.01").unwrap()).is_err());
+    }
 
     #[test]
     fn capital_policy_never_uses_floating_pnl() {

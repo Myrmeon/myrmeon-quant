@@ -61,6 +61,47 @@ class SessionEntryTests(TestCase):
         with self.assertRaises(PolicyError):
             read(method="workspace-map")
 
+    def test_meta_reply_is_available_on_demand_and_distinct_from_user_decisions(self):
+        root = self.data / "skills"
+        before = (root / "INDEX.md").read_bytes()
+        rsi.stage_candidates(self.data)
+        self.assertEqual(before, (root / "INDEX.md").read_bytes())
+        template = Path("templates/reviewer-response.json")
+        for folder in ("revisions", "candidates"):
+            parent = root / "myrmeon-parent" / folder / rsi.INITIAL
+            self.assertIn(template.as_posix(), (parent / "SKILL.md").read_text(encoding="utf-8"))
+            reply = json.loads((parent / template).read_bytes())
+            self.assertEqual(reply["event"], "parent_response")
+            self.assertEqual(reply["protocol"], "myrmeon-meta/2")
+            self.assertEqual(set(reply), {"protocol", "event", "objective_id", "local_run_id",
+                                          "issue", "decision", "basis", "next"})
+        self.assertNotIn("<parent_decision>", json.dumps(self.session()))
+        files = (rsi.PROGRAM_ROOT / "release/runtime-files.txt").read_text(encoding="utf-8").splitlines()
+        self.assertIn("mcp/skills/myrmeon-parent/" + template.as_posix(), files)
+
+    def test_meta_criticism_and_veto_ship_as_a_pair(self):
+        rsi.stage_candidates(self.data)
+        for folder in ("revisions", "candidates"):
+            def method(name):
+                path = self.data / "skills" / name / folder / rsi.INITIAL / "SKILL.md"
+                return path.read_text(encoding="utf-8")
+            parent = method("myrmeon-parent")
+            meta = method("myrmeon-reviewer")
+            for text in (parent, meta):
+                self.assertIn("Charter §§1.3–1.4", text)
+                self.assertIn("entire current research objective", text)
+                self.assertNotIn("one explicit VETO", text)
+            self.assertIn("Use VETO only when necessary", meta)
+            self.assertIn("directly from the bound Meta", parent)
+            self.assertIn("reviewer.md", meta)
+            self.assertIn("sidestepped", meta)
+        charter = self.session()["documents"]["charter"]
+        self.assertIn("No quota applies", charter)
+        self.assertIn("Parent must immediately pause all research on the current objective", charter)
+        self.assertIn("instruct delegates to pause", charter)
+        self.assertIn("Reviewer withdraws the veto or the user explicitly directs resumption", charter)
+        self.assertIn("no authority over trading, reconciliation or safety operations", charter)
+
     def test_existing_workspace_and_reviewer_rollback(self):
         catalogue = self.data/"skills/INDEX.md"
         original = catalogue.read_bytes()

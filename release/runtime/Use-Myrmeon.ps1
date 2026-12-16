@@ -48,6 +48,9 @@ if ($Lane) {
     $myrmeonLanePath = (Resolve-Path -LiteralPath $Lane).Path
     $myrmeonControlPath = Join-Path $myrmeonLanePath 'control.json'
     $myrmeonLaneControl = Get-Content -Raw -Encoding UTF8 -LiteralPath $myrmeonControlPath | ConvertFrom-Json -ErrorAction Stop
+    if ($myrmeonLaneControl.principal -eq 'private-operator') {
+        throw 'Personal workbench controls cannot be assigned to an Agent. Select a separately delegated lane.'
+    }
     if (-not $PSBoundParameters.ContainsKey('Principal')) {
         $Principal = $myrmeonLaneControl.principal
     }

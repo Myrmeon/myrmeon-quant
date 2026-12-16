@@ -1,0 +1,38 @@
+{
+  "schema": "myrmeon-manual-contract/1",
+  "execution": {
+    "venue": "polymarket",
+    "product": "PREDICTION_CLAIM",
+    "market": {
+      "version": "v2",
+      "id": "101",
+      "conditionId": "0x0000000000000000000000000000000000000000000000000000000000000200",
+      "positionIds": [
+        "512",
+        "513"
+      ],
+      "negRisk": false,
+      "outcomes": "[\"Yes\",\"No\"]"
+    },
+    "asset_id": "512",
+    "outcome": "Yes",
+    "tick_size": "0.01"
+  },
+  "limits": {
+    "capital": "15",
+    "max_order": "10",
+    "fee_upper_bps": 100
+  },
+  "validity": {
+    "expires_at": "2031-01-01T01:00:00+08:00"
+  },
+  "single_execution": {
+    "id": "synthetic-single-example",
+    "order": {
+      "side": "BUY",
+      "order_type": "FAK",
+      "price": "0.50",
+      "total_pusd": "1.01"
+    }
+  }
+}

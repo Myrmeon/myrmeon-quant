@@ -114,6 +114,7 @@ SCHEMAS = {
     "read_recent_market": schema({"key": {"type":"string", "pattern":"^[0-9a-f]{24}$"}, "channel": ID,
         "start_ns": INT, "end_ns": INT, "lookback_ns": {**INT, "minimum":1}, "after_raw_seq": INT,
         "limit": LIMIT, "max_bytes": {"type":"integer", "minimum":1, "maximum":8388608}}, ("key",)),
+    "propose_contract": schema({"contract":{"type":"object","additionalProperties":True}}, ("contract",)),
     "submit_single_contract": {"type": "object", "oneOf": [schema(PREPARED_SINGLE, PREPARED_SINGLE), capital_activation("SINGLE_EXECUTION")]},
     "risk_select":schema(RISK_SELECT,RISK_SELECT),
     "risk_status":schema(RISK_TARGET,RISK_TARGET),
@@ -135,7 +136,7 @@ SCHEMAS = {
     "compose_strategy": {"type": "object", "oneOf": [schema({"interval": OBJ}, ("interval",)), schema({
         "strategy_id": ID, "strategy_version": ID, "execution_scope": schema({"venue": ID, "product": {"enum": ["SPOT", "PERP", "PREDICTION_CLAIM"]}, "instrument": ID}, ("venue", "product", "instrument")),
         "source_bindings": array(OBJ, 1), "component_plan": OBJ, "plan_id": DIGEST, "program": OBJ,
-        "decision_triggers": array(ID, 1), "prediction_immediate_replay": {"type": "boolean"}, "order_deadline_ns": {"type":"integer","minimum":1,"maximum":2**63-1},
+        "decision_triggers": array(ID, 1), "native_ioc": {"type":"boolean"}, "python_worker":{"type":"boolean"}, "rust_worker":{"type":"boolean"}, "custom_sources":array(OBJ,1), "prediction_immediate_replay": {"type": "boolean"}, "order_deadline_ns": {"type":"integer","minimum":1,"maximum":2**63-1},
         "resource_limits": schema({**{k: {"type":"integer","minimum":1,"maximum":2**63-1} for k in ("max_state_bytes","max_memory_bytes","max_event_work")},
                                    "max_actions":{"type":"integer","minimum":1,"maximum":16}}),
     }, ("strategy_id", "strategy_version", "execution_scope", "source_bindings", "program", "decision_triggers"))]},
@@ -157,6 +158,7 @@ SCOPES = {
     "discover_polymarket_markets": ("data",), "read_polymarket_book": ("data",), "read_polymarket_trades": ("data",),
     "list_datasets": ("data",), "get_dataset_quality": ("data",), "read_market_history": ("data",), "get_market_snapshot": ("data",),
     "list_market_captures": ("data",), "read_market_capture": ("data",), "read_recent_market": ("data",),
+    "propose_contract": ("research",),
     "submit_single_contract": ("execute_once",),
     "risk_select":("risk_select",), "risk_status":("risk_select",),
     "capital_status": ("capital_use",), "capital_allocate": ("capital_manage",), "capital_split": ("capital_manage",),
@@ -183,7 +185,8 @@ DESCRIPTIONS = {
     "list_market_captures": "List existing Reader captures under the configured local data root, with their current observed status and archive verification.",
     "read_market_capture": "Read a bounded preview from a finalized, verified Reader archive. Filter by channel and inclusive venue occurrence times. For a running capture this does not supply recent history.",
     "read_recent_market": "Read a bounded live Raw window by local event availability time for a capture found with list_market_captures. Inspect freshness, actual time coverage, feed gaps and truncation. Use a fixed window and next_after_raw_seq for paging.",
-    "submit_single_contract": "Submit a native single-execution contract. For a capital-managed contract, pass the exact arguments returned by capital_preflight_contract and use your capital_use scope. For a prepared standalone contract, pass the execution ID and two exact digests with execute_once scope. Reuse the same inputs on retry. Verify venue outcomes separately.",
+    "submit_single_contract": "Simulation only. For Live use propose_contract. Submit a native single-execution contract. For a capital-managed contract, pass the exact arguments returned by capital_preflight_contract and use your capital_use scope. For a prepared standalone contract, pass the execution ID and two exact digests with execute_once scope. Reuse the same inputs on retry. Verify venue outcomes separately.",
+    "propose_contract": "[OPERATIONS] Write a draft to Agent proposals for user confirmation. Research scope. Pass myrmeon-manual-contract/1 or myrmeon-operation-proposal/1 with shared id, revision, operation (REDUCE_ONLY, CLOSE_AND_STOP, EMERGENCY_STOP or CANCEL with order and order_revision). No credentials or code files. For delegated execution use the scoped contract tools.",
     "risk_select":"[OPERATIONS] Select or tighten a delegated strategy threshold. Use the current revisions from risk_status. Requires independent risk_select authority. Cannot disable or unlock.",
     "risk_status":"[OPERATIONS] Read only the authorized strategy protection, valuation and revisions. Requires risk_select.",
     "capital_status": "Read the authorized task, allocation and account-liability status. Supply execution_id for a scoped single execution and receipt. Requires capital_use or capital_manage.",
@@ -193,7 +196,7 @@ DESCRIPTIONS = {
     "capital_set_profit_policy": "Set this allocation's reviewed reinvestment ratio in basis points and optional settlement interval. Requires capital_manage.",
     "capital_settle_profit": "Settle eligible realized profit under the existing allocation policy. Requires capital_manage.",
     "capital_preflight_contract": "Check a composed strategy, exact market and existing allocation for a continuous or single execution under capital_use. Returns the exact arguments for activation or submission. Preflight consumes no principal.",
-    "capital_activate_contract": "Activate a preflighted continuous contract using its exact arguments and stable command ID under capital_use. Inspect worker and order status separately.",
+    "capital_activate_contract": "Simulation only. For Live use propose_contract. Activate a preflighted continuous contract using its exact arguments and stable command ID under capital_use. Inspect worker and order status separately.",
     "get_strategy_language": "Learn the rule IR, manifest composition, configurable windows, source bindings, restoration and reviewed native component extension workflow.",
     "compose_strategy": "For read-only interval plans pass only interval (see get_strategy_language). Otherwise build and validate a versioned native strategy from typed bindings, rules, optional order deadline and an inline or saved plan. An empty instance array runs zero indicators. Valid plans are saved by digest for reuse.",
     "get_component_plan": "Retrieve your validated, immutable reusable calculation plan by its SHA-256 identifier.",
@@ -214,28 +217,48 @@ SCHEMAS.update(workbench.SCHEMAS)
 SCOPES.update(workbench.SCOPES)
 DESCRIPTIONS.update(workbench.DESCRIPTIONS)
 
+CUSTOM_SOURCE = {
+    "channel":"CUSTOM", "role":"read_only",
+    "compose_strategy":"Append custom_sources to the regular execution source_bindings. Each schema is resolved by the native Reader.",
+    "required":["alias","instrument","authorized_scope","product","fields","freshness_ns"],
+    "numeric_fields":["decimal","integer","boolean"], "archive_only_fields":["timestamp_ns","string","decimal_array","json"],
+    "operand":{"kind":"RAW_FIELD","alias":"reference","field":"custom.decimal.score"},
+}
 LANGUAGE = {
+    "custom_source": CUSTOM_SOURCE,
     "manifest_schema": "myrmeon-strategy-manifest/2", "program_schema": "myrmeon-strategy-ir/1",
     "expressions": ["ALWAYS", "COMPARE", "AND", "OR", "NOT"], "comparisons": ["LT","LE","EQ","GE","GT"],
-    "operands": ["RAW_FIELD", "COMPONENT", "LAST_PRICE", "BEST_BID", "BEST_ASK", "POSITION", "CASH_FREE", "BASE_FREE", "CONST", "STATE", "CALC"],
-    "actions": ["NO_ORDER","BUY_IOC","SELL_ALL_IOC","SET_STATE","TARGET_POSITION_IOC","BUY_FAK_BUDGET","PLACE_NATIVE"],
+    "operands": ["RAW_FIELD", "COMPONENT", "LAST_PRICE", "BEST_BID", "BEST_ASK", "POSITION", "CASH_FREE", "BASE_FREE", "CONST", "STATE", "CALC", "ADAPTIVE_EMA", "ECONOMIC", "EXIT_ESTIMATE", "EXIT_SLICE", "RUST_CALL", "STRATEGY_OUTPUT", "SELECT"],
+    "actions": ["NO_ORDER","BUY_IOC","SELL_ALL_IOC","SET_STATE","TARGET_POSITION_IOC","BUY_FAK_BUDGET","PLACE_NATIVE","PLACE_NATIVE_BOUND","PROTECT_POSITION_IOC","CUSTOM_STRATEGY"],
+    "custom_strategy": "First unconditional rule. RUST uses the linked registry. PYTHON and RUST_PROCESS use a locally staged source or binary by SHA-256. Replay and Paper require MYRMEON_PAPER_CALLBACK_ROOT, Paper also requires order_deadline_ns. Use with_economic_events and IntentMenu for decision snapshots and bounded actions. Pinned operator composition requires matching python_worker or rust_worker and deadline. Never supply code, credentials, paths or commands.",
     "expression_shapes": {
         "ALWAYS": {}, "COMPARE": {"left":"operand", "op":"comparison", "right":"operand"},
         "AND": {"items":"array of expressions"}, "OR": {"items":"array of expressions"},
         "NOT": {"item":"expression"},
     },
     "operand_shapes": {
+        "RUST_CALL": {"name":"compiled name","version":"positive integer","source_sha256":"from rust_functions", "inputs":"ordered operands, up to 16"},
+        "STRATEGY_OUTPUT": {"name":"declared output of CUSTOM_STRATEGY"},
+        "SELECT": {"when":"expression", "then":"operand or null", "else":"operand or null", "unknown":"unavailable"},
+        "ADAPTIVE_EMA": {"register":"SET_STATE destination", "input":"operand", "period":"integer-valued operand", "max_period":"integer 1..10000"},
+        "EXIT_SLICE": {"algorithm":"TWAP with slices, VWAP with profile, or ICEBERG","start_ns":"absolute inclusive","deadline_ns":"absolute exclusive","interval_ns":"positive","initial":"signed decimal position","lot":"positive decimal","clip":"maximum quantity","register":"SET_STATE time in decision seconds on each proposal","output":"unsigned reduction size, use only on the appropriate closing side"},
+        "EXIT_ESTIMATE": {"field":["NET_QUOTE","FEES","IMPACT","COST"],"fee_bps":"required integer 0..10000, quote fee or prediction curve rate","coverage":"Full settled position at execution depth. Insufficient depth yields unknown."},
+        "ECONOMIC": {"field":["POSITION_AVG_ENTRY_PRICE","POSITION_COST_BASIS","REALIZED_PNL","CASH_RESERVED","PROJECTED_POSITION","PENDING_NET_QUANTITY","OPEN_ORDER_QUANTITY","UNREALIZED_PNL","EXECUTION_SCOPE_EQUITY","EXIT_REQUESTED","DECISION_TIME_SECONDS","QUOTE_FEES_PAID","SETTLED_FUNDING","POSITION_HELD_SECONDS","POSITION_INITIAL_QUANTITY","POSITION_HIGH","POSITION_LOW","MAX_UNREALIZED_PNL","MIN_UNREALIZED_PNL"],"position_window":"From first observed position on complete decision events. Same-side resizing preserves extrema. Flat resets. Missing observations can invalidate the window."},
         "RAW_FIELD": {"alias":"source binding alias", "field":"field named in that binding's required_fields"},
         "COMPONENT": {"instance_id":"component plan instance ID"},
         "CONST": {"value":"fixed-point decimal string"},
         "STATE": {"name":"register name", "initial":"fixed-point decimal string"},
         "CALC": {"op":"arithmetic operator", "left":"operand", "right":"operand"},
     },
+    "adaptive_execution": "For a pinned IOC-only Live or Live Controlled variant, recompose the same rules with native_ioc=true, exact venue and order_deadline_ns. Separate review and execution authority required. Prediction buys need a pUSD budget. See docs/capabilities/Strategy-and-learning.md.",
     "action_shapes": {
+        "PROTECT_POSITION_IOC": {"stop":"absolute price operand", "take":"absolute price operand", "price_offset_bps":"integer 0..9999"},
+        "PLACE_NATIVE_BOUND": {"base":"same fields as PLACE_NATIVE", "dynamic_term":{"field":["trigger_price","activation_price","callback_rate"], "min":"decimal string", "max":"decimal string", "value":"operand"}},
         "NO_ORDER": {}, "BUY_IOC": {"cash_bps":"integer", "price_offset_bps":"integer"},
         "SELL_ALL_IOC": {"price_offset_bps":"integer"},
         "SET_STATE": {"name":"register name", "value":"operand"},
         "TARGET_POSITION_IOC": {"quantity":"operand", "price_offset_bps":"integer"},
+        "CUSTOM_STRATEGY": {"language":["RUST","PYTHON","RUST_PROCESS"],"name":"strategy id","version":"positive integer","source_sha256":"source file or standalone executable digest","inputs":"named operands, up to 64","outputs":"unique output names, 1..32","events":"omit for v1, true for PYTHON or RUST_PROCESS step/2. Use staged profile Replay. Event replies have empty outputs and checkpointed UTF-8 state up to 4096 bytes"},
         "BUY_FAK_BUDGET": {"total_pusd":"operand", "price_offset_bps":"integer"},
         "PLACE_NATIVE": {"side":"BUY or SELL", "price":"operand for orders with a fixed limit price", "quantity":"base units or shares operand", "total_pusd":"alternative pUSD budget operand for Polymarket FAK/FOK buys", "reduce_only":"optional boolean for Binance USD-M", "native_order":{"order_type":"venue order type", "trigger_price":"optional positive decimal string", "time_in_force":"optional venue value", "quote_order_qty":"optional decimal quote principal replacing quantity on Binance Spot MARKET buys", "quote_notional_limit":"optional decimal hard quote cap on eligible Binance Spot orders"}},
     },
@@ -793,7 +816,9 @@ class Product:
         if name=="read_market_history":
             return self._history(args)
         if name=="get_strategy_language":
-            return {**LANGUAGE, "interval": self.interval()}
+            registry = self._native("rust_functions", {})
+            return {**LANGUAGE, "interval": self.interval(), "rust_functions": registry["functions"],
+                    "rust_strategies": registry["strategies"]}
         if name=="get_market_snapshot":
             return self._view({"section":"market",**args})
         if name=="get_paper_strategy" and args["section"]=="decisions":
@@ -861,6 +886,16 @@ class Product:
                 raise BridgeError("INVALID_PLAN_SELECTION","Supply one component_plan or plan_id")
             if "plan_id" in args:
                 args={**args, "component_plan":self.call("get_component_plan",{"plan_id":args["plan_id"]},ledger)["component_plan"]}
+            if "custom_sources" in args:
+                args=dict(args)
+                declarations=args.pop("custom_sources")
+                if not isinstance(declarations,list) or not 1 <= len(declarations) <= 16:
+                    raise BridgeError("INVALID_CUSTOM_SOURCES","Expected 1 to 16 source declarations")
+                exe=self.bridge.replay_bin.with_name("myrmeon-reader"+self.bridge.replay_bin.suffix)
+                reader=Path(os.environ.get("MYRMEON_MCP_READER_BIN") or exe)
+                args["source_bindings"]=[*args["source_bindings"],*[
+                    self.bridge.run_json(reader,["--custom-binding"],canonical_json(declaration),
+                                         label="custom source binding")["json"] for declaration in declarations]]
             data=self._native("compose",args)
             if data.get("ok"):
                 plan=data["request"]["manifest"]["calculation_plan"]
@@ -943,7 +978,7 @@ class Product:
             raise BridgeError("RESEARCH_TARGET_MISMATCH",args["target_id"])
         if target["execution_scope"].get("product") == "PREDICTION_CLAIM":
             actions = [r["action"] for r in request.get("program", {}).get("rules", [])]
-            native = [a for a in actions if a["kind"] == "PLACE_NATIVE"]
+            native = [a for a in actions if a["kind"] in ("PLACE_NATIVE", "PLACE_NATIVE_BOUND")]
             if native:
                 if (manifest.get("mode_compat") != ["BACKTEST"]
                         or "PREDICTION_IMMEDIATE_REPLAY" not in manifest.get("authorized_capabilities", [])

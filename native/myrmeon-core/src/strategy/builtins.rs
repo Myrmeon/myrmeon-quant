@@ -85,6 +85,13 @@ pub fn required_book_depth(field: &str) -> u32 {
 
 /// Unit of a raw typed field; unknown field names are rejected at install time.
 pub fn field_unit(field: &str) -> Option<ComponentUnit> {
+    if field.starts_with("custom.") {
+        return match crate::market::custom::kind(field)? {
+            "integer" => Some(ComponentUnit::Count),
+            "decimal" | "boolean" => Some(ComponentUnit::Ratio),
+            _ => None,
+        };
+    }
     Some(match field {
         "best_bid" | "best_ask" | "mid" | "spread" | "last_trade_price" | "close"
         | "mark_price" | "index_price" => ComponentUnit::Price,
@@ -98,6 +105,9 @@ pub fn field_unit(field: &str) -> Option<ComponentUnit> {
 
 /// Declared update channels for a raw field.
 pub fn field_channels(field: &str) -> &'static [ChannelKind] {
+    if field.starts_with("custom.") && field_unit(field).is_some() {
+        return &[ChannelKind::Custom];
+    }
     match field {
         "best_bid" | "best_ask" | "mid" | "spread" =>
             &[ChannelKind::BookSnapshot, ChannelKind::BookDelta, ChannelKind::Quote],
@@ -187,6 +197,9 @@ pub fn field_value_with_depth(
     field: &str,
     depth: u32,
 ) -> Option<i128> {
+    if let MarketPayload::Custom(fields) = &event.payload {
+        return (event.continuity.status == QualityStatus::Complete).then(|| fields.scalar(field)).flatten();
+    }
     if field == "book_valid" && matches!(event.payload, MarketPayload::Book { .. }) {
         return Some(if event.continuity.status == QualityStatus::Complete
             && event.payload.absolute_book().is_some_and(|(bids, asks)| !bids.is_empty() && !asks.is_empty())

@@ -141,7 +141,7 @@ from myrmeon_mcp_rustbridge import BridgeError, RustBridge, sha256_file
 from myrmeon_mcp_schema import SchemaViolation, validate as validate_schema
 
 MCP_SERVER_NAME = "myrmeon"
-MCP_SERVER_VERSION = "2.2.1"
+MCP_SERVER_VERSION = "2.3.0"
 TOOL_RESULT_SCHEMA = "myrmeon-mcp-tool-result/2"
 REQUEST_SCHEMA = "myrmeon-manifest-validation-request/1"
 
@@ -433,14 +433,14 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "system_status": "Compatibility alias of status (control scope, read-only).",
     "request_stop": (
-        "Scoped STOP request through the trusted control port (control scope). Without "
+        "Simulation only. For Live use propose_contract. Scoped STOP request through the trusted control port (control scope). Without "
         "`strategy` it is the lane-wide STOP; with `strategy` it stops exactly that "
         "installed strategy's real send authority and Worker while other strategies keep "
         "running. The server saves a command ID and reuses it for a retry while the gate is closed. "
         "Supply command_id to explicitly identify an operation."
     ),
     "request_recovery": (
-        "Request economic recovery against existing reconciled evidence and operator approval. "
+        "Simulation only. Request economic recovery against existing reconciled evidence and operator approval. "
         "Omit approval_ref to use the only matching eligible receipt in the configured store. "
         "Economic recovery preserves STOP and sending authorization."
     ),
@@ -1213,6 +1213,7 @@ class ManagementFacade:
             "contract_revision": sources.get("contract_revision"),
             "catalog_digest": sources.get("catalog_digest"),
             "market_channels": sources.get("market_channels", []),
+            "custom_source": product.CUSTOM_SOURCE,
             "known_raw_fields": [{**row,"meaning": product.FIELD_MEANINGS.get(row.get("field"),row.get("field"))} for row in sources.get("known_raw_fields", [])],
             "adapters": sources.get("adapters", {}),
             "runtime_adapter_sources": sources.get("runtime_adapter_sources", {}),
@@ -1987,7 +1988,7 @@ class ManagementFacade:
                     if os.name == "nt":
                         settings = {key: value for key, value in os.environ.items() if key.upper() in {
                             "SYSTEMROOT", "SYSTEMDRIVE", "LOCALAPPDATA", "APPDATA", "PATH", "TEMP", "TMP", "USERPROFILE",
-                            "PATHEXT", "COMSPEC", "PYTHONUTF8",
+                            "PATHEXT", "COMSPEC", "PYTHONUTF8", "MYRMEON_PAPER_CALLBACK_ROOT",
                         }}
                         settings.update(MYRMEON_MCP_PRINCIPAL=PRINCIPAL, MYRMEON_MCP_STATE_DIR=str(STATE_DIR.resolve()),
                                         MYRMEON_MCP_REPLAY_BIN=str(REPLAY_BIN.resolve()),
@@ -2662,7 +2663,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     instance=facade()
     if instance.local_workbench and name not in WORKBENCH_TOOLS:
         return _tool_error(name, "PERMISSION_DENIED", "Tool is unavailable in the local workbench")
-    if name not in ("get_session_context", "read_research_method", "update_research_objective"):
+    if name not in ("get_session_context", "read_research_method", "update_research_objective", "propose_contract"):
         instance.ensure_recovered()
     # No blanket writer transaction here: pure reads (get_task/read_backtest_result/
     # list pages/status) must never wait for a writer, and long external effects
@@ -2694,6 +2695,8 @@ def _capital_tool(instance, name, arguments):
             raise
         instance.grants.authorize(("capital_manage",), capital_grant=trusted_context)
     action = "ACTIVATE_CONTRACT" if name == "submit_single_contract" else product.CAPITAL_ACTIONS[name]
+    if action == "ACTIVATE_CONTRACT" and capability.get("mode") == "LIVE":
+        raise BridgeError("LIVE_PROPOSAL_REQUIRED", "Use propose_contract for desktop confirmation")
     request = {**arguments, "action": action}
     if name in {"risk_select", "risk_status"}:
         request["scope"] = "strategy:" + request.pop("strategy_id")
@@ -2735,12 +2738,22 @@ def _capital_tool(instance, name, arguments):
         return _tool_error(name, reply.get("code") or "CAPITAL_CONTROL_UNAVAILABLE",
                            reply.get("reason") or reply.get("detail") or "Native result unavailable. Keep the same command ID and exact request on retry.")
     reply = _public_control(reply)
-    if activation is not None and status == "PREFLIGHTED":
+    if activation is not None and status == "PREFLIGHTED" and capability.get("mode") == "LIVE":
+        reply = {**reply, "next_step": "propose_contract"}
+    elif activation is not None and status == "PREFLIGHTED":
         reply = {**reply, "activation_arguments": activation}
     return _result(name, {"ok": True, **reply}, is_error=False)
 
 
 def _dispatch(instance, name, arguments):
+    if name == "propose_contract":
+        from myrmeon_proposals import push
+        instance._authorize(name)
+        try:
+            receipt = push(DATA_ROOT, PRINCIPAL, arguments["contract"])
+        except (ValueError, OSError, KeyError, TypeError, RecursionError):
+            return _tool_error(name, "PROPOSAL_UNAVAILABLE", "Check manual contract format, size and inbox availability.")
+        return _result(name, {"ok":True, **receipt}, is_error=False)
     if name == "get_session_context":
         info = session_entry.session(instance, arguments, DATA_ROOT, GRANT_FILE.parent, CONTROL_CONFIG, PRINCIPAL)
         payload = {"ok": True, **info}

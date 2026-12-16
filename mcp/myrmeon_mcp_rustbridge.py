@@ -282,6 +282,20 @@ class RustBridge:
         if capability_path is not None:
             args = ["--action", "capital-scoped", "--capability", str(capability_path)]
         else:
+            # A host can be accidentally pointed at the workbench's control file.
+            # Never let a research, control or execute_once grant borrow its owner.
+            if action == "operator-contract":
+                raise BridgeError("PERSONAL_CONTRACT", "Personal controls belong to the desktop")
+            if action != "status" and config_path.is_file():
+                try:
+                    lane = json.loads(config_path.read_text(encoding="utf-8-sig"))
+                    owner = lane.get("principal")
+                except (OSError, ValueError, AttributeError) as exc:
+                    raise BridgeError("INVALID_CONTROL_CONFIG", "Cannot identify the lane") from exc
+                if owner == "private-operator":
+                    raise BridgeError("PERSONAL_CONTRACT", "Personal contracts are read-only to agents")
+                if lane.get("mode") == "LIVE" and action not in ("strategy-status", "strategy-view"):
+                    raise BridgeError("LIVE_PROPOSAL_REQUIRED", "Use propose_contract for desktop confirmation")
             args = ["--config", str(config_path), "--action", action]
         if approval_ref is not None:
             args.extend(["--approval", approval_ref])
@@ -313,7 +327,7 @@ class RustBridge:
                 capture_output=True,
                 timeout=min(self.timeout_s, timeout_s) if timeout_s is not None else self.timeout_s,
                 shell=False,
-                env=minimal_env(),
+                env={**minimal_env(), "MYRMEON_AGENT_CONTROL": "1"},
                 cwd=str(self.root),
             )
         except subprocess.TimeoutExpired as error:
@@ -377,14 +391,31 @@ class RustBridge:
             raise BridgeError("BINARY_MISSING", f"myrmeon-replay not present: {self.replay_bin}")
         result_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        env = minimal_env()
+        flags = []
+        # Only an explicit local research profile can supply executable code.
+        # The request provides a digest. Never accept a path or inherit operator settings.
+        profile = os.environ.get("MYRMEON_PAPER_CALLBACK_ROOT")
+        if profile:
+            try:
+                cfg = json.loads(config_path.read_bytes())
+                rules = cfg.get("strategy", {}).get("program", {}).get("rules", [])
+                action = rules[0]["action"] if rules else {}
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise BridgeError("INVALID_BACKTEST_CONFIG", "Invalid callback program") from exc
+            if action.get("kind") == "CUSTOM_STRATEGY" and action.get("language") in ("PYTHON","RUST_PROCESS"):
+                if not Path(profile).is_absolute() or (Path(profile)/"operator-profile.json").exists():
+                    raise BridgeError("INVALID_RESEARCH_PROFILE","Choose a separate absolute research profile")
+                env["MYRMEON_PAPER_CALLBACK_ROOT"] = profile
+                flags = ["--strategy-profile"]
         with log_path.open("wb") as log:
             return subprocess.Popen(
-                [str(self.replay_bin), "--config", str(config_path), "--out", str(result_path)],
+                [str(self.replay_bin), *flags, "--config", str(config_path), "--out", str(result_path)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=log,
                 shell=False,
-                env=minimal_env(),
+                env=env,
                 cwd=str(self.root),
             )
 

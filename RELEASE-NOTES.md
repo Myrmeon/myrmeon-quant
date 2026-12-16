@@ -1,26 +1,47 @@
-# Myrmeon 2.2.1 for Windows x64
+# Myrmeon 2.3.0 for Windows x64
 
-Updated project and download links in the desktop app, installer documentation and release files after the repository moved to [linz1900/myrmeon-quant](https://github.com/linz1900/myrmeon-quant). Trading behavior and permissions are unchanged.
+- Personal order tickets can wait for the first account check. Expired requests require a new confirmation. The desktop distinguishes account checks from order decisions and shows specific protection reasons when recorded.
+- If a writer fails before it can establish how many bytes reached the venue, the service preserves the pending liability for reconciliation.
+- New personal accounts submit reviewed requests directly to the native order service without a strategy Worker. Repeated confirmations use the original request ID. Existing owners keep their original Journal and approval scope. Validation used local exchange fixtures only.
 
-Download **Myrmeon-2.2.1-windows-x86_64.zip** and verify the attached SHA-256 file. [Installation and upgrades](https://github.com/linz1900/myrmeon-quant/blob/v2.2.1/INSTALL.md)
+- Personal order tickets support Binance Spot and USD-M market and limit orders, Polymarket immediate buys and sells with price protection, and resting limits. New personal accounts reuse one funded personal allocation across successive orders. Review local limits before submission and cancel an older resting order from its original Activity entry. Additional strategies use separate allocations. My contracts supports scoped STOP, cancellation and reconnection. Activity follows the selected contract across ticket generations. [Scope and recovery](docs/manual-live.md#reuse-a-personal-account).
 
-# Myrmeon 2.2.0 for Windows x64
+- One desktop supports personal orders and strategy imports in the current Windows login. Sealed operator profiles remain optional.
+- Agents can write order, strategy and change drafts with `propose_contract`. The desktop checks the selected contract and order revisions before applying confirmed changes. Existing grants are retained. Agents submit Live order requests as proposals even when an older execution grant exists.
 
-- Choose trade prices, best quotes or derived prices from Binance, OKX and Bybit public feeds. Compare source age, timing and gaps.
-- Run a strategy on a fixed clock in Replay or Shadow. Compare simulated delays, fees and slippage using the same signal.
-- Follow a Polymarket series across markets in Shadow or Paper. Rolling execution requires separate authorization for the series, outcomes, time range and budget.
-- Optionally restart failed components. A replacement Worker can rejoin an eligible running Service for future windows after account and order checks.
+- Trading records show localized order states, page filters, fill and transport
+  timelines, and verified rejection categories. Open Decisions for local refusals
+  before an order existed. In My contracts select a submitted contract
+  and expand an order to review cancellation of its unfilled remainder. A fresh
+  status and explicit confirmation are required. Refresh to verify the outcome.
+  Journal views retain the first and latest 31 events per order and indicate
+  omissions. Old records without specific evidence show an unspecified reason.
 
-Download **Myrmeon-2.2.0-windows-x86_64.zip** and verify it against the attached SHA-256 file. See [Installation and upgrades](https://github.com/linz1900/myrmeon-quant/blob/v2.2.0/INSTALL.md) and [Continuous markets](https://github.com/linz1900/myrmeon-quant/blob/v2.2.0/docs/interval-series.md).
+- External Python and Rust strategies can opt into individual order and
+  fill notifications and retain bounded strategy state in checkpoints.
+  Existing snapshot callbacks remain available. See [custom strategies](docs/custom-strategies.md).
+- The source tree includes a local process benchmark in `tools/check_callback_performance.py`
+  for callback round-trip latency and throughput. It measures synthetic
+  messages with a resident process and excludes venue latency.
+- Under the [RSI Charter](RSI-CHARTER.md), an explicit veto from the
+  assigned Meta-Researcher pauses research on the current objective until
+  the reviewer withdraws it or the user directs resumption. This coordination
+  rule grants no control over orders or reconciliation.
 
-Automatic restart is off by default. Recovery was tested with a simulated venue and isolated accounts. Real-money execution was not tested.
+The source candidate adds a Python Paper callback host and a three-route
+Replay and Paper regression. It includes cost estimates, timed reduction
+quantities, optional scoped cancellation during wind-down and offline
+tools for linked exits and coordinated multi-leg reductions. See
+[custom strategies](docs/custom-strategies.md), [operator actions](docs/wind-down-design.md),
+[local order groups](docs/local-order-groups.md) and [schedules](docs/exit-schedule.md).
+Service-managed exit groups persist through the economic Journal. Operators
+can opt in to a sequential handoff of eligible resting exits during Close
+and stop. A separate Paper process coordinates multiple simulated accounts
+and recovers pending confirmations. No external account service receives
+instructions from that simulator. Venue execution remains unverified.
 
-## Myrmeon 2.1.1-rsi3 for Windows x64
+Continuous strategies can vary the averaging period, entry test, position target or budget, and local stop and take-profit levels. Supported conditional orders can bind one approved parameter at submission. Existing resting orders keep their submitted terms. See [Adaptive decisions](docs/capabilities/Strategy-and-learning.md#adaptive-decisions).
 
-**[Download Windows x64](https://github.com/linz1900/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip)** · [SHA-256](https://github.com/linz1900/myrmeon-quant/releases/download/v2.1.1-rsi3/Myrmeon-2.1.1-rsi3-windows-x86_64.zip.sha256) · [Install](https://github.com/linz1900/myrmeon-quant/blob/v2.1.1-rsi3/INSTALL.md)
+The operator can prepare first-owner Polymarket, Binance Spot and single-asset one-way USD-M contracts. The default preparation does not start execution. Existing owners and recovery state are preserved.
 
-- The Parent can resume the same Meta-Researcher across tasks within a compatible session.
-- New sessions can pick up open questions from local notes in research-memory/meta/. No personal research is included.
-- Both READMEs include the updated workflow.
-
-Install alongside your current version with `-Tag rsi3` and reconnect your agent. New workspaces start with the new methods. Existing workspaces keep their selections. Ask your agent to [stage and compare the Parent and Meta-Researcher revisions](https://github.com/linz1900/myrmeon-quant/blob/v2.1.1-rsi3/RSI-WORKSPACE.md#independent-observation-and-reuse) and adopt both together, including the JSON templates. Keep local changes. Independent observation needs delegation and file access. Native binaries and trading permissions are unchanged.
+See [First Polymarket connection](docs/lane-operations.md#first-polymarket-connection) for prerequisites, review and recovery. Local tests use simulated account responses. No funded trading was performed.

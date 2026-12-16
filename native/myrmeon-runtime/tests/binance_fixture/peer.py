@@ -12,7 +12,9 @@ from urllib.parse import parse_qsl, urlsplit
 
 
 class NativePeer:
-    def __init__(self, product, credentials, directory, hold_for_cancel=False):
+    def __init__(self, product, credentials, directory, hold_for_cancel=False, quote_commission=False, full_third=False):
+        self.full_third = full_third
+        self.quote_commission = quote_commission
         self.product = product
         self.credentials = credentials
         self.directory = directory
@@ -96,6 +98,11 @@ class NativePeer:
             encoded = b"%x\r\n" % len(encoded) + encoded + b"\r\n0\r\n\r\n"
         handler.wfile.write(encoded)
 
+    def executed_quantity(self, ordinal, qty):
+        if self.hold_for_cancel or (ordinal == 3 and not self.full_third):
+            return (qty / 2).quantize(Decimal("0.00000001"))
+        return qty
+
     def route(self, method, path, params):
         if method == "GET":
             if self.product == "SPOT" and path == "/api/v3/account":
@@ -110,7 +117,7 @@ class NativePeer:
                 if path == "/fapi/v1/multiAssetsMargin":
                     return 200, {"multiAssetsMargin": False}
         prefix = "/api/v3" if self.product == "SPOT" else "/fapi/v1"
-        assert params["symbol"] == "BTCUSDT"
+        assert params["symbol"] in getattr(self, "symbols", ("BTCUSDT",))
         if method == "GET" and path == prefix + "/order":
             if "orderId" in params:
                 row = next(r for r, _ in self.orders.values() if r["orderId"] == int(params["orderId"]))
@@ -163,11 +170,11 @@ class NativePeer:
         ns = int(time.time() * 1000)
         qty = Decimal(params["quantity"])
         # Native failures (including lost acknowledgements) are selected by order ordinal.
-        executed = qty if not self.hold_for_cancel and ordinal != 3 else (qty / 2).quantize(Decimal("0.00000001"))
+        executed = self.executed_quantity(ordinal, qty)
         row = dict(symbol=params["symbol"], clientOrderId=client, orderId=order_id, origQty=params["quantity"],
                    executedQty=format(executed, "f"), price=params["price"], side=params["side"], type="LIMIT",
                    timeInForce="IOC", status="FILLED" if executed == qty else "EXPIRED")
-        fee_asset = "BTC" if self.product == "SPOT" else "USDT"
+        fee_asset = "BTC" if self.product == "SPOT" and not self.quote_commission else "USDT"
         fee = "0.00000001"
         trade = dict(orderId=order_id, id=ordinal * 11, time=ns, symbol=params["symbol"], qty=row["executedQty"],
                      price=row["price"], commission=fee, commissionAsset=fee_asset, isBuyer=row["side"] == "BUY",

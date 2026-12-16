@@ -901,7 +901,12 @@ impl WorkerEngine {
         match self {
             WorkerEngine::Legacy(engine) => StrategyEngine::on_event(engine, state, input, clock),
             WorkerEngine::Component(engine) => {
-                engine.on_event_with_execution(state, input, clock, execution)
+                if let Some(m) = &engine.callback_memory { crate::python_worker::set_state(m)?; }
+                let draft = engine.on_event_with_execution(state, input, clock, execution)?;
+                if let Some(m) = &mut engine.callback_memory {
+                    *m = m.clone().set("state", Json::str(crate::python_worker::state()));
+                }
+                Ok(draft)
             }
         }
     }
@@ -1143,6 +1148,19 @@ fn build_component_engine(
     // and that rejection is explicit with a named reason.
     let capability_status = validate_bindings(&bindings, capabilities)?;
     let mut engine = ComponentPlanEngine::new(config.program.clone())?;
+    if config.program.requires_external_strategy() {
+        let paper = config.mode == Mode::Paper && manifest.mode_compat == ["BACKTEST", "PAPER"]
+            && manifest.native_program_digest.is_none();
+        if (!paper && (!config.mode.uses_native_venue() || manifest.native_program_digest != Some(config.program.digest())))
+            || manifest.order_deadline_ns.is_none() || !manifest.mode_compat.iter().any(|m| m == config.mode.as_str()) {
+            return Err(EconError::Unsupported("External Worker requires pinned execution manifest and deadline"));
+        }
+        if paper {
+            crate::python_worker::bind_paper(&mut engine)?;
+        } else {
+            crate::python_worker::bind(&mut engine)?;
+        }
+    }
     engine.set_execution_scope(ExecutionScope {
         venue: myrmeon_core::ids::VenueId::new(config.venue.clone())?,
         instrument: myrmeon_core::ids::InstrumentId::new(config.instrument.clone())?,
@@ -1183,6 +1201,9 @@ fn build_engine(
         }
         Ok((WorkerEngine::Component(engine), bindings, capability_status))
     } else {
+        if config.program.requires_external_strategy() {
+            return Err(EconError::Unsupported("External strategies require the component-plan Worker"));
+        }
         let fast = config.fast_period.ok_or_else(|| {
             EconError::InvalidInput("legacy engine requires fast_period".into())
         })?;
@@ -2296,6 +2317,17 @@ fn rule_references(rule: &myrmeon_core::strategy::Rule) -> (BTreeSet<String>, BT
         aliases: &mut BTreeSet<String>,
     ) {
         match operand {
+            Operand::Select{when,yes,no} => {
+                walk_expr(when,instances,aliases);
+                for branch in yes.iter().chain(no.iter()) { walk_operand(branch,instances,aliases); }
+            }
+            Operand::RustCall(call) => {
+                for input in call.inputs() {walk_operand(input,instances,aliases);}
+            }
+            Operand::AdaptiveEma {input,period,..} => {
+                walk_operand(input,instances,aliases);
+                walk_operand(period,instances,aliases);
+            }
             Operand::Calc { left, right, .. } => {
                 walk_operand(left, instances, aliases);
                 walk_operand(right, instances, aliases);
@@ -2335,8 +2367,17 @@ fn rule_references(rule: &myrmeon_core::strategy::Rule) -> (BTreeSet<String>, BT
     {
         walk_expr(&rule.when, &mut instances, &mut aliases);
         use myrmeon_core::strategy::RuleAction;
-        if let RuleAction::SetState { value, .. } | RuleAction::TargetPosition {quantity:value, ..} = &rule.action {
-            walk_operand(value, &mut instances, &mut aliases);
+        let mut add = |v:&Operand|walk_operand(v,&mut instances,&mut aliases);
+        match &rule.action {
+            RuleAction::Custom(spec) => spec.inputs.values().for_each(&mut add),
+            RuleAction::SetState { value, .. } | RuleAction::TargetPosition {quantity:value, ..} => add(value),
+            RuleAction::Protect {stop,take,..} => {add(stop);add(take);}
+            RuleAction::BuyFakBudget {total_pusd,..} => add(total_pusd),
+            RuleAction::PlaceNative {price,quantity,total_pusd,dynamic,..} => {
+                for v in [price,quantity,total_pusd].into_iter().flatten(){add(v);}
+                if let Some(term)=dynamic {add(&term.value);}
+            }
+            _=>{}
         }
     }
     (instances, aliases)
@@ -2347,6 +2388,7 @@ fn parse_account_view(account: Option<&Json>) -> Result<AccountView> {
         return Ok(AccountView::default());
     };
     Ok(AccountView {
+        economic: account.get("economic").and_then(myrmeon_core::strategy::EconomicInputs::decode),
         cash_free: account
             .get("cash_free")
             .and_then(Json::as_str)
@@ -2916,6 +2958,20 @@ impl WorkerRuntime {
             protocol::MARKET_CUT => self.handle_cut(message),
             protocol::MARKET_EVENT => self.handle_typed(message),
             protocol::DECISION_RECEIPT => self.handle_receipt(message),
+            "STRATEGY_EVENT" => {
+                let err = || EconError::Unsupported("invalid strategy event binding");
+                let WorkerEngine::Component(engine) = &mut self.engine else { return Err(err()); };
+                let spec = engine.event_spec().ok_or_else(err)?.clone();
+                let memory = engine.callback_memory.as_mut().ok_or_else(err)?;
+                let event = message.get("event").ok_or_else(err)?;
+                crate::python_worker::observe(&spec,self.config.mode == Mode::Paper,memory,event)?;
+                self.publication_dirty = true;
+                if let Some(trace) = self.trace.as_ref() {
+                    trace.record(Json::object().set("kind", Json::str("STRATEGY_EVENT"))
+                        .set("event",event.clone()));
+                }
+                Ok(())
+            }
             protocol::ERROR => {
                 self.background.log(message);
                 Ok(())
@@ -3064,6 +3120,7 @@ impl WorkerRuntime {
             self.last_account = parse_account_view(Some(account))?;
         } else {
             self.last_account.projected_position = None;
+            self.last_account.economic = None;
         }
         self.typed_ordinal += 1;
         if events.is_empty() {
@@ -3297,6 +3354,11 @@ impl WorkerRuntime {
                                 Json::int(cut.cut_ref.apply_sequence as i64),
                             ),
                     );
+                    // Callback failure is terminal. Never advance the checkpoint
+                    // past an input whose result could not be established.
+                    if crate::python_worker::session_failed() {
+                        return Err(error);
+                    }
                 }
             }
         } else {
@@ -3595,6 +3657,11 @@ impl WorkerRuntime {
         // facts. No per-proposal receipt wait: the economic cursor arrives with the
         // DECISION_RECEIPT message and remains the only duplicate guard.
         let mut frame=protocol::proposal_message(&proposal);
+        if let WorkerEngine::Component(engine) = &self.engine {
+            if let Some(leg) = engine.protection_leg().filter(|_| matches!(actions,[myrmeon_core::event::Action::PlaceIoc { .. }])) {
+                frame = frame.set("protection_leg", Json::str(leg));
+            }
+        }
         if self.paper_recovery_policy == "CANDLE_CPU_ASYNC_ADOPTION" {
             frame = frame.set("model_input_cursor", Json::int(self.input_cursor as i64))
                 .set("model_adoptions", self.model_admissions.proposal_facts()?);
@@ -4310,6 +4377,9 @@ pub fn run(config_path: &Path) -> Result<()> {
             return Err(err);
         }
     }
+    if let Some(spec) = config.program.custom().filter(|spec| spec.external()) {
+        crate::python_worker::prepare(spec, config.mode == Mode::Paper)?;
+    }
     let ready = Json::object()
         .set("status", Json::str("READY"))
         .set("strategy", Json::str(config.strategy_id.clone()))
@@ -4419,7 +4489,7 @@ pub fn run(config_path: &Path) -> Result<()> {
                 last_checkpoint = (runtime.events_applied, Instant::now());
             }
             if let Err(error) = outcome {
-                if runtime.frame_sender.failed || runtime.replaying
+                if runtime.frame_sender.failed || runtime.replaying || crate::python_worker::session_failed()
                     || (runtime.checkpoint_watermark_enabled && message.get("worker_input_cursor").is_some())
                     || matches!(&error, EconError::Conflict { what: "worker input prefix gap" })
                 {
@@ -4631,6 +4701,24 @@ mod tests {
                 .set("rules", Json::array(Vec::new())),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn custom_callback_requires_component_worker_before_launch() {
+        let mut config = test_config(Path::new("."));
+        for language in ["PYTHON", "RUST_PROCESS"] {
+            let program = serde_json::json!({
+                "schema": "myrmeon-strategy-ir/1",
+                "rules": [{"id":"custom","when":{"kind":"ALWAYS"},"action":{
+                    "kind":"CUSTOM_STRATEGY","language":language,"name":"inventory_target",
+                    "version":1,"source_sha256":Digest::of(b"fixture").hex(),
+                    "inputs":{"position":{"kind":"POSITION"}},"outputs":["target"]
+                }}]
+            });
+            config.program = Program::from_json(&Json::parse(&program.to_string()).unwrap()).unwrap();
+            assert!(matches!(build_engine(&config, &[], false),
+                Err(EconError::Unsupported("External strategies require the component-plan Worker"))));
+        }
     }
 
     fn test_config(dir: &Path) -> WorkerConfig {

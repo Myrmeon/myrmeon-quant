@@ -284,7 +284,11 @@ fn t09_restore_binds_plan_and_checkpoint_bytes() {
 }
 #[test]
 #[ignore = "accelerated release timing only"]
-fn accelerated_hour() {
+fn accelerated_hour() { benchmark_grid(false) }
+#[test]
+#[ignore="accelerated release timing only"]
+fn adaptive_hour() { benchmark_grid(true) }
+fn benchmark_grid(adaptive:bool) {
     use std::time::Instant;
     let mut p = dual();
     p.clock.start_ns = 100 * S;
@@ -309,6 +313,14 @@ fn accelerated_hour() {
         ..Default::default()
     });
     p.outputs.push("third".into());
+    if adaptive {
+        for node in [
+            json!({"id":"period","op":"const","unit":"1","value":"60"}),
+            json!({"id":"vema","op":"adaptive_ema","args":["grid","period"],"count":60}),
+            json!({"id":"vmean","op":"adaptive_mean","args":["grid","period"],"count":60})
+        ] {p.nodes.push(serde_json::from_value(node).unwrap());}
+        p.outputs.extend(["vema".to_owned(),"vmean".to_owned()]);
+    }
     let mut e = Engine::compile(p).unwrap();
     let start = Instant::now();
     let mut costs = vec![];
@@ -681,4 +693,30 @@ fn unregistered_cut_updates_features_but_never_consumes_attempt() {
     assert_eq!(first[0]["actions"][0]["reason"], "CONFIRMING");
     let second = Engine::advance_exclusive_pair(&mut pair, None, true).unwrap();
     assert!(second[0]["actions"][0]["intent_id"].is_string());
+}
+
+#[test]
+fn adaptive_grid_is_bounded_and_inherits_the_previous_ema() {
+    let mut p = test_plan(S,json!([
+        {"id":"xg","op":"resample","input":"x","step_ns":S,"anchor":"utc","bound":"lt"},
+        {"id":"n","op":"div","args":["xg","unit"]},
+        {"id":"e","op":"adaptive_ema","args":["xg","n"],"count":3},
+        {"id":"m","op":"adaptive_mean","args":["xg","n"],"count":3}
+    ]));
+    p.nodes.insert(1,serde_json::from_value(json!({"id":"unit","op":"const","value":"1","unit":"USD"})).unwrap());
+    let v=run(p.clone(),vec![ev(1,0,0,"1"),ev(2,S,S,"2"),ev(3,2*S,2*S,"4")]);
+    assert_eq!(v[0]["outputs"]["e"],"1");
+    assert_eq!(v[1]["outputs"]["e"],"1.66666666");
+    assert_eq!(v[1]["outputs"]["m"],"1.5");
+    assert_eq!(v[2]["outputs"]["m"]["error"],"DOMAIN");
+    let mut engine = Engine::compile(p.clone()).unwrap();
+    let mut restored = vec![];
+    for row in [ev(1,0,0,"1"),ev(2,S,S,"2"),ev(3,2*S,2*S,"4")] {
+        engine.push(row,false,|row| restored.push(row)).unwrap();
+        engine = Engine::resume(p.clone(),engine.checkpoint(),engine.input_digest()).unwrap();
+    }
+    engine.advance(p.clock.end_ns,None,false,|row| restored.push(row)).unwrap();
+    assert_eq!(restored,v);
+    p.nodes[3].count=0;
+    assert!(Engine::compile(p).is_err());
 }

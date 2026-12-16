@@ -24,7 +24,7 @@ ROOT = Path(os.environ.get("MYRMEON_DESKTOP_ROOT") or HERE.parents[2]).resolve()
 os.environ["MYRMEON_DESKTOP_ROOT"] = str(ROOT)
 UI = ROOT / "ui"
 MCP = ROOT / "mcp"
-for entry in (str(UI), str(MCP)):
+for entry in (str(UI), str(MCP), str(HERE.parent)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
@@ -1611,7 +1611,7 @@ def settings_snapshot(_params):
         "principal": _env("MYRMEON_MCP_PRINCIPAL"),
         "grants": grants,
         "control_configured": bool(_env("MYRMEON_MCP_CONTROL_CONFIG") and Path(_env("MYRMEON_MCP_CONTROL_CONFIG")).is_file()),
-        "version": {"mcp": "2.2.1", "api": "workbench-api/1"},
+        "version": {"mcp": "2.3.0", "api": "workbench-api/1"},
     }
 
 
@@ -2069,7 +2069,45 @@ def accounts_setup_start(params):
             "note": "The trusted credential window asks for the venue, product, account id and secrets."}
 
 
+def contract_inbox(params):
+    from myrmeon_proposals import desktop
+    if os.environ.get("MYRMEON_OPERATOR_ROOT") is not None:
+        raise ValueError("Sealed operator profiles accept manual imports only")
+    return desktop(os.environ["MYRMEON_DATA_ROOT"], **params)
+
+
+def manual_live_submitted(params):
+    from operator_live import handle
+    return handle(ROOT, "submitted", params)
+
+
+def manual_live_manage(params):
+    from operator_live import handle
+    return handle(ROOT, "manage", params)
+
+
+def manual_strategy_import(params):
+    from operator_live import handle
+    return handle(ROOT, "import", params)
+
+
+def manual_live_review(params):
+    from operator_live import handle
+    return handle(ROOT, "review", params)
+
+
+def manual_live_confirm(params):
+    from operator_live import handle
+    return handle(ROOT, "confirm", params)
+
+
 METHODS = {
+    "manual_live.import": manual_strategy_import,
+    "manual_live.inbox": contract_inbox,
+    "manual_live.submitted": manual_live_submitted,
+    "manual_live.manage": manual_live_manage,
+    "manual_live.review": manual_live_review,
+    "manual_live.confirm": manual_live_confirm,
     "captures.list": captures_list,
     "captures.history": captures_history,
     "research.runs": research_runs,

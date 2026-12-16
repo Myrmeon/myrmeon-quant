@@ -327,6 +327,7 @@ impl Pin {
                     id: "interval-budget".into(),
                     when: Expr::Not(Box::new(Expr::Always)),
                     action: RuleAction::PlaceNative {
+                        dynamic: None,
                         side: Side::Buy,
                         price: Some(Operand::Const(max_price.raw().into())),
                         quantity: None,

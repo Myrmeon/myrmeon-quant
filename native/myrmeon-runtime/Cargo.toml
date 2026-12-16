@@ -26,6 +26,10 @@ name = "myrmeon-sim-venue"
 path = "src/bin/myrmeon-sim-venue.rs"
 
 [[bin]]
+name = "myrmeon-paper-exit"
+path = "src/bin/myrmeon-paper-exit.rs"
+
+[[bin]]
 name = "myrmeon-reader"
 path = "src/bin/myrmeon-reader.rs"
 

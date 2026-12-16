@@ -23,7 +23,7 @@
       "cap": "0"
     },
     "limits": {
-      "min_order_notional": "1",
+      "min_order_notional": "0",
       "max_order_notional": "0",
       "max_in_flight_notional": "0",
       "max_open_orders": 0,

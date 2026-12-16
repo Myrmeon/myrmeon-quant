@@ -206,6 +206,13 @@ impl MarketCapability {
         if binding.schema_version != self.capability.schema_version {
             return Err("SOURCE_SCHEMA_NOT_PROVIDED");
         }
+        if binding.channel == ChannelKind::Custom && (binding.validate().is_err()
+            || !self.bindings.iter().any(|b| b.channel == binding.channel && b.alias == binding.alias
+                && b.venue == binding.venue && b.product == binding.product && b.instrument == binding.instrument
+                && b.authorized_scope == binding.authorized_scope && b.schema_version == binding.schema_version
+                && b.validate().is_ok())) {
+            return Err("CUSTOM_BINDING_NOT_PROVIDED");
+        }
         Ok(())
     }
 }

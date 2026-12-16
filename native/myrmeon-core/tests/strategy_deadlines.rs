@@ -250,7 +250,7 @@ fn input(cut: MarketCut, decision_at_ns: i64) -> StrategyInput {
         },
         logical_time: LogicalTime::new(timeline(), decision_at_ns),
         features: BTreeMap::new(),
-        account: myrmeon_core::strategy::AccountView {
+        account: myrmeon_core::strategy::AccountView { economic: None,
             cash_free: Cash::parse("1000").unwrap().raw() as i128,
             base_free: 0,
             position: 0,

@@ -151,6 +151,10 @@ impl ProducerIdentity {
 /// (never a source of fabricated values: absent/invalid facts stay `UNKNOWN`).
 #[derive(Default)]
 struct PlanRuntimeState {
+    position_window: super::economic::PositionWindow,
+    // Keep a triggered stop through partial fills and pending venue evidence.
+    // A take-profit still needs its price condition on each decision.
+    stop_side: i64,
     cursors: BTreeMap<String, SourceCursor>,
     facts: BTreeMap<String, NormalizedMarketEvent>,
     updates: u64,
@@ -163,8 +167,13 @@ struct PlanRuntimeState {
 /// Compiled component plan engine. One instance per strategy worker; component state is
 /// private to that engine and never shared across strategies.
 pub struct ComponentPlanEngine {
+    tracks_position: bool,
+    external: Option<super::custom::External>,
+    pub callback_memory: Option<Json>,
     untrusted_sources: BTreeSet<String>,
     program: Program,
+    protection: Option<usize>,
+    last_protection_leg: Option<&'static str>,
     adaptive_program: Option<Digest>,
     manifest: Option<StrategyManifest>,
     compiled: Option<CompiledPlan>,
@@ -178,6 +187,8 @@ pub struct ComponentPlanEngine {
 /// Evaluation context handed to the versioned rule IR. It is constructed only inside the
 /// engine so the visibility/freshness policy cannot be bypassed by a caller.
 pub struct EvalContext<'a> {
+    execution: Option<&'a MarketCut>,
+    custom: Option<super::custom::Outputs>,
     input: &'a StrategyInput,
     outputs: &'a BTreeMap<String, ComponentValue>,
     now_ns: i64,
@@ -185,12 +196,35 @@ pub struct EvalContext<'a> {
 }
 
 impl ComponentPlanEngine {
+    /// Ephemeral metadata, never used as authorization or strategy state.
+    pub fn protection_leg(&self) -> Option<&'static str> { self.last_protection_leg }
+    /// The caller must opt into a driver explicitly. No program provides a path or executable.
+    pub fn bind_replay_callback(&mut self, driver: super::custom::External) -> Result<()> {
+        if self.manifest.is_some() || !self.program.requires_external_strategy() || self.external.is_some() {
+            return Err(EconError::Unsupported("external replay callback binding mismatch"));
+        }
+        self.external = Some(driver);
+        Ok(())
+    }
+
+    pub fn event_spec(&self) -> Option<&super::custom::Spec> {
+        self.program.custom().filter(|s| s.events)
+    }
     pub fn new(program: Program) -> Result<ComponentPlanEngine> {
-        let adaptive_program = program.rules.iter()
-            .any(|rule| matches!(rule.action, RuleAction::SetState { .. } | RuleAction::TargetPosition { .. }))
+        let tracks_position = super::economic::PositionWindow::requested(&program.to_json());
+        let adaptive_program = (tracks_position || program.rules.iter()
+            .any(|rule| matches!(rule.action, RuleAction::Custom(_) | RuleAction::SetState { .. } | RuleAction::Protect { .. } | RuleAction::TargetPosition { .. })))
             .then(|| program.digest());
         Ok(ComponentPlanEngine {
+            last_protection_leg: None,
+            tracks_position,
+            external: None,
+            callback_memory: program.custom().filter(|s|s.events).map(|_| Json::object()
+                .set("schema",Json::str("external/1")).set("state",Json::str(""))
+                .set("epoch",Json::int(0)).set("sequence",Json::int(0))
+                .set("program",Json::str(program.digest().hex()))),
             untrusted_sources: BTreeSet::new(),
+            protection: program.rules.iter().position(|r|matches!(r.action,RuleAction::Protect{..})),
             adaptive_program,
             program,
             manifest: None,
@@ -551,7 +585,11 @@ impl ComponentPlanEngine {
         for (alias,(generation,sequence)) in &self.runtime.missed_triggers {
             missing = missing.set(alias, Json::array(vec![Json::str(generation.to_string()),Json::str(sequence.to_string())]));
         }
-        Some(Json::object().set("program", Json::str(digest.hex())).set("values", values).set("missed_triggers",missing))
+        let state = Json::object().set("program", Json::str(digest.hex())).set("values", values).set("missed_triggers",missing);
+        let state = if self.tracks_position { state.set("position_window",self.runtime.position_window.json()) } else { state };
+        Some(if self.protection.is_some() {
+            state.set("stop_side",Json::int(self.runtime.stop_side))
+        } else {state})
     }
 
     /// A missing decision trigger could have taken any declared transition. A fresh
@@ -563,6 +601,7 @@ impl ComponentPlanEngine {
         let key = (event.source_generation,event.source_sequence);
         if self.runtime.missed_triggers.get(&event.binding.alias).is_some_and(|last| *last >= key) { return; }
         self.runtime.missed_triggers.insert(event.binding.alias.clone(),key);
+        if self.tracks_position { self.runtime.position_window.invalidate(); }
         for rule in &self.program.rules {
             if let RuleAction::SetState {name,..} = &rule.action {
                 self.runtime.registers.insert(name.clone(),None);
@@ -813,8 +852,18 @@ impl ComponentPlanEngine {
             .any(|event| self.decision_channels.contains(&event.kind));
         let mut actions = Vec::new();
         let mut position_guard = None;
+        self.last_protection_leg = None;
         if triggered {
-            let (next_actions, transitions, missing_book, target_placed) = self.evaluate_actions(input, now_ns, execution)?;
+            if self.tracks_position {
+                let qty = input.account.position;
+                let price = execution.zip(self.scope.as_ref())
+                    .filter(|(b,s)|b.venue==s.venue && b.instrument==s.instrument)
+                    .and_then(|(b,_)|super::NativeProgramEngine::best_price(b, if qty>0 {Side::Sell} else {Side::Buy}))
+                    .map(|p| i128::from(p.raw()));
+                self.runtime.position_window.observe(now_ns,qty,price,input.account.economic);
+            }
+            let (next_actions, transitions, missing_book, target_placed, stop_side, protection_leg) = self.evaluate_actions(input, now_ns, execution)?;
+            self.last_protection_leg = protection_leg;
             self.manifest.as_ref().expect("installed manifest").check_action_count(next_actions.len())?;
             if target_placed {
                 position_guard = self.scope.as_ref().zip(input.account.projected_position)
@@ -822,6 +871,7 @@ impl ComponentPlanEngine {
             }
             actions = next_actions;
             self.runtime.registers.extend(transitions);
+            self.runtime.stop_side = stop_side;
             if actions.is_empty() && !missing_book {
                 actions.push(Action::NoOrder);
             }
@@ -840,22 +890,78 @@ impl ComponentPlanEngine {
         input: &StrategyInput,
         now_ns: i64,
         execution: Option<&MarketCut>,
-    ) -> Result<(Vec<Action>, BTreeMap<String, Option<i128>>, bool, bool)> {
+    ) -> Result<(Vec<Action>, BTreeMap<String, Option<i128>>, bool, bool, i64, Option<&'static str>)> {
         let Some(compiled) = self.compiled.as_ref() else {
             return Err(EconError::InvalidInput("component plan not installed".into()));
         };
-        let context = EvalContext {
+        let mut context = EvalContext {
+            execution,
+            custom: None,
             input,
             outputs: compiled.values(),
             now_ns,
             engine: self,
         };
+        if let Some(spec) = self.program.custom() {
+            context.custom=Some(spec.invoke(|v|context.resolve_operand(v),now_ns,&input.trigger,self.external)?);
+        }
         let mut actions = Vec::new();
         let mut transitions = BTreeMap::new();
         let mut projected = input.account.projected_position;
         let mut missing_book = false;
         let mut target_placed = false;
+        // Evaluate protection before any entry, independent of declaration order.
+        // A gap, unknown projection or conflicting terms cannot authorize more exposure.
+        let mut block_entries = false;
+        let mut stop_side = self.runtime.stop_side;
+        let mut protection_leg = None;
+        if let Some(index) = self.protection {
+            let RuleAction::Protect { stop, take, price_offset_bps } = &self.program.rules[index].action else { unreachable!() };
+            let qty = input.account.position;
+            let pending = projected != Some(qty) || input.account.economic
+                .and_then(|v| v.read(super::EconomicField::GrossOpen)) != Some(0);
+            block_entries = pending;
+            if qty == 0 {
+                if !pending { stop_side = 0; }
+            } else {
+                let scope = self.scope.as_ref().expect("validated execution scope");
+                let side = if qty > 0 { Side::Sell } else { Side::Buy };
+                let quote = execution.filter(|b| b.venue == scope.venue && b.instrument == scope.instrument)
+                    .and_then(|b| super::NativeProgramEngine::best_price(b,side));
+                if let Some(px) = quote {
+                    let sign = qty.signum() as i64;
+                    let mut take_now = false;
+                    if stop_side == 0 {
+                        use super::exit_orders::{bracket_trigger, Leg};
+                        match bracket_trigger(side, px, context.resolve_operand(stop)?, context.resolve_operand(take)?) {
+                            Some(Some(Leg::Stop)) => stop_side = sign,
+                            Some(Some(Leg::Take)) => take_now = true,
+                            Some(None) => (),
+                            None => block_entries = true,
+                        }
+                    }
+                    block_entries |= stop_side != 0 || take_now;
+                    if !pending && (stop_side == sign || take_now) {
+                        protection_leg = Some(if take_now { "TAKE" } else { "STOP" });
+                        target_placed = true;
+                        actions.push(Action::PlaceIoc {
+                            venue: scope.venue.clone(), instrument: scope.instrument.clone(),
+                            product: scope.product, side,
+                            price: super::NativeProgramEngine::offset_price(px,*price_offset_bps,side)?,
+                            qty: crate::ledger::cash_to_qty(Cash(qty).abs()?)?,
+                        });
+                    }
+                } else {
+                    block_entries = true;
+                    missing_book = true;
+                }
+            }
+        }
         for rule in &self.program.rules {
+            if matches!(rule.action, RuleAction::Protect { .. } | RuleAction::Custom(_))
+                || (block_entries && !matches!(rule.action, RuleAction::SetState { .. })) {
+                continue;
+            }
             let truth = rule.when.truth(&context)?;
             if let RuleAction::SetState { name, value } = &rule.action {
                 // Evaluate all rules against the pre-step state. In declaration order,
@@ -878,7 +984,7 @@ impl ComponentPlanEngine {
             }
             let previous_len = actions.len();
             match &rule.action {
-                RuleAction::SetState { .. } => unreachable!(),
+                RuleAction::Protect{..}|RuleAction::SetState { .. }|RuleAction::Custom(_) => unreachable!(),
                 RuleAction::BuyFakBudget {total_pusd,price_offset_bps} => {
                     let scope=self.scope.as_ref().ok_or_else(||EconError::InvalidInput("missing execution scope".into()))?;
                     let Some(amount)=context.resolve_operand(total_pusd)? else {continue};
@@ -889,7 +995,7 @@ impl ComponentPlanEngine {
                     actions.push(Action::BuyFakBudget{venue:scope.venue.clone(),instrument:scope.instrument.clone(),product:scope.product,price,total:Cash(amount)});
                     projected=None;
                 }
-                RuleAction::PlaceNative { side, price, quantity, total_pusd, reduce_only, native_order } => {
+                RuleAction::PlaceNative { side, price, quantity, total_pusd, reduce_only, native_order, dynamic } => {
                     let scope = self.scope.as_ref().ok_or_else(|| EconError::InvalidInput("missing execution scope".into()))?;
                     let Some(book) = execution.filter(|book| book.instrument == scope.instrument && book.venue == scope.venue) else {
                         missing_book = true;
@@ -922,6 +1028,19 @@ impl ComponentPlanEngine {
                     } else {
                         return Err(EconError::InvalidInput("native order size required".into()));
                     };
+                    let resolved;
+                    let native_order = if let Some(d)=dynamic {
+                        if !actions.is_empty() || projected!=Some(input.account.position)
+                            || input.account.economic.and_then(|v|v.read(super::EconomicField::GrossOpen))!=Some(0) {
+                            continue;
+                        }
+                        let Some(terms)=context.resolve_operand(&d.value)?.and_then(|x|d.apply(native_order,x)) else {continue};
+                        if terms.validate(&scope.venue,scope.product,*side,total_pusd.is_some(),*reduce_only).is_err(){continue}
+                        resolved=terms;
+                        block_entries=true;
+                        target_placed=true;
+                        &resolved
+                    }else{native_order};
                     actions.push(Action::PlaceNative {
                         venue: scope.venue.clone(),
                         instrument: scope.instrument.clone(),
@@ -1024,7 +1143,7 @@ impl ComponentPlanEngine {
                 }
             }
         }
-        Ok((actions, transitions, missing_book, target_placed))
+        Ok((actions, transitions, missing_book, target_placed, stop_side, protection_leg))
     }
 
     /// Read-only diagnostic/oracle surface: evaluate every rule's strong-Kleene truth
@@ -1040,6 +1159,8 @@ impl ComponentPlanEngine {
             .as_ref()
             .ok_or_else(|| EconError::InvalidInput("component plan not installed".into()))?;
         let context = EvalContext {
+            execution: Some(&input.cut),
+            custom: None, // diagnostics must not invoke a strategy a second time
             input,
             outputs: compiled.values(),
             now_ns,
@@ -1122,6 +1243,10 @@ impl ComponentPlanEngine {
         } else {
             checkpoint
         };
+        let checkpoint = match &self.callback_memory {
+            Some(memory) => checkpoint.set("callback_memory",memory.clone()),
+            None => checkpoint,
+        };
         self.bind_adaptive_state(checkpoint)
     }
 }
@@ -1173,6 +1298,18 @@ impl StrategyEngine for ComponentPlanEngine {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| EconError::InvalidInput("plan state is not UTF-8".into()))?;
         let value = Json::parse_persisted_worker_state(text)?;
+        match (self.callback_memory.is_some(),value.get("callback_memory")) {
+            (false,None) => (),
+            (true,Some(m)) if m.str_field("schema")?=="external/1"
+                && m.str_field("program")?==self.program.digest().hex()
+                && m.str_field("state")?.len() <= 4096 && m.int_field("epoch")? >= 0
+                && match m.int_field("sequence")? {
+                    0 => m.int_field("epoch")? == 0 && m.get("last_event").is_none(),
+                    n if n > 0 => Digest::parse_hex(m.str_field("last_event")?).is_ok(),
+                    _ => false,
+                } => (),
+            _ => return Err(EconError::Unsupported("external strategy checkpoint mismatch")),
+        }
         if value.str_field("schema")? != PLAN_STATE_SCHEMA {
             return Err(EconError::Unsupported("component plan state schema"));
         }
@@ -1192,10 +1329,19 @@ impl StrategyEngine for ComponentPlanEngine {
             .as_mut()
             .ok_or_else(|| EconError::InvalidInput("component plan not installed".into()))?;
         let mut registers = BTreeMap::new();
+        let mut position_window = super::economic::PositionWindow::default();
+        let mut stop_side = 0;
         let mut missed = BTreeMap::new();
         match (self.adaptive_program, value.get("adaptive_state")) {
             (None,None) => {}
             (Some(digest),Some(saved)) if saved.str_field("program")? == digest.hex() => {
+                if self.tracks_position { position_window=super::economic::PositionWindow::restore(saved)?; }
+                if self.protection.is_some() {
+                    stop_side = saved.int_field("stop_side")?;
+                    if !(-1..=1).contains(&stop_side) {
+                        return Err(EconError::InvalidInput("invalid protective stop state".into()));
+                    }
+                }
                 for (alias,item) in saved.get("missed_triggers").and_then(Json::as_object)
                     .ok_or_else(|| EconError::InvalidJson("missing register continuity".into()))? {
                     let pair = item.as_array().filter(|v| v.len()==2)
@@ -1331,6 +1477,9 @@ impl StrategyEngine for ComponentPlanEngine {
         let mut state = WorkerState::from_bytes(worker.as_bytes())?;
         state.accepted_cursor = cursor;
         self.runtime.registers = registers;
+        self.callback_memory = value.get("callback_memory").cloned();
+        self.runtime.position_window = position_window;
+        self.runtime.stop_side = stop_side;
         self.runtime.missed_triggers = missed;
         Ok(state)
     }
@@ -1376,6 +1525,30 @@ impl<'a> EvalContext<'a> {
                 (Some(left), Some(right)) => op.apply(left,right),
                 _ => None,
             },
+            Operand::AdaptiveEma{register,input,period,max_period} => {
+                match (self.resolve_operand(input)?,self.resolve_operand(period)?) {
+                    (Some(x),Some(n))=>super::economic::ema_step(self.engine.runtime.registers.get(register).copied().flatten(),x,n,*max_period),
+                    _=>None
+                }
+            }
+            Operand::StrategyOutput(name) => self.custom.as_ref().and_then(|values|values.get(name)).copied().flatten(),
+            Operand::Select{when,yes,no} => {
+                let selected = match when.truth(self)? {
+                    TruthValue::True=>yes,TruthValue::False=>no,TruthValue::Unknown=>return Ok(None),
+                };
+                selected.as_deref().map(|v|self.resolve_operand(v)).transpose()?.flatten()
+            }
+            Operand::RustCall(call) => call.evaluate(|input|self.resolve_operand(input))?,
+            Operand::ExitEstimate{field,fee_bps} => self.execution.zip(self.engine.scope.as_ref())
+                .filter(|(b,s)|b.venue==s.venue && b.instrument==s.instrument)
+                .and_then(|(b,s)|super::economic::estimate(&b.bids,&b.asks,s.product,self.input.account.position,*fee_bps,field)),
+            Operand::Economic(super::EconomicField::DecisionTimeSeconds) =>
+                Some(i128::from(self.now_ns).div_euclid(10)),
+            Operand::Economic(field) if field.tracked() => self.engine.runtime.position_window.read(*field,self.now_ns),
+            Operand::Economic(field) => self.input.account.economic.and_then(|v| v.read(*field)),
+            Operand::ExitSlice(s) => self.engine.scope.as_ref().and_then(|scope|
+                s.quantity(&self.input.account,scope.product,self.now_ns,
+                    self.engine.runtime.registers.get(&s.register).copied().unwrap_or(Some(0))?)),
             Operand::Position => Some(self.input.account.position),
             Operand::CashFree => Some(self.input.account.cash_free),
             Operand::BaseFree => Some(self.input.account.base_free),
@@ -1475,6 +1648,7 @@ pub fn cut_events(
             continue;
         }
         let payload = match binding.channel {
+            ChannelKind::Custom => continue, // Never infer external observations from execution cuts.
             ChannelKind::BookSnapshot | ChannelKind::BookDelta => MarketPayload::Book {
                 image: None,
                 is_snapshot: true,
@@ -1535,6 +1709,23 @@ fn validate_operand(
     instance_ids: &BTreeSet<String>,
 ) -> Result<()> {
     match operand {
+        Operand::Select{when,yes,no} => {
+            validate_expression_operands(when,manifest,plan,bindings,instance_ids)?;
+            for branch in yes.iter().chain(no.iter()) {
+                validate_operand(branch,manifest,plan,bindings,instance_ids)?;
+            }
+            Ok(())
+        }
+        Operand::RustCall(call) => {
+            for input in call.inputs() {
+                validate_operand(input,manifest,plan,bindings,instance_ids)?;
+            }
+            Ok(())
+        }
+        Operand::AdaptiveEma{input,period,..} => {
+            validate_operand(input,manifest,plan,bindings,instance_ids)?;
+            validate_operand(period,manifest,plan,bindings,instance_ids)
+        }
         Operand::Calc {left,right,..} => {
             validate_operand(left,manifest,plan,bindings,instance_ids)?;
             validate_operand(right,manifest,plan,bindings,instance_ids)
@@ -1814,11 +2005,29 @@ pub fn validate_component_plan(
         }
     }
     for rule in &program.rules {
+        if let RuleAction::Custom(spec)=&rule.action {
+            for input in spec.inputs.values() {
+                validate_operand(input,manifest,plan,&bindings,&instance_ids)?;
+            }
+        }
+        if let RuleAction::Protect{stop,take,price_offset_bps}=&rule.action {
+            if rule.when!=Expr::Always || !(0..10000).contains(price_offset_bps)
+                || program.rules.iter().filter(|x|matches!(x.action,RuleAction::Protect{..})).count()!=1 {
+                return Err(EconError::InvalidInput("one unconditional PROTECT_POSITION_IOC with offset 0..9999 required".into()));
+            }
+            for x in [stop,take]{validate_operand(x,manifest,plan,&bindings,&instance_ids)?;}
+        }
         validate_expression_operands(&rule.when, manifest, plan, &bindings, &instance_ids)?;
         if let RuleAction::SetState {value,..} | RuleAction::TargetPosition {quantity:value,..} | RuleAction::BuyFakBudget {total_pusd:value,..} = &rule.action {
             validate_operand(value,manifest,plan,&bindings,&instance_ids)?;
         }
-        if let RuleAction::PlaceNative { price, quantity, total_pusd, .. } = &rule.action {
+        if let RuleAction::PlaceNative { price, quantity, total_pusd, dynamic, .. } = &rule.action {
+            if let Some(d)=dynamic {
+                if program.rules.iter().any(|r|matches!(r.action,RuleAction::Protect{..})){
+                    return Err(EconError::InvalidInput("use either local protection or a bounded native order".into()));
+                }
+                validate_operand(&d.value,manifest,plan,&bindings,&instance_ids)?;
+            }
             for operand in price.iter().chain(quantity.iter()).chain(total_pusd.iter()) {
                 validate_operand(operand, manifest, plan, &bindings, &instance_ids)?;
             }
@@ -1828,7 +2037,7 @@ pub fn validate_component_plan(
     let has_trade_action = program
         .rules
         .iter()
-        .any(|rule| !matches!(rule.action, RuleAction::NoOrder | RuleAction::SetState { .. }));
+        .any(|rule| !matches!(rule.action, RuleAction::NoOrder | RuleAction::SetState { .. } | RuleAction::Custom(_)));
     if has_trade_action {
         let scope = scope.ok_or_else(|| {
             EconError::InvalidInput("execution scope must be declared for trade actions".into())
@@ -1843,7 +2052,7 @@ pub fn validate_component_plan(
             return Err(EconError::Unsupported("pUSD budget must be explicitly declared for a prediction claim"));
         }
         for rule in &program.rules {
-            if let RuleAction::PlaceNative { side, price, quantity, total_pusd, reduce_only, native_order } = &rule.action {
+            if let RuleAction::PlaceNative { side, price, quantity, total_pusd, reduce_only, native_order, .. } = &rule.action {
                 use crate::native_order::NativeOrder;
                 if manifest.authorized_capabilities.iter().any(|cap| cap == NativeOrder::PREDICTION_REPLAY) {
                     if manifest.mode_compat != ["BACKTEST"] || scope.product != Product::PredictionClaim
@@ -1870,7 +2079,7 @@ pub fn validate_component_plan(
             Product::Perpetual => "PERP_IOC",
             Product::PredictionClaim => "PREDICTION_IOC",
         };
-        if program.rules.iter().any(|rule| matches!(rule.action, RuleAction::BuyIoc { .. } | RuleAction::SellAllIoc { .. } | RuleAction::TargetPosition { .. } | RuleAction::BuyFakBudget { .. })) && !manifest
+        if program.rules.iter().any(|rule| matches!(rule.action, RuleAction::BuyIoc { .. } | RuleAction::SellAllIoc { .. } | RuleAction::Protect { .. } | RuleAction::TargetPosition { .. } | RuleAction::BuyFakBudget { .. })) && !manifest
             .authorized_capabilities
             .iter()
             .any(|declared| declared == capability)
@@ -1886,9 +2095,12 @@ pub fn validate_component_plan(
 /// Deterministic rule action classification helper (used by evidence/reporting).
 pub fn rule_action_kind(action: &RuleAction) -> &'static str {
     match action {
+        RuleAction::Custom(_) => "CUSTOM_STRATEGY",
         RuleAction::SetState { .. } => "SET_STATE",
+        RuleAction::Protect{..}=>"PROTECT_POSITION_IOC",
         RuleAction::TargetPosition { .. } => "TARGET_POSITION_IOC",
         RuleAction::BuyFakBudget {..}=>"BUY_FAK_BUDGET",
+        RuleAction::PlaceNative { dynamic:Some(_),.. } => "PLACE_NATIVE_BOUND",
         RuleAction::PlaceNative { .. } => "PLACE_NATIVE",
         RuleAction::BuyIoc { .. } => "BUY_IOC",
         RuleAction::SellAllIoc { .. } => "SELL_ALL_IOC",

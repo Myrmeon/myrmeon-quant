@@ -37,10 +37,15 @@ Mandatory full-message JSON, read on demand from this Parent revision:
 
 - templates/reviewer-activation.json for a new instance.
 - templates/reviewer-update.json for material progress, user decisions or a new task. Supply the current objective's request, roots, run and new references. Link relevant decisions in existing plans. Files alone cannot wake an idle agent.
+- templates/reviewer-response.json for a material suggestion or question from Meta. Reply to the same handle at the next decision point, before repeating the disputed work or closing the task. Identify the issue, state your decision, its brief basis and what changes next. If deferring, say what would reopen it. Group related messages. A receipt alone is insufficient.
 
-Use the same research-memory/meta/INDEX.md under DataRoot as meta_index. Send exactly the filled JSON object as the entire message. Preserve all keys and fixed strings verbatim. Fill only placeholders. No wrappers, translation, summaries, review agenda or extra instructions. Assign targeted audits to another contributor. Supply verbatim relevant user text or exact references, accessible paths and actual run values. Exclude secrets and unrelated history. Use string arrays for user_decisions and references (artifact paths, experiment IDs or evidence URIs), [] when empty. Use null for absent local_run_id, work_dir or output_dir. Verify before sending. If delegation, templates, required inputs or access are unavailable, keep pending references and report the limitation. Never improvise.
+Use the same research-memory/meta/INDEX.md under DataRoot as meta_index. Send exactly the filled JSON object as the entire message. Preserve all keys and fixed strings verbatim. Fill only placeholders. No wrappers, translation of fixed text, review agenda or extra instructions. Keep response fields concise and free of private reasoning. Assign targeted audits to another contributor. Supply verbatim relevant user text or exact references, accessible paths and actual run values. Exclude secrets and unrelated history. Use string arrays for user_decisions and references (artifact paths, experiment IDs or evidence URIs), [] when empty. Use null for absent local_run_id, work_dir or output_dir. Verify before sending. If delegation, templates, required inputs or access are unavailable, keep pending references and report the limitation. Never improvise.
 
-Continue without waiting. Meta controls its own investigations, trace.md, reviewer.md and interventions. Evaluate advice independently.
+Receive criticism in good faith. Test the strongest objection against the user's aim and the evidence. Correct valid mistakes in the work itself. If you disagree, identify the evidence behind your decision and what could change it. A reply alone never resolves a concern.
+
+On an explicit VETO directly from the bound Meta, immediately pause the entire current research objective under Charter §§1.3–1.4, before replying. Notify delegates, suspend research jobs safely and disclose any unconfirmed stops. Keep the pause across runs until Meta withdraws it or the user explicitly resumes the work.
+
+Keep consequential decisions, pending issues and any veto in context.md across runs. Link actual outcomes in the next relevant update. Keep Parent judgments out of user_decisions. Leave Meta free to investigate independently. No consensus is required.
 
 ## Self-improvement
 

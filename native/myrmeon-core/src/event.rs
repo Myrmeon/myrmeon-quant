@@ -981,6 +981,8 @@ pub enum DomainEventType {
     RecoveryObserved,
     CapitalManagementInstalled,
     RiskProtectionChanged,
+    PersonalMarketRegistered,
+    PersonalRequestChanged,
     IntervalPairRegistered,
 }
 
@@ -1002,6 +1004,8 @@ impl DomainEventType {
             DomainEventType::StopEffective => "STOP_EFFECTIVE",
             DomainEventType::NoOrderRecorded => "NO_ORDER_RECORDED",
             DomainEventType::RecoveryObserved => "RECOVERY_OBSERVED",
+            DomainEventType::PersonalMarketRegistered => "PERSONAL_MARKET_REGISTERED",
+            DomainEventType::PersonalRequestChanged => "PERSONAL_REQUEST_CHANGED",
             DomainEventType::IntervalPairRegistered => "INTERVAL_PAIR_REGISTERED",
             DomainEventType::RiskProtectionChanged => "RISK_PROTECTION_CHANGED",
             DomainEventType::CapitalManagementInstalled => "CAPITAL_MANAGEMENT_INSTALLED",
@@ -1025,6 +1029,8 @@ impl DomainEventType {
             "STOP_EFFECTIVE" => DomainEventType::StopEffective,
             "NO_ORDER_RECORDED" => DomainEventType::NoOrderRecorded,
             "RECOVERY_OBSERVED" => DomainEventType::RecoveryObserved,
+            "PERSONAL_MARKET_REGISTERED" => DomainEventType::PersonalMarketRegistered,
+            "PERSONAL_REQUEST_CHANGED" => DomainEventType::PersonalRequestChanged,
             "INTERVAL_PAIR_REGISTERED" => DomainEventType::IntervalPairRegistered,
             "RISK_PROTECTION_CHANGED" => DomainEventType::RiskProtectionChanged,
             "CAPITAL_MANAGEMENT_INSTALLED" => DomainEventType::CapitalManagementInstalled,

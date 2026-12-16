@@ -37,11 +37,15 @@ impl CancelIntent {
         deadline: i64,
         revision: u64,
     ) -> Result<Self> {
-        let attempt = attempt_id(
-            &proposal.decision_key.as_string(),
-            order.id,
-            proposal.auth_generation,
-        );
+        Self::prepare_bound(config, order, deadline, revision, &proposal.decision_key.as_string(),
+            proposal.payload_digest(), proposal.auth_generation)
+    }
+
+    pub(crate) fn prepare_bound(
+        config: &EconomicCoreConfig, order: &OrderEntry, deadline: i64, revision: u64,
+        key: &str, digest: Digest, generation: u64,
+    ) -> Result<Self> {
+        let attempt = attempt_id(key, order.id, generation);
         let target = ApprovedOrderRef {
             buy_budget: order.buy_budget,
             native_order: order.native_order.clone(),
@@ -51,14 +55,14 @@ impl CancelIntent {
             domain: config.descriptor.risk_domain.clone(),
             logical_order_id: order.id,
             client_order_id: order.client_order_id.clone(),
-            logical_payload_digest: proposal.payload_digest(),
+            logical_payload_digest: digest,
             economic_revision: revision,
             deadline_mono_ns: if order.native_order.is_some() {
                 deadline
             } else {
                 order.deadline_mono_ns.min(deadline)
             },
-            auth_generation: proposal.auth_generation,
+            auth_generation: generation,
             risk_contract_version: config.risk_contract_version.clone(),
             strategy_instance: order.strategy.clone(),
             venue: order.venue.clone(),

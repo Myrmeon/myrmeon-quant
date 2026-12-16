@@ -1,0 +1,802 @@
+//! Personal requests share the Core economic checks and OMS, without a strategy decision.
+//! The authenticated account writer must commit the outbox before publishing
+//! a result. Confirmation is a terms binding, never proof of authority.
+use super::*;
+use crate::fixed::{Price, Qty};
+
+#[derive(Debug, Clone)]
+pub(super) struct Record {
+    pub(super) request: Json,
+    pub(super) digest: Digest,
+    pub(super) approved: Option<ApprovedOrderRef>,
+    rejection: Option<Json>,
+    state: &'static str,
+    at: i64,
+    deadline: i64,
+    seq: u64,
+}
+
+fn invalid() -> EconError {
+    EconError::InvalidInput("invalid personal request or transition".into())
+}
+
+impl Record {
+    pub(super) fn max_order(&self) -> Result<Option<Cash>> {
+        self.request
+            .get("order")
+            .ok_or_else(invalid)?
+            .config_str("max_order")?
+            .map(Cash::parse)
+            .transpose()
+    }
+    fn row(&self) -> Json {
+        let mut row = Json::object();
+        if let Some(r) = &self.approved {
+            row = row.set("approved", r.to_json())
+        }
+        if let Some(r) = &self.rejection {
+            row = row.set("rejection", r.clone())
+        }
+        row.set("terms", self.request.clone())
+            .set("terms_sha256", Json::str(self.digest.hex()))
+            .set("request", Json::str(self.state))
+            .set("at_ns", Json::int(self.at))
+            .set("sequence", Json::int(self.seq as i64))
+    }
+
+    fn status(&self) -> Json {
+        let reason = match self.state {
+            "WAITING" => "AWAITING_ACCOUNT_SYNC",
+            "EXPIRED" => "EXPIRED_BEFORE_DISPATCH",
+            _ => "WITHDRAWN_BEFORE_DISPATCH",
+        };
+        let row = Json::object()
+            .set(
+                "request_id",
+                self.request.get("request_id").unwrap().clone(),
+            )
+            .set("request", Json::str(self.state))
+            .set("strategy_decision", Json::Null)
+            .set("admission", Json::Null)
+            .set("order", Json::Null)
+            .set("order_id", Json::Null)
+            .set(
+                "write",
+                Json::str(if self.state == "WAITING" {
+                    "NOT_STARTED"
+                } else {
+                    "PROVEN_NOT_SENT"
+                }),
+            )
+            .set("liability", Json::str("NONE"))
+            .set("reason", Json::str(reason))
+            // Domain sequence is not a Journal acknowledgement.
+            .set("journal_sequence", Json::Null);
+        if let Some(rej) = &self.rejection {
+            return row
+                .set("admission", Json::str("REJECTED"))
+                .set("reason", rej.get("code").unwrap().clone())
+                .set("detail", rej.get("detail").unwrap().clone());
+        }
+        row
+    }
+}
+
+impl EconomicCore {
+    fn personal_deadline(&self, r: &Json) -> Result<i64> {
+        r.config_fields(
+            "request",
+            &[
+                "schema",
+                "request_id",
+                "account_scope",
+                "book",
+                "origin",
+                "authorization_generation",
+                "policy_version",
+                "deadline_ns",
+                "wait_policy",
+                "order",
+            ],
+        )?;
+        let id = r.str_field("request_id")?;
+        let d = &self.config.descriptor;
+        let deadline = r
+            .str_field("deadline_ns")?
+            .parse::<i64>()
+            .map_err(|_| invalid())?;
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+            || r.str_field("schema")? != "myrmeon-order-request/1"
+            || r.str_field("origin")? != "PERSONAL"
+            || r.str_field("book")? != "personal"
+            || r.str_field("account_scope")? != d.account.as_str()
+            || r.int_field("authorization_generation")? <= 0
+            || r.int_field("policy_version")? <= 0
+            || r.str_field("wait_policy")? != "UNTIL_DEADLINE"
+            || deadline <= 0
+            || deadline.to_string() != r.str_field("deadline_ns")?
+        {
+            return Err(invalid());
+        }
+        let o = r.get("order").ok_or_else(invalid)?;
+        o.config_fields(
+            "order",
+            &[
+                "venue",
+                "product",
+                "instrument",
+                "side",
+                "order_type",
+                "quantity_kind",
+                "quantity",
+                "price",
+                "fee_upper_bps",
+                "time_in_force",
+                "max_order",
+                "reduce_only",
+                "market_spec",
+            ],
+        )?;
+        if o.str_field("venue")? != d.venue.as_str()
+            || o.str_field("product")? != d.product.as_str()
+            || !(0..=10000).contains(&o.int_field("fee_upper_bps")?)
+        {
+            return Err(invalid());
+        }
+        o.config_object("market_spec")?;
+        Self::personal_action(o, None)?;
+        Ok(deadline)
+    }
+
+    fn decode_personal(&self, row: &Json) -> Result<Record> {
+        let request = row.get("terms").ok_or_else(invalid)?;
+        let deadline = self.personal_deadline(request)?;
+        let at = row.int_field("at_ns")?;
+        let state = match row.str_field("request")? {
+            "ADMITTED" if at < deadline => "ADMITTED",
+            "REJECTED" if at < deadline => "REJECTED",
+            "WAITING" if at < deadline => "WAITING",
+            "WITHDRAWN" if at < deadline => "WITHDRAWN",
+            "EXPIRED" if at >= deadline => "EXPIRED",
+            _ => return Err(invalid()),
+        };
+        let rec = Record {
+            request: request.clone(),
+            approved: row
+                .get("approved")
+                .map(ApprovedOrderRef::from_json)
+                .transpose()?,
+            rejection: row.get("rejection").cloned(),
+            digest: Digest::of_json(request),
+            state,
+            at,
+            deadline,
+            seq: row.uint_field("sequence")?,
+        };
+        if rec.approved.is_some() != (state == "ADMITTED")
+            || rec.rejection.is_some() != (state == "REJECTED")
+        {
+            return Err(invalid());
+        }
+        if let Some(rej) = &rec.rejection {
+            rej.str_field("code")?;
+            rej.str_field("detail")?;
+        }
+        if let Some(r) = &rec.approved {
+            let action =
+                Self::personal_action(request.get("order").ok_or_else(invalid)?, Some(r.price))?;
+            let Action::PlaceNative {
+                venue,
+                instrument,
+                product,
+                side,
+                price,
+                qty,
+                native_order,
+                total_pusd,
+                reduce_only,
+            } = action
+            else {
+                return Err(invalid());
+            };
+            if venue != r.venue
+                || instrument != r.instrument
+                || product != r.product
+                || side != r.side
+                || price != r.price
+                || qty != r.qty
+                || Some(&native_order) != r.native_order.as_ref()
+                || reduce_only != r.perp_options.reduce_only
+                || total_pusd != r.buy_budget.map(|b| b.total)
+            {
+                return Err(invalid());
+            }
+            if self.personal_order_id(&rec) != r.logical_order_id
+                || rec.digest != r.logical_payload_digest
+                || r.auth_generation != request.uint_field::<u64>("authorization_generation")?
+                || r.domain != self.config.descriptor.risk_domain
+                || r.mode != self.config.descriptor.mode
+                || self
+                    .personal_book
+                    .as_ref()
+                    .is_some_and(|owner| owner != &r.strategy_instance)
+            {
+                return Err(invalid());
+            }
+        }
+        if at < 0 || rec.seq == 0 || rec.row() != *row {
+            return Err(invalid());
+        }
+        Ok(rec)
+    }
+
+    pub(super) fn personal_requests_json(&self) -> Json {
+        Json::array(self.personal_requests.values().map(Record::row).collect())
+    }
+
+    pub(super) fn restore_personal_requests(&mut self, rows: &Json) -> Result<()> {
+        let mut sequences = std::collections::BTreeSet::new();
+        for row in rows.as_array().ok_or_else(invalid)? {
+            let rec = self.decode_personal(row)?;
+            let id = rec.request.str_field("request_id")?.to_owned();
+            if let Some(r) = &rec.approved {
+                self.personal_book = Some(r.strategy_instance.clone());
+            }
+            if rec.seq > self.seq
+                || !sequences.insert(rec.seq)
+                || rec.request.uint_field::<u64>("authorization_generation")? > self.auth_generation
+                || self.personal_requests.insert(id, rec).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn replay_personal_request(&mut self, event: &DomainEvent) -> Result<()> {
+        let rec = self.decode_personal(&event.payload)?;
+        let id = rec.request.str_field("request_id")?.to_owned();
+        if event.strategy_instance.is_some()
+            || event.order_ref.is_some()
+            || event.attempt_ref.is_some()
+            || event.fill_ref.is_some()
+            || event.logical_time.timeline_id != self.timeline
+            || event.logical_time.ticks_ns != rec.at
+            || event.sequence != rec.seq
+        {
+            return Err(invalid());
+        }
+        match self.personal_requests.get(&id) {
+            None if matches!(rec.state, "WAITING" | "EXPIRED")
+                && !self.stopped
+                && rec.request.uint_field::<u64>("authorization_generation")?
+                    == self.auth_generation => {}
+            Some(old)
+                if old.state == "WAITING"
+                    && rec.state != "WAITING"
+                    && old.digest == rec.digest
+                    && old.at <= rec.at => {}
+            _ => return Err(invalid()),
+        }
+        if let Some(r) = &rec.approved {
+            if self.stopped
+                || r.auth_generation != self.auth_generation
+                || r.economic_revision != self.financial_revision + 1
+                || r.client_order_id
+                    != ClientOrderId::new(&self.config.client_namespace, self.next_client_ordinal)?
+            {
+                return Err(invalid());
+            }
+            self.reserve_for_order_ref(r)?;
+            self.pending_installs.insert(r.logical_order_id);
+            self.replay_order_behavior(r, None)?;
+            self.personal_book = Some(r.strategy_instance.clone());
+            self.financial_revision += 1;
+            self.next_client_ordinal += 1;
+        }
+        self.personal_requests.insert(id, rec);
+        Ok(())
+    }
+
+    fn record_personal(
+        &mut self,
+        rec: Record,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Json> {
+        if logical.timeline_id != self.timeline || rec.at < 0 || rec.seq > i64::MAX as u64 {
+            return Err(invalid());
+        }
+        let status = rec.status();
+        let id = rec.request.str_field("request_id")?.to_owned();
+        self.next_sequence();
+        let event = self.issue_event(
+            DomainEventType::PersonalRequestChanged,
+            rec.row(),
+            None,
+            None,
+            None,
+            None,
+            logical,
+            mono,
+        );
+        self.personal_requests.insert(id, rec);
+        self.emit(event);
+        Ok(status)
+    }
+
+    pub fn personal_request(&self, id: &str) -> Option<Json> {
+        let rec = self.personal_requests.get(id)?;
+        let mut row = rec.status();
+        if let Some(r) = &rec.approved {
+            let order = self.order(&r.logical_order_id);
+            let (state, write, liability, reason) = match order {
+                None => (
+                    "UNKNOWN",
+                    "POSSIBLY_SENT",
+                    "RESERVED",
+                    Json::str("RECONCILIATION_PENDING"),
+                ),
+                Some(o) => {
+                    let write = match o.state {
+                        OrderState::ProvenNotSent => "PROVEN_NOT_SENT",
+                        OrderState::Installed if !o.writer_started => "NOT_STARTED",
+                        OrderState::Sent | OrderState::Unknown | OrderState::Installed => {
+                            "POSSIBLY_SENT"
+                        }
+                        _ => "CONFIRMED",
+                    };
+                    let liability = if !self.order_obligation_open(o) {
+                        "NONE"
+                    } else if o.state.is_terminal() {
+                        "SETTLEMENT_PENDING"
+                    } else if o.filled_qty.is_positive() {
+                        "PARTIAL_AND_RESERVED"
+                    } else {
+                        "RESERVED"
+                    };
+                    (
+                        o.state.as_str(),
+                        write,
+                        liability,
+                        if o.state == OrderState::Unknown {
+                            Json::str("RECONCILIATION_PENDING")
+                        } else {
+                            Json::Null
+                        },
+                    )
+                }
+            };
+            row = row
+                .set("admission", Json::str("ACCEPTED"))
+                .set("order", Json::str(state))
+                .set("order_id", Json::str(r.logical_order_id.hex()))
+                .set("write", Json::str(write))
+                .set("liability", Json::str(liability))
+                .set("reason", reason);
+        }
+        Some(row)
+    }
+
+    /// Absolute deadline on this Core's logical timeline. Duplicates only query.
+    pub fn submit_personal_request(
+        &mut self,
+        request: &Json,
+        confirmation: &Json,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Json> {
+        let deadline = self.personal_deadline(request)?;
+        let id = request.str_field("request_id")?;
+        let digest = Digest::of_json(request);
+        confirmation.config_fields("confirmation", &["request_id", "terms_sha256"])?;
+        if confirmation.str_field("request_id")? != id
+            || confirmation.str_field("terms_sha256")? != digest.hex()
+        {
+            return Err(invalid());
+        }
+        if let Some(old) = self.personal_requests.get(id) {
+            if old.digest != digest {
+                return Err(EconError::DuplicateConflict { key: id.into() });
+            }
+            return Ok(self.personal_request(id).unwrap());
+        }
+        let generation = request.uint_field("authorization_generation")?;
+        if generation != self.auth_generation {
+            return Err(EconError::StaleGeneration {
+                expected: self.auth_generation,
+                observed: generation,
+            });
+        }
+        if self.stopped {
+            return Err(EconError::Conflict {
+                what: "personal request intake stopped",
+            });
+        }
+        let at = logical.ticks_ns;
+        let rec = Record {
+            request: request.clone(),
+            digest,
+            approved: None,
+            rejection: None,
+            deadline,
+            at,
+            seq: self.seq.checked_add(1).ok_or_else(invalid)?,
+            state: if at >= deadline { "EXPIRED" } else { "WAITING" },
+        };
+        self.record_personal(rec, logical, mono)
+    }
+
+    fn close_personal(
+        &mut self,
+        id: &str,
+        withdraw: bool,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Json> {
+        let mut rec = self
+            .personal_requests
+            .get(id)
+            .ok_or(EconError::NotFound {
+                what: "personal request",
+            })?
+            .clone();
+        if rec.state != "WAITING" {
+            return Ok(self.personal_request(id).unwrap());
+        }
+        if logical.ticks_ns < rec.at {
+            return Err(invalid());
+        }
+        rec.at = logical.ticks_ns;
+        if rec.at >= rec.deadline {
+            rec.state = "EXPIRED"
+        } else if withdraw {
+            rec.state = "WITHDRAWN"
+        } else {
+            return Ok(self.personal_request(id).unwrap());
+        }
+        rec.seq = self.seq.checked_add(1).ok_or_else(invalid)?;
+        self.record_personal(rec, logical, mono)
+    }
+
+    pub fn withdraw_personal_request(
+        &mut self,
+        id: &str,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Json> {
+        self.close_personal(id, true, logical, mono)
+    }
+
+    pub fn expire_personal_request(
+        &mut self,
+        id: &str,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Json> {
+        self.close_personal(id, false, logical, mono)
+    }
+}
+impl EconomicCore {
+    pub fn validate_personal_terms(&self, r: &Json) -> Result<i64> {
+        self.personal_deadline(r)
+    }
+    pub fn personal_terms(&self, id: &str) -> Option<&Json> {
+        Some(&self.personal_requests.get(id)?.request)
+    }
+    pub fn personal_sequence(&self, id: &str) -> Option<u64> {
+        Some(self.personal_requests.get(id)?.seq)
+    }
+    pub fn personal_order_sequence(&self, id: &str) -> Option<u64> {
+        self.personal_order_ref(id)?;
+        self.personal_sequence(id)?.checked_add(1)
+    }
+    pub fn personal_order_ref(&self, id: &str) -> Option<&ApprovedOrderRef> {
+        self.personal_requests.get(id)?.approved.as_ref()
+    }
+    pub fn personal_waiting(&self) -> Vec<String> {
+        self.personal_requests
+            .iter()
+            .filter(|(_, r)| r.state == "WAITING")
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn personal_action(o: &Json, reference: Option<Price>) -> Result<Action> {
+        let venue = VenueId::new(o.str_field("venue")?)?;
+        let product = Product::parse(o.str_field("product")?)?;
+        let instrument = InstrumentId::new(o.str_field("instrument")?)?;
+        let side = Side::parse(o.str_field("side")?)?;
+        let quantity = Qty::parse(o.str_field("quantity")?)?;
+        let kind = o.str_field("order_type")?;
+        let unit = o.str_field("quantity_kind")?;
+        let reduce_only = o.config_bool("reduce_only")?.unwrap_or(false);
+        let price = o.config_str("price")?.map(Price::parse).transpose()?;
+        let cap = o.config_str("max_order")?.map(Cash::parse).transpose()?;
+        if !quantity.is_positive()
+            || quantity.to_canonical() != o.str_field("quantity")?
+            || price.is_some_and(|p| {
+                !p.is_positive()
+                    || Some(p.to_canonical().as_str()) != o.get("price").and_then(Json::as_str)
+            })
+            || cap.is_some_and(|p| !p.is_positive())
+            || product != Product::Perpetual && o.get("reduce_only").is_some()
+        {
+            return Err(invalid());
+        }
+        let mut terms = crate::native_order::NativeOrder {
+            order_type: kind.into(),
+            time_in_force: o.config_str("time_in_force")?.map(str::to_owned),
+            ..Default::default()
+        };
+        let budget = match (venue.as_str(), product) {
+            ("polymarket", Product::PredictionClaim) => {
+                let budget = side == Side::Buy && matches!(kind, "FAK" | "FOK");
+                if !matches!(kind, "GTC" | "FAK" | "FOK")
+                    || price.ok_or_else(invalid)?.raw() >= 100_000_000
+                    || unit != if budget { "TOTAL_PUSD" } else { "SHARES" }
+                {
+                    return Err(invalid());
+                }
+                budget
+            }
+            ("binance", Product::Spot | Product::Perpetual) => {
+                if unit != "BASE"
+                    || !matches!(kind, "LIMIT" | "MARKET")
+                    || (kind == "LIMIT") != price.is_some()
+                    || (kind == "LIMIT") != terms.time_in_force.is_some()
+                    || (kind == "MARKET" && cap.is_none())
+                {
+                    return Err(invalid());
+                }
+                if product == Product::Spot && side == Side::Buy && kind == "MARKET" {
+                    terms.quote_notional_limit = cap;
+                }
+                false
+            }
+            _ => return Err(invalid()),
+        };
+        terms.validate(&venue, product, side, budget, reduce_only)?;
+        Ok(Action::PlaceNative {
+            venue,
+            instrument,
+            product,
+            side,
+            price: price.or(reference).unwrap_or(Price::ZERO),
+            qty: if budget { Qty::ZERO } else { quantity },
+            total_pusd: budget.then_some(Cash::from(quantity)),
+            reduce_only,
+            native_order: terms,
+        })
+    }
+
+    pub(super) fn personal_order_id(&self, rec: &Record) -> LogicalOrderId {
+        LogicalOrderId(Digest::of_json(
+            &Json::object()
+                .set("schema", Json::str("personal-order/1"))
+                .set(
+                    "domain",
+                    Json::str(self.config.descriptor.risk_domain.as_str()),
+                )
+                .set("digest", Json::str(rec.digest.hex())),
+        ))
+    }
+
+    pub(super) fn verify_personal_install(
+        &self,
+        id: &str,
+        o: &OrderEntry,
+        event: &DomainEvent,
+    ) -> Result<()> {
+        let r = self.personal_order_ref(id).ok_or_else(invalid)?;
+        if !self.pending_installs.contains(&o.id)
+            || self.personal_order_sequence(id) != Some(event.sequence)
+            || r.client_order_id != o.client_order_id
+            || r.native_order != o.native_order
+            || r.buy_budget != o.buy_budget
+            || r.perp_estimate != o.perp_estimate
+            || r.side != o.side
+            || r.instrument != o.instrument
+            || r.price != o.price
+            || Cash::from(r.qty) != o.qty
+            || r.reserved_cash != o.reserved_cash
+            || Cash::from(r.reserved_qty) != o.reserved_qty
+            || r.reserved_fee != o.reserved_fee
+            || r.perp_options.reduce_only != o.reduce_only
+            || r.perp_options.close_only != o.close_only
+            || r.deadline_mono_ns != o.deadline_mono_ns
+            || r.auth_generation != o.auth_generation
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn accept_personal(
+        &mut self,
+        old: &Record,
+        r: &ApprovedOrderRef,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) {
+        let mut rec = old.clone();
+        rec.state = "ADMITTED";
+        rec.at = logical.ticks_ns;
+        rec.seq = self.seq;
+        rec.approved = Some(r.clone());
+        self.personal_book = Some(r.strategy_instance.clone());
+        let event = self.issue_event(
+            DomainEventType::PersonalRequestChanged,
+            rec.row(),
+            None,
+            None,
+            None,
+            None,
+            logical,
+            mono,
+        );
+        self.personal_requests
+            .insert(rec.request.str_field("request_id").unwrap().to_owned(), rec);
+        self.emit(event);
+    }
+
+    pub(super) fn reject_personal(
+        &mut self,
+        old: &Record,
+        code: &str,
+        detail: &str,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) {
+        let mut rec = old.clone();
+        rec.state = "REJECTED";
+        rec.at = logical.ticks_ns;
+        rec.seq = self.next_sequence();
+        rec.rejection = Some(
+            Json::object()
+                .set("code", Json::str(code))
+                .set("detail", Json::str(detail)),
+        );
+        let event = self.issue_event(
+            DomainEventType::PersonalRequestChanged,
+            rec.row(),
+            None,
+            None,
+            None,
+            None,
+            logical,
+            mono,
+        );
+        self.personal_requests
+            .insert(rec.request.str_field("request_id").unwrap().to_owned(), rec);
+        self.emit(event);
+    }
+
+    pub fn reject_personal_request(
+        &mut self,
+        id: &str,
+        reason: &str,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Json> {
+        if reason.is_empty()
+            || reason.len() > 96
+            || !reason
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        {
+            return Err(invalid());
+        }
+        let status = self.expire_personal_request(id, logical, mono)?;
+        let rec = self.personal_requests.get(id).unwrap().clone();
+        if rec.state != "WAITING" {
+            return Ok(status);
+        }
+        if logical.timeline_id != self.timeline {
+            return Err(invalid());
+        }
+        self.reject_personal(&rec, reason, reason, logical, mono);
+        Ok(self.personal_request(id).unwrap())
+    }
+
+    /// Only the authenticated single writer supplies the account's funded
+    /// personal allocation and a validated, fresh market reference. A returned
+    /// reference is new dispatch eligibility, conditional on a durable batch ACK.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_personal_request(
+        &mut self,
+        id: &str,
+        book: &StrategyId,
+        policy_version: u64,
+        reference: Price,
+        books: &std::collections::BTreeMap<InstrumentId, crate::event::MarketCut>,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Option<ApprovedOrderRef>> {
+        if logical.timeline_id != self.timeline {
+            return Err(invalid());
+        }
+        self.expire_personal_request(id, logical, mono)?;
+        let rec = self.personal_requests.get(id).unwrap().clone();
+        if rec.state != "WAITING" {
+            return Ok(None);
+        }
+        let o = rec.request.get("order").ok_or_else(invalid)?;
+        let action = Self::personal_action(o, Some(reference))?;
+        let instrument = InstrumentId::new(o.str_field("instrument")?)?;
+        let fee = match self.personal_markets.get(&instrument) {
+            Some(m) => m.int_field("fee_upper_bps")?,
+            None => self.config.fee_bps.0,
+        };
+        let reason = if self.stopped {
+            Some("STOP_EFFECTIVE")
+        } else if rec.request.uint_field::<u64>("authorization_generation")? != self.auth_generation
+        {
+            Some("STALE_AUTH_GENERATION")
+        } else if policy_version != rec.request.uint_field::<u64>("policy_version")? {
+            Some("POLICY_VERSION_CHANGED")
+        } else if !reference.is_positive() {
+            Some("MARKET_REFERENCE_REQUIRED")
+        } else if self
+            .personal_book
+            .as_ref()
+            .is_some_and(|owner| owner != book)
+            || self.ledger.strategy(book).is_none()
+            || self.capital.allocation_for_strategy(book).is_some()
+            || self.capital.contract(book).is_some()
+            || self.strategy_identity_conflicted(book)
+            || (self.personal_book.is_none()
+                && self
+                    .decisions
+                    .values()
+                    .any(|d| d.strategy.as_ref() == Some(book)))
+        {
+            Some("PERSONAL_BOOK_UNAVAILABLE")
+        } else if fee > o.int_field("fee_upper_bps")? {
+            let detail = format!(
+                "fee_upper_bps limit={} observed={}",
+                o.int_field("fee_upper_bps")?,
+                fee
+            );
+            self.reject_personal(&rec, "FEE_LIMIT", &detail, logical, mono);
+            return Ok(None);
+        } else {
+            None
+        };
+        if let Some(code) = reason {
+            self.reject_personal(&rec, code, code, logical, mono);
+            return Ok(None);
+        }
+        // A slow durable ACK cannot extend the lifetime of the reviewed book.
+        let expires = books.get(&instrument).map_or(rec.deadline, |book| {
+            rec.deadline.min(book.cut_ref.original_deadline_ns)
+        });
+        let remaining = expires.saturating_sub(logical.ticks_ns).min(self.config.order_deadline_ns);
+        if remaining <= 0 {
+            return Err(invalid());
+        }
+        let deadline = mono.ticks_ns.checked_add(remaining).ok_or_else(invalid)?;
+        let result = self.admit_economic(
+            None,
+            Some(&rec),
+            book,
+            &[action],
+            self.auth_generation,
+            None,
+            logical,
+            mono,
+            |_| Some(reference),
+            &[],
+            Some(deadline),
+            books,
+        )?;
+        match result {
+            EconomicAdmission::Personal(order) => Ok(order),
+            EconomicAdmission::Strategy(_) => unreachable!("personal origin"),
+        }
+    }
+}

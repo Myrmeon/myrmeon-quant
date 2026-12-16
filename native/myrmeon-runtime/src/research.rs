@@ -12,6 +12,11 @@ use myrmeon_core::{
     time::TimelineId,
 };
 use std::io::Read;
+#[path = "research_exit_schedule.rs"]
+mod exit_schedule;
+pub use exit_schedule::PaperStream;
+#[path = "research_exit_group.rs"]
+mod exit_group;
 fn required<'a>(doc: &'a Json, key: &str) -> Result<&'a Json> {
     doc.get(key)
         .ok_or_else(|| EconError::InvalidInput(format!("missing {key}")))
@@ -46,7 +51,7 @@ fn compose(doc: &Json) -> Result<Json> {
     if program
         .rules
         .iter()
-        .any(|r| matches!(r.action, RuleAction::BuyIoc { .. } | RuleAction::SellAllIoc { .. } | RuleAction::TargetPosition { .. } | RuleAction::BuyFakBudget { .. }))
+        .any(|r| matches!(r.action, RuleAction::BuyIoc { .. } | RuleAction::SellAllIoc { .. } | RuleAction::Protect{..} | RuleAction::TargetPosition { .. } | RuleAction::BuyFakBudget { .. }))
     {
         caps.push(
             match product {Product::Spot=>"SPOT_IOC",Product::Perpetual=>"PERP_IOC",Product::PredictionClaim=>"PREDICTION_IOC"}
@@ -58,12 +63,23 @@ fn compose(doc: &Json) -> Result<Json> {
     }
     let native_orders = program.rules.iter().any(|r| matches!(r.action, RuleAction::PlaceNative { .. }));
     let project = doc.config_bool("prediction_immediate_replay")?.unwrap_or(false);
+    let pinned_ioc = doc.config_bool("native_ioc")?.unwrap_or(false);
+    if pinned_ioc && (project || !program.supports_native_ioc(scope.str_field("venue")?,product)) {
+        return Err(EconError::Unsupported("native_ioc requires a supported IOC program and exact venue. Use a budget for prediction buys"));
+    }
+    let python_worker = doc.config_bool("python_worker")?.unwrap_or(false);
+    let rust_worker = doc.config_bool("rust_worker")?.unwrap_or(false);
+    let pinned = program.requires_external_strategy() && (pinned_ioc || native_orders && !project);
+    let external_rust = program.custom().is_some_and(|spec| spec.rust_process);
+    if python_worker != (pinned && !external_rust) || rust_worker != (pinned && external_rust) {
+        return Err(EconError::Unsupported("pinned external program requires matching python_worker or rust_worker opt-in"));
+    }
     if project {
         if !native_orders || product != Product::PredictionClaim || scope.str_field("venue")? != "polymarket" {
             return Err(EconError::Unsupported("prediction immediate replay requires Polymarket native actions"));
         }
         caps.push(myrmeon_core::native_order::NativeOrder::PREDICTION_REPLAY.into());
-    } else if native_orders {
+    } else if native_orders || pinned_ioc {
         caps.push(myrmeon_core::native_order::NativeOrder::CAPABILITY.into());
     }
     let registry = builtins::registry()?;
@@ -92,13 +108,22 @@ fn compose(doc: &Json) -> Result<Json> {
         }
         manifest.mode_compat = vec!["BACKTEST".into()];
         manifest.native_program_digest = Some(program.digest());
-    } else if native_orders {
+    } else if native_orders || pinned_ioc {
         if manifest.order_deadline_ns.is_none() || !(manifest.mode_compat.iter().any(|mode| mode == "LIVE_CONTROLLED")
             || manifest.allow_managed_ordered_candle(&registry)) {
             return Err(EconError::Unsupported("native order composition needs an explicit dispatch deadline and live-capable components"));
         }
         manifest.mode_compat = vec!["LIVE_CONTROLLED".into(), "LIVE".into()];
         manifest.native_program_digest = Some(program.digest());
+    }
+    if program.requires_external_strategy() && !pinned {
+        if !manifest.mode_compat.iter().any(|mode|mode=="BACKTEST") {
+            return Err(EconError::Unsupported("Python callback needs Backtest-compatible components"));
+        }
+        let paper = !project && manifest.order_deadline_ns.is_some()
+            && manifest.mode_compat.iter().any(|mode| mode == "PAPER");
+        manifest.mode_compat=vec!["BACKTEST".into()];
+        if paper { manifest.mode_compat.push("PAPER".into()); }
     }
     let request = Json::object()
         .set("schema", Json::str("myrmeon-manifest-validation-request/1"))
@@ -188,6 +213,9 @@ pub fn run() -> Result<Json> {
     let doc = Json::parse(&input)?;
     match doc.str_field("action")? {
         "compose" => compose(&doc),
+        "exit_schedule" => exit_schedule::evaluate(&doc),
+        "exit_group" => exit_group::evaluate(&doc),
+        "rust_functions" => Ok(myrmeon_core::strategy::rust_extension::catalog()),
         "history" => history(&doc),
         #[cfg(feature = "interval")]
         "interval" => crate::backtest::interval::run(&doc),

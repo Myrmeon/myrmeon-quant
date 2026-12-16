@@ -1,0 +1,553 @@
+"""Desktop-owned contract handoff. Optional sealed profiles retain their OS checks."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+import sys
+from hashlib import sha256
+from uuid import uuid4
+
+LOCK = threading.Lock()
+SID = re.compile(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+")
+IDENTITY = re.compile(r"[0-9a-f]{32}")
+
+
+def normalize_contract(value):
+    from myrmeon_proposals import normalize_contract as normalize
+    return normalize(value)
+
+
+def windows_security(paths):
+    if os.name != "nt":
+        raise ValueError("Operator isolation requires a separate Windows identity")
+    # Only inspect paths supplied by our installed profile, never renderer paths.
+    script = r'''$ErrorActionPreference='Stop'
+    $paths = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    $rows = foreach ($p in $paths) {
+      $item=Get-Item -LiteralPath $p -Force
+      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Reparse point'}
+      $acl=$item.GetAccessControl()
+      @{path=$p;owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value;
+        rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+          ForEach-Object {@{sid=$_.IdentityReference.Value;allow=($_.AccessControlType -eq 'Allow');rights=[long]$_.FileSystemRights}})}
+    }
+    @{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;paths=@($rows)} | ConvertTo-Json -Depth 6 -Compress'''
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    proc = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                          input=json.dumps([str(p) for p in paths]), capture_output=True,
+                          text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if proc.returncode:
+        raise ValueError("Cannot verify operator identity and private filesystem permissions")
+    return json.loads(proc.stdout)
+
+
+def validate_security(policy, evidence):
+    operator = policy.get("operator_sid", "")
+    researcher = policy.get("research_sid", "")
+    if (policy.get("schema") != "myrmeon-operator-profile/1" or not SID.fullmatch(operator)
+            or not SID.fullmatch(researcher) or operator == researcher
+            or evidence.get("sid") != operator):
+        raise ValueError("Use the separate operator Windows account. Research identity cannot control Live")
+    if not evidence.get("paths"):
+        raise ValueError("Missing filesystem permission evidence")
+    allowed = {operator, "S-1-5-18"}
+    for row in evidence["paths"]:
+        if row["owner"] not in allowed or not row["rules"]:
+            raise ValueError("Operator files have an untrusted owner or missing ACL")
+        if any(r["allow"] and r["rights"] and r["sid"] not in allowed for r in row["rules"]):
+            raise ValueError("Operator files are accessible outside the operator identity")
+
+
+class Operator:
+    def __init__(self, root, program):
+        self.root, self.program = Path(root).resolve(), Path(program).resolve()
+
+    def check(self):
+        # A sandbox/job owner can terminate all descendants. Manual execution
+        # must be launched by the operator independently of an agent session.
+        if os.name != "nt":
+            raise ValueError("Operator isolation requires Windows")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.IsProcessInJob.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        in_job = ctypes.c_int()
+        if not kernel.IsProcessInJob(kernel.GetCurrentProcess(), None, ctypes.byref(in_job)) or in_job.value:
+            raise ValueError("Open Myrmeon from the operator Windows desktop outside an agent process job")
+        policy_file = self.root / "operator-profile.json"
+        if self.program != self.root / "program":
+            raise ValueError("Launch the sealed program from the operator profile")
+        paths = [self.root, policy_file, self.program,
+                 self.program / "scripts/Myrmeon.py", self.program / "bin/myrmeon-control.exe",
+                 self.program / "desktop/bridge/operator_live.py"]
+        # Check the ACL before trusting policy contents or importing executable code.
+        evidence = windows_security(paths)
+        policy = json.loads(policy_file.read_text(encoding="utf-8-sig"))
+        validate_security(policy, evidence)
+        return policy
+
+    def cli(self):
+        spec = importlib.util.spec_from_file_location("myrmeon_operator_cli", self.program / "scripts/Myrmeon.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.PROGRAM = self.program
+        return module
+
+    def args(self, input_path, account, review=None, language="en"):
+        return argparse.Namespace(config_root=self.root, input=input_path, account=account,
+                                  pg_config=self.root / "pg.json", language=language, start=True,
+                                  confirm=review, window=False, manual_operator=True)
+
+    def stage_strategy(self, source, language, digest):
+        """Native desktop picker only. Never execute a project or replace a reviewed file."""
+        from hashlib import sha256
+        self.check()
+        ext = {"PYTHON": ".py", "RUST_PROCESS": ".exe"}.get(language)
+        path = Path(source)
+        if (not ext or not re.fullmatch(r"[0-9a-f]{64}", digest) or not path.is_absolute()
+                or path.suffix.lower() != ext or not path.is_file() or path.resolve() != path):
+            raise ValueError("Select the original file matching the declared strategy")
+        limit = (4 if ext == ".py" else 64) << 20
+        with path.open("rb") as f:
+            data = f.read(limit + 1)
+        if not data or len(data) > limit or sha256(data).hexdigest() != digest:
+            raise ValueError("Strategy size or SHA-256 differs from the selected contract")
+        if ext == ".exe" and not data.startswith(b"MZ"):
+            raise ValueError("Expected a compiled Windows strategy")
+        folder = self.root / "strategies"
+        folder.mkdir(exist_ok=True)
+        dest = folder / (digest + ext)
+        if dest.resolve() != dest:
+            raise ValueError("Unexpected strategy path")
+        try:
+            with dest.open("xb") as stream:
+                stream.write(data)
+        except FileExistsError:
+            if dest.stat().st_size != len(data) or dest.read_bytes() != data:
+                raise ValueError("Existing strategy differs. Review it separately")
+        return {"imported": True, "digest": digest}
+
+    def review(self, intent, account, language="en"):
+        self.check()
+        if language not in ("zh", "en"):
+            raise ValueError("Unsupported review language")
+        if not isinstance(intent, dict) or len(json.dumps(intent).encode()) > 500_000:
+            raise ValueError("Expected one contract JSON object smaller than 500 KB")
+        intent, embedded_account = normalize_contract(intent)
+        if embedded_account is not None and account is not None and embedded_account != account:
+            raise ValueError("Account differs from the pasted contract")
+        account = embedded_account if embedded_account is not None else account
+        if account is not None and (not isinstance(account, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account)):
+            raise ValueError("Invalid account identity")
+        identity = uuid4().hex
+        folder = self.root / "manual-contracts"
+        folder.mkdir(exist_ok=True)
+        path = folder / (identity + ".json")
+        cli = self.cli()
+        cli.write(path, intent)
+        # start=True pins the eventual launch in the review. No confirmation here.
+        result = cli.connect_live(self.args(path, account, language=language))
+        if result.get("status") != "REVIEW_REQUIRED":
+            raise ValueError("Existing contract requires its original recovery procedure")
+        lane = Path(result["lane"]).resolve(strict=True)
+        cli.write(folder / (identity + ".review.json"),
+                  {"review": result["review_sha256"], "account": account, "language": language,
+                   "lane": lane.relative_to(self.root).as_posix(), "strategy": result["strategy"], "book":result.get("book"),
+                   "replacement":result.get("replacement"),"personal":result.get("personal")})
+        return {"id": identity, "review_sha256": result["review_sha256"],
+                "summary": result["summary"], "account_only":result["strategy"]=="personal-account", "status": "REVIEW_REQUIRED"}
+
+    def confirm(self, identity, digest):
+        self.check()
+        if not isinstance(identity, str) or not IDENTITY.fullmatch(identity):
+            raise ValueError("Invalid contract identity")
+        folder = self.root / "manual-contracts"
+        recorded = json.loads((folder / (identity + ".review.json")).read_text(encoding="utf8"))
+        if digest != recorded["review"]:
+            raise ValueError("The reviewed contract changed")
+        receipt = folder / (identity + ".submitted.json")
+        if receipt.exists():
+            raise ValueError("Already submitted. Inspect its existing receipt. Do not send again")
+        # Persist the attempt before approval/start. Unknown outcomes are never retried.
+        cli = self.cli()
+        intent = cli.document(folder / (identity + ".json"))
+        if intent.get("kind") == "CONTINUOUS":
+            request = intent["strategy"]
+            cli.verified_python_source(self.root, request.get("request", request))
+        args = self.args(folder / (identity + ".json"), recorded["account"], digest, recorded.get("language","en"))
+        # The owner lock protects preflight. Exclusive creation precedes the first
+        # mutating command, so ambiguous replies cannot turn into automatic retries.
+        args.begin_submission = lambda: cli.write(receipt, {"state":"SUBMISSION_PENDING","review_sha256":digest})
+        try:
+            result = cli.connect_live(args)
+        except ValueError as exc:
+            if not receipt.exists():
+                raise ValueError("PREFLIGHT_NOT_SUBMITTED · " + str(exc)) from exc
+            raise
+        # Append the outcome separately so the attempt marker is immutable.
+        cli.write(folder / (identity + ".result.json"), result)
+        return {"status": result["status"], "id": identity,
+                "execution_id": result.get("execution_id"), "pid": result.get("pid")}
+
+
+    def submitted(self):
+        self.check()
+        folder = self.root / "manual-contracts"
+        rows = []
+        for marker in folder.glob("*.submitted.json"):
+            identity = marker.name.split(".")[0]
+            if not IDENTITY.fullmatch(identity):
+                continue
+            try:
+                review = json.loads((folder / (identity + ".review.json")).read_text(encoding="utf8"))
+                label = review["strategy"]
+                state = "SUBMISSION_UNKNOWN"
+                receipt = folder / (identity + ".result.json")
+                if receipt.is_file():
+                    state = json.loads(receipt.read_text(encoding="utf8"))["status"]
+            except (OSError, ValueError, KeyError):
+                label, state = "?", "RECEIPT_UNAVAILABLE"
+            rows.append(dict(id=identity, strategy=label, submitted=marker.stat().st_mtime, receipt=state))
+        return sorted(rows, key=lambda r: r["submitted"], reverse=True)
+
+    def ticket_template(self,cli,folder,identity,intent,service):
+        # Read only the pinned single-order market and limits. Never copy
+        # a command, execution ID, position, amount, side or limit price.
+        outcome = cli.document(folder / (identity + ".result.json"))
+        if intent["kind"] != "SINGLE_EXECUTION" or outcome.get("status") not in ("CONTRACT_COMMITTED","ARMED","DECIDED","PERSONAL_ORDER_RECEIVED"):
+            raise ValueError("Select a confirmed personal ticket")
+        fields = {k:str(intent[k]) for k in ("capital","max_order","max_position_notional","fee_upper_bps","tick_size","asset_id") if k in intent}
+        if "market" in intent:
+            fields.update(market=json.dumps(intent["market"],ensure_ascii=False))
+        scope = intent.get("execution",{})
+        fields.update({k:str(scope[k]) for k in ("base","quote","initial_margin_bps","maintenance_margin_bps") if k in scope})
+        fields.update(product=service["domain"]["product"])
+        return dict(id=identity, account=service["domain"]["account"], fields=fields, expires_at=intent["expires_at"])
+
+    def manage(self, params):
+        self.check()
+        identity = params.get("id")
+        if not isinstance(identity, str) or not IDENTITY.fullmatch(identity):
+            raise ValueError("Invalid operator reference")
+        action = params.get("operation")
+        if action == "HISTORY":
+            section, offset = params.get("section"), params.get("offset")
+            if (set(params) != {"id","operation","section","offset"} or section not in ("orders","decisions")
+                    or not isinstance(offset,str) or not re.fullmatch(r"[0-9]{1,9}",offset)):
+                raise ValueError("Invalid history request")
+            params = {"id":identity, "operation":action}
+        fields = {"WITHDRAW":{"revision"},"RESUME_OWNER":set(), "STOP_STRATEGY":{"revision"}, "STATUS": set(), "REDUCE_ONLY": {"revision"}, "CLOSE_AND_STOP": {"revision"},
+                  "HISTORY": set(), "TICKET_TEMPLATE": set(),
+                  "CANCEL": {"revision", "order", "order_revision"}, "EMERGENCY_STOP": set()}
+        if action not in fields:
+            raise ValueError("Unknown operator action")
+        required = fields[action]
+        if action == "EMERGENCY_STOP" and "revision" in params:
+            required = {"revision"}
+        if action == "STATUS" and "order" in params:
+            required = {"order"}
+        guarded = action == "CLOSE_AND_STOP" and params.get("group_guard") == "durable_reduction"
+        keys = required | {"id", "operation"} | ({"group_guard"} if guarded else set())
+        if set(params) != keys or any(
+                not isinstance(params[k], str) or not re.fullmatch("[0-9a-f]{64}", params[k]) for k in required):
+            raise ValueError("Invalid operator command fields")
+        folder = self.root / "manual-contracts"
+        cli = self.cli()
+        recorded = cli.document(folder / (identity + ".review.json"))
+        attempt = cli.document(folder / (identity + ".submitted.json"))
+        intent = cli.document(folder / (identity + ".json"))
+        relative = recorded.get("lane", "")
+        if not re.fullmatch(r"live/owner-[a-z0-9_-]{1,64}/[a-f0-9]{24}", relative):
+            raise ValueError("No private contract binding. Use the original owner")
+        lane = (self.root / relative).resolve(strict=True)
+        book = recorded.get("book")
+        if recorded.get("strategy")=="personal-account":
+            inspection = cli.document(lane/"live-review.json")["lane"]
+            pin = ["personal-account/1",inspection["lane_sha256"],True,intent]
+            if (not isinstance(self,PersonalOperator) or lane != self.root/relative
+                    or attempt.get("review_sha256")!=recorded["review"]
+                    or cli.personal_fingerprint(lane,pin)!=recorded["review"] or action not in ("STATUS","RESUME_OWNER")):
+                raise ValueError("Account activation record unavailable")
+            if action=="RESUME_OWNER":
+                cli.resume_owner(lane)
+            snapshot = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
+            domain = cli.document(lane/"service.json")["domain"]
+            return dict(id=identity,revision=recorded["review"],account=domain["account"],strategy="personal-account",
+                        venue=domain["venue"],instrument=domain["instrument"],orders=[],continuous=False,
+                        account_activation=snapshot.get("send_control") or "UNKNOWN")
+        if recorded.get("personal"):
+            binding = recorded["personal"]
+            terms = binding["terms"]
+            request_id = terms["request_id"]
+            pin = ["personal-order/1",terms,binding["digest"],intent]
+            if (not isinstance(self,PersonalOperator) or lane != self.root/relative
+                    or attempt.get("review_sha256") != recorded["review"]
+                    or cli.personal_fingerprint(lane,pin) != recorded["review"]
+                    or intent["execution_id"] != request_id):
+                raise ValueError("Personal request binding changed")
+            service = cli.document(lane/"service.json")
+            if action == "TICKET_TEMPLATE":
+                return self.ticket_template(cli,folder,identity,intent,service)
+            if action=="RESUME_OWNER":
+                cli.resume_owner(lane)
+                action="STATUS"
+            if action=="HISTORY":
+                status = self.manage(dict(id=identity,operation="STATUS"))
+                rows = [] if section=="decisions" or int(offset) else [
+                    dict(o,qty=o.get("quantity"),filled_qty=o.get("filled"),
+                         native_order={key:o.get(key) for key in ("time_in_force","order_type")})
+                    for o in status["orders"]]
+                return dict(id=identity,data=rows,next_offset=None)
+            if action not in ("STATUS","WITHDRAW","CANCEL"):
+                raise ValueError("Unsupported personal order action")
+            extra = {}
+            if action != "STATUS":
+                before = self.manage(dict(id=identity,operation="STATUS"))
+                if params["revision"] != before["revision"]:
+                    raise ValueError("Stale personal order snapshot")
+                if action == "WITHDRAW" and not before["personal"]["withdraw"]:
+                    raise ValueError("Request can no longer be withdrawn")
+                if action == "CANCEL":
+                    extra = {k:params[k] for k in ("order","order_revision")}
+                    if not any(o["id"]==extra["order"] and o["revision"]==extra["order_revision"]
+                               and o["cancelable"] for o in before["orders"]):
+                        raise ValueError("Stale cancellation request")
+            response = cli.personal_control(lane,action,request_id,**extra)
+            if action != "STATUS":
+                return self.manage(dict(id=identity,operation="STATUS"))
+            order = terms["order"]
+            personal = {k:response.get(k) for k in ("request_id","request","phase","state","reason","detail","order","write","liability","journal_sequence")}
+            personal["withdraw"] = any(a in ("WITHDRAW","WITHDRAW_REQUEST") for a in response.get("actions") or [])
+            rows = response.get("orders") or []
+            # Global journal progress must not invalidate an otherwise unchanged order.
+            revision = sha256(json.dumps([{k:v for k,v in personal.items() if k!="journal_sequence"},rows],sort_keys=True).encode()).hexdigest()
+            return dict(id=identity,revision=revision,account=terms["account_scope"],strategy="personal-order",
+                        instrument=order["instrument"],venue=order["venue"],product=order["product"],
+                        outcome=intent.get("outcome",""),expires_at=intent["expires_at"],personal=personal,
+                        orders=rows,orders_state=response.get("order") or response.get("request"),
+                        economic_state=response.get("liability"),continuous=False,
+                        restored=response.get("restored") is True)
+        if action == "WITHDRAW":
+            raise ValueError("Expected a personal order")
+        pinned = cli.connection_id(lane,intent,True)
+        if book:
+            pinned = cli.owner_review_id(pinned, recorded.get("replacement"))
+            pinned = sha256(json.dumps([pinned,book],sort_keys=True).encode()).hexdigest()
+        elif recorded.get("replacement"):
+            pinned = cli.owner_review_id(pinned, recorded["replacement"])
+        elif ("replacement" not in recorded and pinned != recorded["review"]
+              and isinstance(self, PersonalOperator) and lane == self.root / relative
+              and attempt.get("review_sha256") == recorded["review"]):
+            # Build 7 did not store the replacement proof in the review.
+            # Reconstruct only if the exact digest matches the original launch.
+            if cli.document(lane / "launch.json").get("review") == recorded["review"]:
+                for base in (lane.parent, self.config / "live" / lane.parent.name):
+                    for review_file in base.glob("*/live-review.json"):
+                        if review_file.resolve() != review_file:
+                            continue
+                        try:
+                            old = cli.document(review_file)["lane"]["lane_sha256"]
+                        except (KeyError, ValueError, OSError, TypeError):
+                            continue
+                        for name in ("service.json","service.before-fee-fix.json"):
+                            proof = dict(service_config=str(review_file.parent/name), previous_sha256=old)
+                            if cli.owner_review_id(pinned,proof) == recorded["review"]:
+                                pinned = recorded["review"]
+        if (lane != self.root / relative or attempt.get("review_sha256") != recorded["review"]
+                or pinned != recorded["review"]):
+            raise ValueError("Existing operator configuration changed. Verify the original receipt")
+        service = cli.document(lane / "service.json")
+        grant, = service["execution_authorizations"]
+        contract = service["execution_risk"]["manual_operator"]
+        if book:
+            contract=book["contract"]
+            if book["strategy"]!=recorded["strategy"]:
+                raise ValueError("Book changed")
+        elif grant["authorization_ref"] != contract or grant["strategy_id"] != recorded["strategy"]:
+            raise ValueError("Operator grant changed")
+        if action == "TICKET_TEMPLATE":
+            return self.ticket_template(cli,folder,identity,intent,service)
+        if action == "RESUME_OWNER":
+            cli.resume_owner(lane)
+            action = "STATUS"
+        if action == "STOP_STRATEGY":
+            if intent["kind"]!="CONTINUOUS":
+                raise ValueError("Expected continuous strategy")
+            before = self.manage(dict(id=identity,operation="STATUS"))
+            if before["revision"]!=params["revision"] or not before["restored"]:
+                raise ValueError("Refresh the original contract")
+            ack = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","stop",
+                "--strategy",recorded["strategy"],"--command-id",uuid4().hex,"--reason","manual strategy stop")
+            if (ack.get("strategy")!=recorded["strategy"] or ack.get("status")!="STOPPED"
+                    or not ack.get("memory_gate_closed") or not ack.get("strategy_stopped")):
+                raise ValueError("Strategy stop not confirmed. Check orders")
+            return self.manage(dict(id=identity,operation="STATUS"))
+        if action == "HISTORY":
+            selector = [contract] if book else []
+            result = cli.native("myrmeon-control","history-live",str(lane),section,offset,"25",*selector,timeout=90)
+            if (result.get("mode") not in ("LIVE","LIVE_CONTROLLED") or result.get("section") != section
+                    or result.get("lane_id") != lane.name or result.get("strategy_id") != recorded["strategy"]
+                    or result.get("account") != service["domain"]["account"] or result.get("source") != "journal"
+                    or not isinstance(result.get("data"),list)):
+                raise ValueError("History binding mismatch")
+            return {"id":identity, "data":result["data"], "next_offset":result.get("next_offset")}
+        request = {"operation": action, "contract": contract, **{k: params[k] for k in required}}
+        if guarded:
+            request["group_guard"] = "durable_reduction"
+        cmd = uuid4().hex
+        target = folder / (identity + "." + cmd + ".command.json")
+        if action != "STATUS":
+            cli.write(target, request)
+        with cli.TemporaryDirectory(dir=folder) as scratch:
+            if action == "STATUS":
+                target = Path(scratch) / "status.json"
+                cli.write(target, request)
+            reply = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
+                               "--action", "operator-contract", "--request", str(target),
+                               "--command-id", cmd, timeout=12)
+        if action != "STATUS":
+            cli.write(folder / (identity + "." + cmd + ".reply.json"), reply)
+        if reply.get("status") != "OK" or reply.get("contract") != contract or reply.get("strategy") != recorded["strategy"]:
+            raise ValueError(reply.get("reason", "Unverified operator reply. Refresh status"))
+        return {**reply, "id": identity, "account": service["domain"]["account"],
+                "additional_book":bool(book),"continuous":intent["kind"]=="CONTINUOUS",
+                "instrument": reply.get("instrument") or (book or {}).get("instrument") or service["domain"]["instrument"], "outcome": intent.get("outcome",service["domain"]["product"]),
+                "expires_at": intent["expires_at"]}
+
+
+class PersonalOperator(Operator):
+    """Use the saved desktop config, never the research control lane or renderer paths."""
+
+    def __init__(self, config, program):
+        if not config or not Path(config).is_absolute():
+            raise ValueError("Open Myrmeon from the installed desktop to load your saved settings")
+        self.config = Path(config).resolve(strict=True)
+        super().__init__(self.config / "personal", program)
+
+    def check(self):
+        if (self.root != self.config / "personal" or (self.config / "operator-profile.json").exists()
+                or (self.program.parent / "operator-profile.json").exists()
+                or (self.root / "operator-profile.json").exists()):
+            raise ValueError("Profile mismatch. Open the original operator workspace")
+        self.root.mkdir(exist_ok=True)
+        for name in ("live", "manual-contracts", "strategies", "callbacks"):
+            path = self.root / name
+            if path.resolve() != path:
+                raise ValueError("Unexpected personal workspace path")
+
+    def args(self, *args, **kwargs):
+        result = super().args(*args, **kwargs)
+        result.pg_config = self.config / "pg.json"
+        result.personal_desktop = True
+        result.callback_profile = self.callback_profile
+        return result
+
+    def callback_profile(self, action):
+        # Only invoked on personal confirmation. Copy the pinned, user-selected
+        # file and packaged helpers, never a path or executable supplied by MCP.
+        python = Path(sys.base_prefix) / "python.exe"
+        digest = action["source_sha256"]
+        ext = ".exe" if action["language"] == "RUST_PROCESS" else ".py"
+        files = {"operator-profile.json": json.dumps(
+            {"schema":"myrmeon-personal-callback/1","python":str(python)}).encode()}
+        if ext == ".py":
+            if not python.is_file():
+                raise ValueError("Missing direct desktop Python interpreter")
+            for name in ("myrmeon_callback_host.py", "myrmeon_strategy.py"):
+                files["program/tools/research/" + name] = (self.program / "tools/research" / name).read_bytes()
+        key = sha256(b"".join(sha256(data).digest() for data in files.values())).hexdigest()
+        folder = self.root / "callbacks" / key
+        source = "strategies/" + digest + ext
+        files[source] = (self.root / source).read_bytes()
+        if sha256(files[source]).hexdigest() != digest:
+            raise ValueError("Strategy digest changed")
+        for name, data in files.items():
+            target = folder / name
+            if target.resolve() != target:
+                raise ValueError("Unexpected callback profile path")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with target.open("xb") as stream:
+                    stream.write(data)
+            except FileExistsError:
+                if target.stat().st_size != len(data) or target.read_bytes() != data:
+                    raise ValueError("Existing callback profile differs")
+        return folder
+
+
+def public_ticket_market(params):
+    from decimal import Decimal, ROUND_CEILING
+    from myrmeon_mcp_polymarket import GAMMA, CLOB, market_claim_fields, read_public
+    mid, token = params.get("market_id"), params.get("asset_id")
+    if (set(params) != {"operation","market_id","asset_id"} or not isinstance(mid,str)
+            or not re.fullmatch("[0-9]{1,24}",mid) or not isinstance(token,str)
+            or not re.fullmatch("[0-9]{0,80}",token)):
+        raise ValueError("Expected a numeric market ID and optional token ID")
+    row,_=read_public(GAMMA,"/markets/"+mid,{})
+    if (row.get("id")!=mid or row.get("closed") is not False
+            or row.get("acceptingOrders") is not True or row.get("active") is False):
+        raise ValueError("Market identity or trading status unavailable")
+    result=dict(market=market_claim_fields(row))
+    if not token:
+        return result
+    ids=row.get("positionIds") or row.get("clobTokenIds")
+    if isinstance(ids,str):
+        ids=json.loads(ids)
+    if not isinstance(ids,list) or ids.count(token)!=1:
+        raise ValueError("Outcome does not belong to this market")
+    book,_=read_public(CLOB,"/book",{"token_id":token})
+    if (book.get("asset_id")!=token or not row.get("conditionId")
+            or book.get("market")!=row["conditionId"]
+            or ("version" in book and book["version"]!=row.get("version"))):
+        raise ValueError("Order book identity mismatch")
+    tick=Decimal(str(book.get("tick_size")))
+    if not tick.is_finite() or not 0<tick<1:
+        raise ValueError("Invalid price tick")
+    result.update(tick_size=format(tick,"f"),asset_id=token)
+    if row.get("feesEnabled") is False:
+        result["fee_bps"]="0"
+    elif row.get("feesEnabled") is True:
+        schedule=row.get("feeSchedule") or {}
+        if type(schedule.get("exponent")) is int and schedule["exponent"]>=1 and "rate" in schedule:
+            rate=Decimal(str(schedule["rate"]))
+            if rate.is_finite() and 0<rate<=1:
+                result["fee_bps"]=str(int((rate*10000).to_integral_value(rounding=ROUND_CEILING)))
+    for key,fn in (("asks",min),("bids",max)):
+        prices=[Decimal(str(level["price"])) for level in book.get(key,[]) if Decimal(str(level["size"]))>0]
+        if prices and all(p.is_finite() and 0<p<1 for p in prices):
+            result[key]=format(fn(prices),"f")
+    return result
+
+
+def handle(program, action, params):
+    if action=="manage" and params.get("operation")=="PUBLIC_TICKET_MARKET":
+        return public_ticket_market(params)
+    root = os.environ.get("MYRMEON_OPERATOR_ROOT")
+    if root is not None:
+        if not root:
+            raise ValueError("Invalid operator profile")
+        operator = Operator(root, program)
+    else:
+        operator = PersonalOperator(os.environ.get("MYRMEON_DESKTOP_CONFIG_ROOT"), program)
+    if not LOCK.acquire(blocking=False):
+        raise ValueError("An operator action is in progress")
+    try:
+        if action == "import" and set(params) == {"source", "language", "digest"}:
+            return operator.stage_strategy(**params)
+        if action == "review" and set(params) in ({"intent", "account"}, {"intent", "account", "language"}):
+            return operator.review(params["intent"], params["account"], params.get("language","en"))
+        if action == "confirm" and set(params) == {"id", "review_sha256"}:
+            return operator.confirm(params["id"], params["review_sha256"])
+        if action == "submitted" and not params:
+            return operator.submitted()
+        if action == "manage":
+            return operator.manage(params)
+        raise ValueError("Unknown operator action")
+    finally:
+        LOCK.release()

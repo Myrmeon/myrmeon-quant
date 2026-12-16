@@ -124,15 +124,27 @@ class Witness:
         return {"apiKey":self.api_key, "secret":base64.urlsafe_b64encode(self.hmac_secret).decode(),
                 "passphrase":self.passphrase}
 
+    def units(self, token=None):
+        with self.lock:
+            if token is None:
+                return 20_000_000-sum((-1 if r.get("sale") else 1)*r["principal"]+r["fee"] for r in self.orders.values())
+            assert token in self.cfg["fixture_claims"]
+            return 1_000_000*sum((-1 if r.get("sale") else 1)*r["shares"] for r in self.orders.values() if r["asset"]==token)
+
     def accept(self, payload):
         wire = payload["order"]
         cfg = self.cfg
+        if "fixture_claims" in cfg:
+            token=wire["tokenId"]
+            cfg=dict(cfg,asset_id=token,condition=cfg["fixture_claims"][token])
         tif = cfg.get("tif", "FAK")
-        assert tif in ("FAK", "FOK") and payload["owner"] == self.api_key and payload["orderType"] == tif
+        assert tif in ("FAK", "FOK","GTC") and payload["owner"] == self.api_key and payload["orderType"] == tif
         if "tif" in cfg:
             self.log({"received_tif": payload["orderType"]})
-        assert wire["tokenId"] == cfg["asset_id"] and wire["side"] == "BUY" and wire["maker"] == self.funder
-        assert wire["makerAmount"] == "5000000" and wire["takerAmount"] == "10000000"
+        sell = cfg["case"] == "roundtrip" and bool(self.orders)
+        assert wire["tokenId"] == cfg["asset_id"] and wire["side"] == ("SELL" if sell else "BUY") and wire["maker"] == self.funder
+        mixed=cfg.get("mixed_terms") and wire["tokenId"]=="768"
+        assert (wire["makerAmount"],wire["takerAmount"]) == (("20000000","12000000") if sell else ("4000000","8000000") if mixed else ("5000000","10000000"))
         assert int(wire["metadata"], 16) and wire["signatureType"] == self.signature_type
         version, neg = cfg["version"], cfg["negative_risk"]
         route = next(r for r in ROUTES if r[0] == version and (version == "v2" or r[1] == neg))
@@ -142,7 +154,7 @@ class Witness:
             assert payload == expected, "native wire order differs from Polymarket's SDK output"
         else:
             typed = {key: wire[key] for key, _ in FIELDS}
-            typed.update(side=0)
+            typed.update(side=int(sell))
             for k, t in FIELDS:
                 if t.startswith("uint"):
                     typed[k] = int(typed[k])
@@ -158,6 +170,14 @@ class Witness:
         assert not partial or tif == "FAK"
         item = {"id": oid, "metadata": wire["metadata"], "tx": tx, "exchange": route[4], "shares": 12 if partial else 20,
                 "principal": 3_000_000 if partial else 5_000_000, "fee": 120_000 if partial else 200_000}
+        if mixed:
+            item.update(shares=16,principal=4_000_000,fee=100_000)
+        if "fixture_claims" in cfg:
+            item.update(asset=token,condition=cfg["condition"],at_ns=int(self.block_time,16)*10**9)
+        if tif=="GTC":
+            item.update(resting=True,shares=0,fee=0,principal=0)
+        if sell:
+            item.update(sale=True,principal=12_000_000)
         with self.lock:
             assert oid not in self.orders
             self.orders[oid] = item
@@ -168,7 +188,9 @@ class Witness:
     def receipt(self, o):
         shares = o["shares"] * 1_000_000
         data = encode(["uint8", "uint256", "uint256", "uint256", "uint256", "bytes32", "bytes32"],
-                      [0, int(self.cfg["asset_id"]), o["principal"], shares, o["fee"], bytes(32), bytes.fromhex(o["metadata"][2:])])
+                      [int(o.get("sale",False)), int(o.get("asset",self.cfg["asset_id"])),
+                       shares if o.get("sale") else o["principal"], o["principal"] if o.get("sale") else shares,
+                       o["fee"], bytes(32), bytes.fromhex(o["metadata"][2:])])
         base = {"transactionHash": o["tx"], "blockHash": BLOCK, "blockNumber": "0x64"}
         log = {**base, "address": o["exchange"], "logIndex": "0x5", "removed": False, "data": hx(data),
                "topics": [hx(keccak(text=FILL)), o["id"], hx(encode(["address"], [self.funder])), hx(encode(["address"], [OTHER]))]}
@@ -187,6 +209,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_DELETE(self):
+        w=self.server.witness
+        raw=self.rfile.read(int(self.headers["Content-Length"]))
+        assert self.server.role=="clob" and self.path=="/order"
+        w.authenticate(self.headers,"DELETE",self.path,raw)
+        oid=json.loads(raw)["orderID"]
+        with w.lock:
+            assert w.orders[oid]["resting"] and not w.orders[oid].get("canceled")
+            w.orders[oid]["canceled"]=True
+        w.log({"cancel":oid})
+        self.send({"canceled":[oid],"not_canceled":{}})
+
     def do_POST(self):
         try:
             raw = self.rfile.read(int(self.headers["Content-Length"]))
@@ -196,6 +230,9 @@ class Handler(BaseHTTPRequestHandler):
                 assert self.path == "/order"
                 w.authenticate(self.headers, "POST", self.path, raw)
                 item = w.accept(req)
+                if item.get("resting"):
+                    self.send({"success":True,"status":"live","orderID":item["id"],"transactionsHashes":[]})
+                    return
                 if w.cfg["case"] == "crash-before-response":
                     # Hold the initial acknowledgement until the original Service no longer exists.
                     while not (w.dir / "first-service-exited").is_file():
@@ -221,6 +258,16 @@ class Handler(BaseHTTPRequestHandler):
                         result = "0x363d3d373d3d3d363d73" + implementation + "5af43d82803e903d91602b57fd5bf3"
                     else:
                         result = "0x6001600055"
+                elif method=="eth_call" and "fixture_claims" in w.cfg:
+                    call,block=params
+                    data=bytes.fromhex(call["data"][2:])
+                    assert block in ("latest","0x64") and data[4:36]==encode(["address"],[w.funder])
+                    token=None
+                    if data[:4]==keccak(text="balanceOf(address,uint256)")[:4]:
+                        token=str(int.from_bytes(data[36:],"big"))
+                    else:
+                        assert data[:4]==keccak(text="balanceOf(address)")[:4]
+                    result=hx(encode(["uint256"],[w.units(token)]))
                 elif method == "eth_call" and w.wallet_type != "EOA":
                     request, block = params
                     assert block == "latest"
@@ -266,6 +313,24 @@ class Handler(BaseHTTPRequestHandler):
                 w.log({"authentication":"CLOB_SIGNER_L2"})
                 self.send({"apiKeys":[w.api_key]})
                 return
+            if "fixture_claims" in w.cfg and url.path=="/data/orders":
+                if w.cfg.get("hold_watch") and not (w.dir/"watch-release").exists():
+                    w.log({"watch_delayed":True})
+                    if w.cfg.get("slow_success"):
+                        until=time.monotonic()+4.5
+                        while not (w.dir/"watch-release").exists() and time.monotonic()<until:
+                            time.sleep(.02)
+                    if not (w.dir/"watch-release").exists() or not w.cfg.get("slow_success"):
+                        self.send({"error":"fixture account evidence pending"},503)
+                        return
+                self.send({"data":[],"next_cursor":"LTE="})
+                return
+            if "fixture_claims" in w.cfg and url.path=="/balance-allowance":
+                q=parse_qs(url.query)
+                token=q.get("token_id",[None])[0]
+                assert token is not None or q["asset_type"]==["COLLATERAL"]
+                self.send({"balance":str(w.units(token)),"allowances":{}})
+                return
             if url.path == "/balance-allowance":
                 assert parse_qs(url.query) == {"asset_type":["COLLATERAL"], "signature_type":[str(w.signature_type)]}
                 w.log({"authentication":"ACCOUNT_L2"})
@@ -274,17 +339,19 @@ class Handler(BaseHTTPRequestHandler):
             if url.path.startswith("/data/order/"):
                 oid = url.path.split("/")[-1]
                 o = w.orders[oid]
-                result = {"id": oid, "owner": w.api_key, "maker_address": w.funder, "market": w.cfg["condition"],
-                          "asset_id": w.cfg["asset_id"], "side": "BUY", "order_type": w.cfg.get("tif", "FAK"), "status": "MATCHED",
+                result = {"id": oid, "owner": w.api_key, "maker_address": w.funder, "market": o.get("condition",w.cfg["condition"]),
+                          "asset_id": o.get("asset",w.cfg["asset_id"]), "side": "SELL" if o.get("sale") else "BUY", "order_type": w.cfg.get("tif", "FAK"), "status": "MATCHED",
                           "size_matched": str(o["shares"])}
+                if o.get("resting"):
+                    result.update(status="CANCELED" if o.get("canceled") else "LIVE",original_size="10",price="0.5",expiration="0")
             elif url.path == "/data/trades":
                 query = parse_qs(url.query)
-                assert query["maker_address"][0].lower() == w.funder.lower() and query["market"] == [w.cfg["condition"]]
+                assert query["maker_address"][0].lower() == w.funder.lower() and query["market"][0] in w.cfg.get("fixture_claims",{"primary":w.cfg["condition"]}).values()
                 if "next_cursor" not in query:
                     result = {"data": [], "next_cursor": "cGFnZT0="}
                 else:
                     assert query["next_cursor"] == ["cGFnZT0="]
-                    result = {"data": [{"taker_order_id": o["id"], "transaction_hash": o["tx"]} for o in list(w.orders.values())], "next_cursor": "LTE="}
+                    result = {"data": [{"taker_order_id": o["id"], "transaction_hash": o["tx"]} for o in list(w.orders.values()) if not o.get("resting") and o.get("condition",w.cfg["condition"])==query["market"][0]], "next_cursor": "LTE="}
             else:
                 raise AssertionError(url.path)
             w.log({"get": self.path, "result": {k:v for k,v in result.items() if k != "owner"}})

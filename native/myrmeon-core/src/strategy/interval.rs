@@ -209,6 +209,8 @@ struct Slot {
     lookback: i64,
     value: V,
     history: VecDeque<V>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    prefix: Option<Box<VecDeque<i128>>>,
     last_grid: Option<i64>,
     frozen: Option<(i64, Event)>,
 }
@@ -353,7 +355,7 @@ pub fn catalog() -> Value {
  "spot_routes":["primary","first_arrival"],"bindings":["binance-spot/SPOT/{symbol}/INDIVIDUAL_TRADE","binance-spot/SPOT/{symbol}/QUOTE_LOCAL/{field}","binance-usdm/PERP/{symbol}/TRADE","binance-usdm/PERP/{symbol}/MARK","binance-usdm/PERP/{symbol}/INDEX","binance-usdm/PERP/{symbol}/QUOTE/{field}","okx-spot/SPOT/{symbol}/TRADE","okx-spot/SPOT/{symbol}/QUOTE/{field}","okx-swap/PERP/{symbol}/QUOTE/{field}","bybit-spot/SPOT/{symbol}/TRADE","bybit-spot/SPOT/{symbol}/QUOTE/{field}","bybit-linear/PERP/{symbol}/QUOTE/{field}"],
  "quote_fields":["BID","ASK","MID","MICROPRICE"],"QUOTE_LOCAL":"axis=available, receipt clock only","example":"examples/interval/public-prices.json"},
  "freshness":["max_event_age_ns","skew","freshness_variants"],"buy_size":["shares","total_pusd"],"fixed_decimals":8,"time":"UTC ns","ops":{
- "source":["source_age","local_age","asof","twap","integral","resample"],"grid":["diff","rolling_mean","rolling_sum","rolling_median","hold"],
+ "source":["source_age","local_age","asof","twap","integral","resample"],"grid":["adaptive_ema","adaptive_mean","diff","rolling_mean","rolling_sum","rolling_median","hold"],
  "clock":["elapsed","remaining","progress","open"],"unary":["abs","sqrt","exp","ln","asinh","sigmoid","not","number","valid"],
  "aggregate":["median","weighted_mean","valid_source_count"],"binary":["basis","time_aligned_diff","add","sub","mul","div","min","max","floor","ceil","lt","le","gt","ge","eq","and","or"],
  "ternary":["clamp","if"],"literal":["const"]},
@@ -401,6 +403,7 @@ fn units(op: &str, u: &[&str]) -> Option<String> {
         "sqrt" if a == "1" => "1",
         "sqrt" if a.split_once('*').is_some_and(|(x, y)| x == y) => a.split_once('*')?.0,
         "exp" | "sigmoid" | "ln" | "asinh" if a == "1" => "1",
+        "adaptive_ema" | "adaptive_mean" if num && b == "1" => a,
         "abs" | "diff" | "rolling_mean" | "rolling_sum" | "rolling_median" | "hold" if num => a,
         "elapsed" | "remaining" => "s",
         "progress" => "1",
@@ -484,7 +487,7 @@ impl Engine {
                             | "diff"
                             | "rolling_sum"
                             | "rolling_median"
-                            | "rolling_mean"
+                            | "adaptive_mean" | "adaptive_ema" | "rolling_mean"
                     )
             {
                 return Err(format!("{path}.count"));
@@ -514,7 +517,7 @@ impl Engine {
                 | "valid" | "hold" | "diff" | "rolling_mean" | "rolling_sum" | "rolling_median" => {
                     1
                 }
-                "basis" | "time_aligned_diff" | "add" | "sub" | "mul" | "div" | "floor"
+                "adaptive_mean" | "adaptive_ema" | "basis" | "time_aligned_diff" | "add" | "sub" | "mul" | "div" | "floor"
                 | "ceil" | "min" | "max" | "lt" | "le" | "gt" | "ge" | "eq" | "and" | "or" => 2,
                 "median" | "valid_source_count" if (1..=64).contains(&n.args.len()) => n.args.len(),
                 "weighted_mean" if (2..=128).contains(&n.args.len()) && n.args.len() % 2 == 0 => {
@@ -662,7 +665,7 @@ impl Engine {
                     }
                     if matches!(
                         op,
-                        "diff" | "rolling_mean" | "rolling_sum" | "rolling_median"
+                        "adaptive_ema" | "adaptive_mean" | "diff" | "rolling_mean" | "rolling_sum" | "rolling_median"
                     ) {
                         let (step, _) = rate.ok_or_else(|| format!("{path}.args requires grid"))?;
                         if !(1..=10000).contains(&n.count) {
@@ -702,6 +705,7 @@ impl Engine {
                 lookback,
                 value: constant.ok_or(Warmup),
                 history: VecDeque::new(),
+                prefix: (op=="adaptive_mean").then(||Box::new(VecDeque::from([0]))),
                 last_grid: None,
                 frozen: None,
             })
@@ -858,7 +862,10 @@ impl Engine {
         }
         let e: Self = serde_json::from_str(cp["state"].as_str().ok_or("checkpoint encoding")?)
             .map_err(|x| x.to_string())?;
-        if Self::compile(plan.clone())?.hash != e.hash
+        if e.slots.len()!=plan.nodes.len() || e.slots.iter().zip(&plan.nodes).any(|(s,n)|match &s.prefix {
+            Some(p)=>n.op!="adaptive_mean" || p.is_empty() || p.len()>n.count,
+            None=>n.op=="adaptive_mean"
+        }) || Self::compile(plan.clone())?.hash != e.hash
             || e.variants.keys().ne(plan.freshness_variants.keys())
             || e.variants
                 .values()
@@ -1050,6 +1057,21 @@ impl Engine {
                     a.checked_sub(s.history[0]?).ok_or(Overflow)
                 }
             }
+            "adaptive_mean" | "adaptive_ema" => {
+                let raw = i128::from(arg(1)?);
+                if raw < S || raw % S != 0 || raw > S * n.count as i128 {
+                    return Err(Domain);
+                }
+                let period = (raw / S) as usize;
+                if op == "adaptive_ema" {
+                    // Seed on the first complete pair after startup or a discontinuity.
+                    return narrow(super::economic::ema_step(s.value.ok().map(i128::from), i128::from(a), raw, n.count as i64).ok_or(Overflow)?);
+                }
+                let sums=s.prefix.as_ref().ok_or(Capacity)?;
+                if sums.len()<period {return Err(Warmup)}
+                let prior=sums.back().ok_or(Warmup)?.checked_sub(sums[sums.len()-period]).ok_or(Overflow)?;
+                return narrow(prior.checked_add(i128::from(a)).ok_or(Overflow)? / period as i128);
+            }
             "rolling_sum" | "rolling_median" | "rolling_mean" => {
                 if s.history.len() + 1 < n.count {
                     return Err(Warmup);
@@ -1104,6 +1126,18 @@ impl Engine {
     fn step(&mut self, i: usize, t: i64) {
         let n = &self.plan.nodes[i];
         let value = self.eval(i, t);
+        if n.op=="adaptive_mean" {
+            let point=self.slots[self.slots[i].args[0]].value;
+            let sums=self.slots[i].prefix.as_mut().expect("compiled adaptive window");
+            // Prefix differences make resizing constant time. Never bridge a gap.
+            if let Some(next)=point.ok().and_then(|v| sums.back()?.checked_add(i128::from(v))) {
+                if sums.len()>=n.count {sums.pop_front();}
+                sums.push_back(next);
+            }else{
+                sums.clear();
+                sums.push_back(0);
+            }
+        }
         if matches!(
             n.op.as_str(),
             "diff" | "rolling_mean" | "rolling_sum" | "rolling_median"

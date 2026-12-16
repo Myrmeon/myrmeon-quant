@@ -4,6 +4,13 @@ The operator runs PostgreSQL Journal, the simulated venue, Reader and Trading Se
 
 ## Configure one Paper lane
 
+For a Python CUSTOM_STRATEGY, stage the pinned source in its dedicated
+Paper directory and set MYRMEON_PAPER_CALLBACK_ROOT on the trading service
+before launch. The Worker inherits the setting. The MCP client never needs
+to remain connected to evaluate a signal. See the [managed Python
+example](../docs/custom-strategies.md#paper-with-the-same-python-source)
+for the synthetic deployment and reconnection test.
+
 Configure `strategy_management` on the Service with `principal`, an array of allowed `managed_strategies`, and an operator-owned `approvals_file`. Provision each strategy’s risk-domain membership, instrument, permitted data bindings and initial allocation through existing native configuration. Set `principal` on the matching `myrmeon-control` config. Point the MCP process at that control config and the external approvals store. Keep authority files in the operator's directory and give the MCP principal the appropriate scoped access.
 
 The approvals document uses schema `myrmeon-mcp-approvals/1`. An approval entry binds the following fields.

@@ -13,6 +13,7 @@ const PREVIOUS_SCHEMA: &str = "myrmeon-capital-management/2";
 const SCHEMA: &str = "myrmeon-capital-management/3";
 
 struct CapitalPosting {
+    market: Option<(InstrumentId, AssetId, Json)>,
     grant: Option<CapitalGrant>,
     charge: Option<(String, Cash, Cash)>,
     allocations: BTreeMap<String, CapitalAllocation>,
@@ -229,6 +230,9 @@ impl EconomicCore {
                 self.capital.settlement_due.insert((due, id));
             }
         }
+        if let Some((id, base, proof)) = posting.market {
+            self.commit_market_binding(id, base, proof);
+        }
         if let Some((grant, contract)) = posting.contract {
             if let Some(id) = &contract.execution_id {
                 self.capital.executions.insert(id.clone(), None);
@@ -313,6 +317,7 @@ impl EconomicCore {
         }
         let capital = &self.capital;
         let mut posting = CapitalPosting {
+            market: None,
             grant: None,
             charge: None,
             allocations: BTreeMap::new(),
@@ -358,7 +363,8 @@ impl EconomicCore {
                 }
                 if grant.account_liability == CapitalAccountLiability::FullUsdMWallet {
                     if !self.is_perp() || grant.principal_limit > self.config.capital.cap
-                        || grant.instruments.iter().any(|instrument| instrument != &self.config.descriptor.instrument) {
+                        || grant.instruments.iter().any(|instrument| self.instrument_base(instrument).is_none())
+                        || !self.perp_owners.is_empty() && !self.perp_owners.keys().all(|i| grant.instruments.contains(i) || self.personal_markets.contains_key(i)) {
                         return Err(EconError::Conflict { what: "full USD-M wallet authority is outside the native account and risk scope" });
                     }
                     if capital.grant().is_none() && grant.principal_limit > self.ledger.available_unallocated(quote)? {
@@ -417,6 +423,9 @@ impl EconomicCore {
                 allocation,
                 ..
             } => {
+                if allocation.pending_symbol.is_some() && task_id != "desktop" {
+                    return Err(EconError::Unsupported("private symbol requires desktop allocation"));
+                }
                 self.check_new_capital_book(&posting, allocation)?;
                 let task = self.capital_task(task_id)?;
                 posting.charge =
@@ -495,6 +504,9 @@ impl EconomicCore {
                     });
                 }
                 for allocation in allocations {
+                    if allocation.pending_symbol.is_some() {
+                        return Err(EconError::Unsupported("cannot split into pending symbol"));
+                    }
                     self.check_new_capital_book(&posting, allocation)?;
                     posting
                         .cash
@@ -545,18 +557,88 @@ impl EconomicCore {
                     .config_str("instrument")?
                     .map(InstrumentId::new)
                     .transpose()?;
-                if !legacy
+                // A private, fixed single ticket can carry its own exact, verified
+                // claim. Never add this instrument to a delegated or general grant.
+                let domain = &self.config.descriptor;
+                let ticket = schema == SCHEMA && current_grant.principal == "private-operator"
+                    && allocation.task_id == "desktop" && contract.strategy.as_str() == "desk-tickets"
+                    && contract.execution_id.is_some() && domain.mode.uses_native_venue()
+                    && domain.venue.as_str() == "polymarket" && domain.product == Product::PredictionClaim
+                    && current_grant.instruments.contains(&domain.instrument)
+                    && contract.definition.get("personal_ticket_cap_v1").is_some();
+                let proof = contract.definition.get("personal_market_v1");
+                if let Some(row) = proof {
+                    let id = route.as_ref().filter(|id| ticket && id.as_str().starts_with("pm."))
+                        .ok_or(EconError::Unsupported("private ticket claim required"))?;
+                    let base = AssetId::new(id.as_str())?;
+                    validate_instrument_assets("polymarket", domain.product, id.as_str(), base.as_str(), self.config.quote.as_str())?;
+                    let tick = Price::parse(row.str_field("tick_size")?)?;
+                    Bps::new(row.int_field("fee_upper_bps")?)?;
+                    if !tick.is_positive() || tick.raw() >= 100_000_000 || row.str_field("asset_id")?.is_empty()
+                        || row.get("market").and_then(Json::as_object).is_none() {
+                        return Err(EconError::Unsupported("invalid private claim terms"));
+                    }
+                    if let Some(existing) = self.personal_markets.get(id) {
+                        if row != existing {
+                            return Err(EconError::Conflict { what: "registered claim terms changed" });
+                        }
+                    } else {
+                        if self.instrument_base(id).is_some() || domain.settlement_assets.contains(&base)
+                            || self.personal_markets.values().any(|r| r.get("asset_id")==row.get("asset_id"))
+                            || self.ledger.total(&base)? != Cash::ZERO {
+                            return Err(EconError::Conflict { what: "claim identity or opening inventory conflict" });
+                        }
+                        posting.market = Some((id.clone(), base, row.clone()));
+                        posting.effect = posting.effect.set("registered_claim", Json::str(id.as_str()));
+                    }
+                }
+                let binance = contract.definition.get("personal_symbol_v1");
+                if let Some(row) = binance {
+                    let id = route.as_ref().ok_or(EconError::Unsupported("missing symbol"))?;
+                    let base = AssetId::new(row.str_field("base")?)?;
+                    let primary = StrategyId::new(row.str_field("primary_owner")?)?;
+                    validate_instrument_assets(domain.venue.as_str(),domain.product,id.as_str(),base.as_str(),self.config.quote.as_str())?;
+                    if schema != SCHEMA || current_grant.principal != "private-operator"
+                        || allocation.task_id != "desktop" || !domain.mode.uses_native_venue()
+                        || domain.venue.as_str() != "binance" || self.perp_hedge_mode
+                        || row.str_field("owner")? != contract.strategy.as_str()
+                        || row.str_field("quote")? != self.config.quote.as_str()
+                        || row.int_field("fee_upper_bps")? != self.config.fee_bps.0
+                        || !current_grant.instruments.contains(&domain.instrument)
+                        || self.is_perp() && (current_grant.account_liability != CapitalAccountLiability::FullUsdMWallet
+                            || self.capital.allocations().any(|a| a.strategy != contract.strategy && a.bound_instrument.as_ref() == Some(id))
+                            || self.perp_owners.get(&domain.instrument).is_some_and(|old|old!=&primary))
+                        || allocation.bound_instrument.as_ref().is_some_and(|old|old!=id && contract.strategy.as_str()!="desk-tickets") {
+                        return Err(EconError::Unsupported("invalid personal symbol authority"));
+                    }
+                    if let Some(old)=self.personal_markets.get(id) {
+                        if old!=row { return Err(EconError::Unsupported("symbol owner or terms changed")); }
+                    } else {
+                        if self.additional_spot_bases.len()>=63 || self.instrument_base(id).is_some()
+                            || domain.settlement_assets.contains(&base) || self.ledger.total(&base)?!=Cash::ZERO
+                            || self.is_perp() && contract.strategy.as_str()!="desk-tickets" &&
+                                (primary==contract.strategy || self.perp_owners.values().any(|s|s==&contract.strategy)) {
+                            return Err(EconError::Unsupported("duplicate or occupied personal symbol"));
+                        }
+                        posting.market=Some((id.clone(),base,row.clone()));
+                        posting.effect=posting.effect.set("registered_symbol",Json::str(id.as_str()));
+                    }
+                }
+                let returning = (ticket || domain.venue.as_str()=="binance" && contract.execution_id.is_some()
+                    && contract.strategy.as_str()=="desk-tickets" && current_grant.instruments.contains(&domain.instrument)) && route.as_ref() == Some(&domain.instrument)
+                    && allocation.bound_instrument.as_ref().is_some_and(|i| self.personal_markets.contains_key(i));
+                if !legacy && proof.is_none() && binance.is_none() && !returning
                     && route.as_ref().is_none_or(|route| {
                         !current_grant.instruments.contains(route)
-                            || allocation
-                                .bound_instrument
-                                .as_ref()
-                                .is_some_and(|bound| bound != route)
+                            || allocation.bound_instrument.as_ref().is_some_and(|bound| bound != route)
                     })
                 {
                     return Err(EconError::Conflict {
                         what: "capital contract instrument outside grant or stable book",
                     });
+                }
+                if posting.market.is_none() && !self.perp_owners.is_empty() && route.as_ref().and_then(|i| self.perp_owners.get(i)) != Some(&contract.strategy) {
+                    return Err(EconError::Conflict { what: "perpetual instrument belongs to another strategy" });
                 }
                 if capital
                     .contract_books
@@ -1087,6 +1169,14 @@ impl EconomicCore {
                     .bound_instrument
                     .as_ref()
                     .filter(|instrument| self.instrument_base(instrument) == Some(asset))
+                    .or_else(|| {
+                        if allocation.strategy.as_str() != "desk-tickets" || self.personal_markets.is_empty() {
+                            return None;
+                        }
+                        let primary = &self.config.descriptor.instrument;
+                        if self.instrument_base(primary) == Some(asset) { return Some(primary); }
+                        self.personal_markets.keys().find(|i| self.instrument_base(i) == Some(asset))
+                    })
                     .ok_or(EconError::NotFound {
                         what: "verified instrument mark for historical capital inventory",
                     })?;
@@ -1145,11 +1235,26 @@ impl EconomicCore {
                 what: "capital allocation amount, id or strategy book already used",
             });
         }
-        if self.is_perp()
-            && self
-                .ledger
-                .strategies()
-                .any(|(owner, _)| owner != &spec.strategy)
+        if let Some(id) = &spec.pending_symbol {
+            let domain = &self.config.descriptor;
+            if !self.is_perp() || self.perp_hedge_mode || domain.venue.as_str() != "binance"
+                || !domain.mode.uses_native_venue() || spec.allow_additional_principal
+                || !self.capital.grant().is_some_and(|g| g.principal == "private-operator"
+                    && g.account_liability == CapitalAccountLiability::FullUsdMWallet)
+                || self.instrument_base(id).is_some()
+                || self.capital.allocations().any(|a| a.bound_instrument.as_ref() == Some(id))
+                || self.perp_owners.values().any(|s| s == &spec.strategy) {
+                return Err(EconError::Unsupported("invalid pending perpetual symbol"));
+            }
+            let base = id.as_str().strip_suffix(self.config.quote.as_str())
+                .ok_or(EconError::Unsupported("pending symbol quote mismatch"))?;
+            validate_instrument_assets(domain.venue.as_str(), domain.product, id.as_str(), base, self.config.quote.as_str())?;
+        } else if self.is_perp() && (if self.perp_owners.is_empty() {
+            self.ledger.strategies().any(|(owner, _)| owner != &spec.strategy)
+        } else {
+            !self.perp_owners.values().any(|s| s == &spec.strategy)
+                || self.ledger.strategies().any(|(s,_)| !self.perp_owners.values().any(|owner| s == owner))
+        })
         {
             return Err(EconError::Conflict {
                 what: "perpetual margin and funding require one attributable strategy book",
@@ -1527,7 +1632,7 @@ impl CapitalPosting {
             settlement_sequence: 0,
             principal_sources: Some(sources),
             profit_policy: None,
-            bound_instrument: None,
+            bound_instrument: spec.pending_symbol.clone(),
             unattributed_cost_cut: Some(unattributed_cost_cut),
         });
     }

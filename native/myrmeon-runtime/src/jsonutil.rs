@@ -26,6 +26,25 @@ pub fn load(path: &Path) -> Result<Json> {
     Json::parse(&text)
 }
 
+/// Publish a diagnostic snapshot without truncating the version readers hold.
+/// Deliberately non-durable. Financial acknowledgements still use save_durable.
+pub(crate) fn publish_snapshot(path: &Path, value: &Json) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| EconError::InvalidInput(e.to_string()))?;
+    }
+    let tmp = path.with_extension(format!("snapshot-{}-{}", std::process::id(), now_ns()));
+    let mut f = std::fs::File::create_new(&tmp)
+        .map_err(|e| EconError::InvalidInput(format!("snapshot create: {e}")))?;
+    let result = f.write_all(&value.canonical_bytes());
+    drop(f);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(EconError::InvalidInput(format!("snapshot publish: {e}")));
+    }
+    Ok(())
+}
+
 pub fn save(path: &Path, value: &Json) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)

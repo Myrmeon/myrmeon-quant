@@ -20,6 +20,16 @@
   <p><strong>Windows x86-64</strong> · MIT License · 本地优先</p>
 </div>
 
+**Windows x64** · [声明式、Rust 和 Python 策略的回测与 Paper 对照](docs/custom-strategies.md) · [退场成本与操作](docs/wind-down-design.md) · [关联订单持久化与恢复](docs/local-order-groups.md) · [分批减仓与多腿模拟](docs/exit-schedule.md)
+
+2.3.0 还支持[自定义数据源](docs/custom-observations.md)、[独立 Rust 策略项目](examples/custom-strategy/process/src/main.rs)及[工作台普通下单和合同导入](docs/manual-live.md)。更改独立 Rust 策略只需重新编译策略项目并更新合同中的程序摘要，继续使用原生风控和账本。
+
+**2.3.0** 在一个工作台中提供研究、模拟和个人实盘。完成账户与 PostgreSQL 配置后，双击打开工作台，在「实盘交易」中选择普通下单、导入合同或 Agent 提案。你可以直接下单和管理合同，无需切换 Windows 账户或启动 Agent。Agent 只能推送实盘提案。你确认后，引擎独立运行。过期提案不能覆盖你的操作。[操作和隔离范围](docs/manual-live.md)
+
+新个人账户首次启用只确认账户政策，不发单。普通订单单独确认，由原生服务直接处理。同步期间可撤回，挂单后可按原单撤单。连接中断时先查原请求。
+
+同一产品可在首次合同中登记多个币安现货标的、Polymarket 结果代币，或为币安单向全仓永续的各标的指定唯一策略。普通订单按标的复用分账，各策略共用账户上限。永续全仓风险由整个钱包承担。每份合同仍需确认。恢复时核对原账本和独立成交证据，旧单不会自动重发。[账户复用与恢复条件](docs/manual-live.md#reuse-a-personal-account)
+
 **2.2.0 新增** · [比较多路行情与模拟交易成本，在影子运行和模拟交易中连续换期](docs/interval-series.md)。可按需[启用组件异常重启](docs/lane-operations.md#optional-child-process-restart)，默认关闭，不会授予交易权限。
 
 ## 为什么选择 Myrmeon？

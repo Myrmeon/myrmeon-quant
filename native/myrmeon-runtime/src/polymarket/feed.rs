@@ -35,6 +35,7 @@ enum Source {
 // of either decoder retires the pair. Recovery always creates fresh cursors.
 type Frame = (String, i64, i64);
 pub(crate) enum PairLink {
+    Single,
     Socket([String; 2], std::sync::mpsc::SyncSender<Frame>),
     Mirror(std::sync::mpsc::Receiver<Frame>),
 }
@@ -619,7 +620,7 @@ impl MarketDataAdapter for Feed {
                 return Ok(Some(event));
             }
             let input = match self.pair.as_ref() {
-                None => self.next_input(None)?,
+                None | Some(PairInput { link: PairLink::Single, .. }) => self.next_input(None)?,
                 Some(link) if link.done() => return Ok(None),
                 Some(PairInput { link: PairLink::Mirror(rx), .. }) => rx.recv().ok(),
                 Some(PairInput { link: PairLink::Socket(ids, tx), .. }) => {

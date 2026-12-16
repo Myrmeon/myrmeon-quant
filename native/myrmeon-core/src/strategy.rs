@@ -1,5 +1,5 @@
 //! Versioned Strategy Interface: strict `StrategyManifest`, deterministic IR and a
-//! native engine. Python never participates in per-event decisions.
+//! native engine. External callbacks require an explicit offline driver.
 
 use crate::component::{CalculationPlan, CompiledPlan, ComponentLimits, ComponentRegistry};
 use crate::error::{EconError, Result};
@@ -14,6 +14,10 @@ pub mod builtins;
 #[cfg(feature = "candle")]
 mod candle_learning;
 pub mod plan_engine;
+pub mod rust_extension;
+pub mod custom;
+pub mod exit_orders;
+mod scheduled_exit;
 mod rolling;
 
 pub use plan_engine::{
@@ -1159,6 +1163,13 @@ pub enum Operand {
     Position,
     CashFree,
     BaseFree,
+    Economic(EconomicField),
+    ExitSlice(Box<scheduled_exit::Slice>),
+    ExitEstimate { field:String, fee_bps:crate::fixed::Bps },
+    RustCall(rust_extension::Call),
+    StrategyOutput(String),
+    Select { when: Box<Expr>, yes: Option<Box<Operand>>, no: Option<Box<Operand>> },
+    AdaptiveEma { register:String, input:Box<Operand>, period:Box<Operand>, max_period:i64 },
     Const(i128),
     State { name: String, initial: i128 },
     Calc { op: Arithmetic, left: Box<Operand>, right: Box<Operand> },
@@ -1190,6 +1201,17 @@ impl Operand {
 
     pub fn to_json(&self) -> Json {
         match self {
+            Operand::AdaptiveEma {register,input,period,max_period} => Json::object()
+                .set("kind",Json::str("ADAPTIVE_EMA")).set("register",Json::str(register))
+                .set("input",input.to_json()).set("period",period.to_json()).set("max_period",Json::int(*max_period)),
+            Operand::RustCall(call) => call.json(),
+            Operand::StrategyOutput(name) => Json::object().set("kind", Json::str("STRATEGY_OUTPUT")).set("name",Json::str(name)),
+            Operand::Select {when,yes,no} => Json::object().set("kind",Json::str("SELECT"))
+                .set("when",when.to_json()).set("then",yes.as_deref().map_or(Json::Null,Operand::to_json))
+                .set("else",no.as_deref().map_or(Json::Null,Operand::to_json)),
+            Operand::ExitSlice(s) => s.source.clone(),
+            Operand::ExitEstimate{field,fee_bps} => Json::object().set("kind",Json::str("EXIT_ESTIMATE")).set("field",Json::str(field)).set("fee_bps",Json::int(fee_bps.raw())),
+            Operand::Economic(field) => Json::object().set("kind",Json::str("ECONOMIC")).set("field",Json::str(field.name())),
             Operand::State { name, initial } => Json::object().set("kind",Json::str("STATE"))
                 .set("name",Json::str(name)).set("initial",Json::str(Cash(*initial).to_canonical())),
             Operand::Calc { op, left, right } => Json::object().set("kind",Json::str("CALC"))
@@ -1215,7 +1237,7 @@ impl Operand {
                     Operand::Position => "POSITION",
                     Operand::CashFree => "CASH_FREE",
                     Operand::BaseFree => "BASE_FREE",
-                    Operand::Const(_) | Operand::State { .. } | Operand::Calc { .. } | Operand::Component { .. } | Operand::RawField { .. } => {
+                    Operand::Select{..} | Operand::StrategyOutput(_) | Operand::RustCall(_) | Operand::AdaptiveEma{..} | Operand::ExitSlice(_) | Operand::ExitEstimate{..} | Operand::Economic(_) | Operand::Const(_) | Operand::State { .. } | Operand::Calc { .. } | Operand::Component { .. } | Operand::RawField { .. } => {
                         unreachable!()
                     }
                 }),
@@ -1225,6 +1247,35 @@ impl Operand {
 
     pub fn from_json(value: &Json) -> Result<Operand> {
         Ok(match value.str_field("kind")? {
+            "RUST_CALL" => Operand::RustCall(rust_extension::Call::parse(value)?),
+            "SELECT" => {
+                value.config_fields("SELECT",&["kind","when","then","else"])?;
+                let field=|key| value.get(key).ok_or(EconError::Unsupported("incomplete SELECT operand"));
+                let branch=|key| match field(key)? {
+                    Json::Null=>Ok(None), v=>Operand::from_json(v).map(|o|Some(Box::new(o)))
+                };
+                Operand::Select {when:Box::new(Expr::from_json(field("when")?)?),yes:branch("then")?,no:branch("else")?}
+            }
+            "STRATEGY_OUTPUT" => {
+                value.config_fields("STRATEGY_OUTPUT", &["kind","name"])?;
+                Operand::StrategyOutput(value.str_field("name")?.into())
+            }
+            "ADAPTIVE_EMA" => {
+                value.config_fields("adaptive EMA",&["kind","register","input","period","max_period"])?;
+                let child=|key|Operand::from_json(value.get(key).ok_or_else(||EconError::InvalidJson("missing EMA operand".into()))?).map(Box::new);
+                Operand::AdaptiveEma{register:value.str_field("register")?.into(),input:child("input")?,period:child("period")?,max_period:value.int_field("max_period")?}
+            }
+            "EXIT_SLICE" => Operand::ExitSlice(Box::new(scheduled_exit::Slice::parse(value)?)),
+            "EXIT_ESTIMATE" => {
+                value.config_fields("exit estimate",&["kind","field","fee_bps"])?;
+                let field=value.str_field("field")?;
+                if !matches!(field,"NET_QUOTE"|"FEES"|"IMPACT"|"COST"){return Err(EconError::Unsupported("unknown exit projection"));}
+                Operand::ExitEstimate{field:field.into(),fee_bps:crate::fixed::Bps::new(value.int_field("fee_bps")?)?}
+            }
+            "ECONOMIC" => {
+                value.config_fields("economic input", &["kind", "field"])?;
+                Operand::Economic(EconomicField::parse(value.str_field("field")?)?)
+            }
             "STATE" => Operand::State { name: value.str_field("name")?.into(), initial: Cash::parse(value.str_field("initial")?)?.raw() },
             "CALC" => Operand::Calc { op: Arithmetic::parse(value.str_field("op")?)?,
                 left: Box::new(Operand::from_json(value.get("left").ok_or_else(|| EconError::InvalidJson("missing left operand".into()))?)?),
@@ -1350,8 +1401,10 @@ impl Expr {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleAction {
+    Custom(custom::Spec),
     BuyFakBudget { total_pusd: Operand, price_offset_bps: i64 },
     PlaceNative {
+        dynamic: Option<Box<BoundTerm>>,
         side: Side,
         price: Option<Operand>,
         quantity: Option<Operand>,
@@ -1360,6 +1413,7 @@ pub enum RuleAction {
         native_order: crate::native_order::NativeOrder,
     },
     SetState { name: String, value: Operand },
+    Protect { stop: Operand, take: Operand, price_offset_bps:i64 },
     TargetPosition { quantity: Operand, price_offset_bps: i64 },
     /// Buy with a fraction of free cash (bps) at best ask plus the offset (bps).
     BuyIoc {
@@ -1384,6 +1438,31 @@ pub struct Program {
 }
 
 impl Program {
+    /// Explicit native IOC composition still requires a pinned program, adapter,
+    /// dispatch deadline and grant. A prediction buy must be a funded budget.
+    pub fn supports_native_ioc(&self, venue: &str, product: Product) -> bool {
+        let prediction = product == Product::PredictionClaim;
+        if !matches!((venue, product),
+            ("binance" | "binance-spot", Product::Spot)
+            | ("binance" | "binance-usdm", Product::Perpetual)
+            | ("polymarket", Product::PredictionClaim)
+        ) {
+            return false;
+        }
+        let mut trades = false;
+        for rule in &self.rules {
+            match rule.action {
+                RuleAction::NoOrder | RuleAction::SetState { .. } | RuleAction::Custom(_) => continue,
+                RuleAction::Protect { .. } | RuleAction::SellAllIoc { .. } => {}
+                RuleAction::TargetPosition { .. } | RuleAction::BuyIoc { .. } if !prediction => {}
+                RuleAction::BuyFakBudget { .. } if prediction => {}
+                _ => return false,
+            }
+            trades = true;
+        }
+        trades
+    }
+
     pub fn to_json(&self) -> Json {
         Json::object()
             .set("schema", Json::str(IR_SCHEMA))
@@ -1399,16 +1478,23 @@ impl Program {
                                 .set(
                                     "action",
                                     match &rule.action {
+                                        RuleAction::Custom(spec) => spec.json(),
                                         RuleAction::SetState { name, value } => Json::object().set("kind", Json::str("SET_STATE"))
                                             .set("name",Json::str(name)).set("value",value.to_json()),
+                                        RuleAction::Protect {stop,take,price_offset_bps}=>Json::object()
+                                            .set("kind",Json::str("PROTECT_POSITION_IOC")).set("stop",stop.to_json())
+                                            .set("take",take.to_json()).set("price_offset_bps",Json::int(*price_offset_bps)),
                                         RuleAction::TargetPosition { quantity, price_offset_bps } => Json::object().set("kind", Json::str("TARGET_POSITION_IOC"))
                                             .set("quantity",quantity.to_json()).set("price_offset_bps",Json::int(*price_offset_bps)),
                                         RuleAction::BuyFakBudget {total_pusd,price_offset_bps}=>Json::object().set("kind",Json::str("BUY_FAK_BUDGET"))
                                             .set("total_pusd",total_pusd.to_json()).set("price_offset_bps",Json::int(*price_offset_bps)),
-                                        RuleAction::PlaceNative { side, price, quantity, total_pusd, reduce_only, native_order } => {
+                                        RuleAction::PlaceNative { side, price, quantity, total_pusd, reduce_only, native_order, dynamic } => {
                                             let row = native_order.write(Json::object())
                                                 .set("kind", Json::str("PLACE_NATIVE"))
                                                 .set("side", Json::str(side.as_str()));
+                                            let row = if let Some(d)=dynamic {
+                                                row.set("kind",Json::str("PLACE_NATIVE_BOUND")).set("dynamic_term",d.json())
+                                            } else { row };
                                             let row = match price {
                                                 Some(price) => row.set("price", price.to_json()),
                                                 None => row,
@@ -1472,16 +1558,25 @@ impl Program {
                                 .ok_or_else(|| EconError::InvalidJson("missing when".into()))?,
                         )?,
                         action: match action.str_field("kind")? {
+                            "CUSTOM_STRATEGY" => RuleAction::Custom(custom::Spec::parse(action)?),
                             "SET_STATE" => RuleAction::SetState { name: action.str_field("name")?.into(),
                                 value: Operand::from_json(action.get("value").ok_or_else(|| EconError::InvalidJson("missing state value".into()))?)? },
+                            "PROTECT_POSITION_IOC" => {
+                                action.config_fields("protect position",&["kind","stop","take","price_offset_bps"])?;
+                                let read=|k|Operand::from_json(action.get(k).ok_or_else(||EconError::InvalidJson("missing protective threshold".into()))?);
+                                RuleAction::Protect{stop:read("stop")?,take:read("take")?,price_offset_bps:action.int_field("price_offset_bps")?}
+                            }
                             "TARGET_POSITION_IOC" => RuleAction::TargetPosition {
                                 quantity: Operand::from_json(action.get("quantity").ok_or_else(|| EconError::InvalidJson("missing position target".into()))?)?,
                                 price_offset_bps: action.int_field("price_offset_bps")? },
                             "BUY_FAK_BUDGET" => RuleAction::BuyFakBudget {
                                 total_pusd: Operand::from_json(action.get("total_pusd").ok_or_else(||EconError::InvalidJson("missing pUSD budget".into()))?)?,
                                 price_offset_bps:action.int_field("price_offset_bps")? },
-                            "PLACE_NATIVE" => {
-                                action.config_fields("PLACE_NATIVE rule", &["kind", "side", "price", "quantity", "total_pusd", "reduce_only", "native_order"])?;
+                            "PLACE_NATIVE" | "PLACE_NATIVE_BOUND" => {
+                                let bounded=action.str_field("kind")?=="PLACE_NATIVE_BOUND";
+                                if bounded {
+                                    action.config_fields("PLACE_NATIVE_BOUND rule",&["kind","side","price","quantity","total_pusd","reduce_only","native_order","dynamic_term"])?;
+                                } else { action.config_fields("PLACE_NATIVE rule", &["kind", "side", "price", "quantity", "total_pusd", "reduce_only", "native_order"])?; }
                                 let quantity = action.config_object("quantity")?.map(Operand::from_json).transpose()?;
                                 let total_pusd = action.config_object("total_pusd")?.map(Operand::from_json).transpose()?;
                                 let native_order = crate::native_order::NativeOrder::read(action)?
@@ -1490,6 +1585,10 @@ impl Program {
                                     return Err(EconError::InvalidJson("PLACE_NATIVE needs exactly one sizing form".into()));
                                 }
                                 RuleAction::PlaceNative {
+                                    dynamic: if bounded {
+                                        let term=action.get("dynamic_term").ok_or_else(||EconError::InvalidJson("dynamic_term required".into()))?;
+                                        Some(Box::new(BoundTerm::parse(term,&native_order)?))
+                                    } else {None},
                                     side: Side::parse(action.str_field("side")?)?,
                                     price: action.config_object("price")?.map(Operand::from_json).transpose()?,
                                     quantity,
@@ -1530,18 +1629,28 @@ impl Program {
         let mut initials = BTreeMap::new();
         let mut operands = Vec::new();
         let mut conditions = Vec::new();
-        for rule in &self.rules {
+        for (index,rule) in self.rules.iter().enumerate() {
             conditions.push(&rule.when);
             match &rule.action {
+                RuleAction::Custom(spec) => {
+                    if index!=0 || rule.when != Expr::Always || manifest.schema_version!=COMPONENT_MANIFEST_SCHEMA {
+                        return Err(EconError::Unsupported("CUSTOM_STRATEGY must be the first, unconditional component rule"));
+                    }
+                    operands.extend(spec.inputs.values());
+                }
                 RuleAction::SetState {name,value} => { written.insert(name); operands.push(value); }
+                RuleAction::Protect{stop,take,..}=>operands.extend([stop,take]),
                 RuleAction::TargetPosition {quantity,..} => operands.push(quantity),
-                RuleAction::PlaceNative { price, quantity, total_pusd, .. } => {
+                RuleAction::BuyFakBudget {total_pusd,..} => operands.push(total_pusd),
+                RuleAction::PlaceNative { price, quantity, total_pusd, dynamic, .. } => {
+                    if let Some(d)=dynamic {operands.push(&d.value);}
                     operands.extend(price.iter().chain(quantity.iter()).chain(total_pusd.iter()));
                 }
                 _ => {}
             }
         }
-        while let Some(expr) = conditions.pop() {
+        while !conditions.is_empty() || !operands.is_empty() {
+          while let Some(expr) = conditions.pop() {
             match expr {
                 Expr::Compare {left,right,..} => operands.extend([left,right]),
                 Expr::And(items) | Expr::Or(items) => conditions.extend(items),
@@ -1549,8 +1658,41 @@ impl Program {
                 Expr::Always => {}
             }
         }
-        while let Some(op) = operands.pop() {
+          if let Some(op) = operands.pop() {
             match op {
+                Operand::Select{when,yes,no} => {
+                    if manifest.schema_version!=COMPONENT_MANIFEST_SCHEMA || when.depth()>8 {
+                        return Err(EconError::Unsupported("SELECT requires component manifest and condition depth <= 8"));
+                    }
+                    conditions.push(when.as_ref());
+                    operands.extend(yes.iter().chain(no.iter()).map(Box::as_ref));
+                }
+                Operand::StrategyOutput(name) => {
+                    if !self.custom().is_some_and(|s|s.outputs.contains(name)) {
+                        return Err(EconError::InvalidInput(format!("undeclared custom strategy output {name}")));
+                    }
+                }
+                Operand::RustCall(call) => {
+                    if manifest.schema_version != COMPONENT_MANIFEST_SCHEMA {
+                        return Err(EconError::Unsupported("Rust functions require a component manifest"));
+                    }
+                    operands.extend(call.inputs());
+                }
+                Operand::AdaptiveEma{register,input,period,max_period} => {
+                    if manifest.schema_version!=COMPONENT_MANIFEST_SCHEMA || !(1..=10000).contains(max_period)
+                        || register.is_empty() || !written.contains(register) {
+                        return Err(EconError::InvalidInput("adaptive EMA requires a declared state register and max_period 1..10000".into()));
+                    }
+                    operands.extend([input.as_ref(),period.as_ref()]);
+                }
+                Operand::ExitSlice(s) => {
+                    if manifest.schema_version!=COMPONENT_MANIFEST_SCHEMA || !written.contains(&s.register)
+                        || initials.insert(&s.register,&0).is_some_and(|old|*old!=0) {
+                        return Err(EconError::Unsupported("EXIT_SLICE requires a declared zero-initialized time register"));
+                    }
+                }
+                Operand::Economic(_) | Operand::ExitEstimate{..} if manifest.schema_version != COMPONENT_MANIFEST_SCHEMA =>
+                    return Err(EconError::Unsupported("economic inputs require a component manifest")),
                 Operand::State {name,initial} => {
                     if !written.contains(name) || initials.insert(name,initial).is_some_and(|old| old!=initial) {
                         return Err(EconError::InvalidInput(format!("undefined register or inconsistent initial value for {name}")));
@@ -1565,10 +1707,15 @@ impl Program {
                 _ => {}
             }
         }
+        }
         Ok(initials.into_iter().map(|(name,value)| (name.clone(),*value)).collect())
     }
 
     pub fn verify(&self, manifest: &StrategyManifest) -> Result<()> {
+        if self.requires_external_strategy() && manifest.mode_compat.iter().any(|m|m=="LIVE")
+            && (manifest.native_program_digest != Some(self.digest()) || manifest.order_deadline_ns.is_none()) {
+            return Err(EconError::Unsupported("Python execution requires a pinned program and deadline"));
+        }
         if let Some(digest) = manifest.native_program_digest {
             if self.digest() != digest {
                 return Err(EconError::InvalidInput("native strategy program does not match its approved digest".into()));
@@ -1582,7 +1729,7 @@ impl Program {
             match &rule.action {
                 RuleAction::SetState { name, .. } if name.is_empty() =>
                     return Err(EconError::InvalidInput("state name is empty".into())),
-                RuleAction::BuyFakBudget { .. } | RuleAction::PlaceNative { .. } | RuleAction::SetState { .. } | RuleAction::TargetPosition { .. } if manifest.schema_version != COMPONENT_MANIFEST_SCHEMA =>
+                RuleAction::BuyFakBudget { .. } | RuleAction::PlaceNative { .. } | RuleAction::SetState { .. } | RuleAction::Protect { .. } | RuleAction::TargetPosition { .. } if manifest.schema_version != COMPONENT_MANIFEST_SCHEMA =>
                     return Err(EconError::Unsupported("dynamic actions require a component manifest")),
                 RuleAction::BuyIoc { cash_bps, .. } if !(1..=10_000).contains(cash_bps) => {
                     return Err(EconError::InvalidInput(
@@ -1596,9 +1743,15 @@ impl Program {
     }
 }
 
+mod bound_term;
+pub use bound_term::BoundTerm;
+mod economic;
+pub use economic::{EconomicField, EconomicInputs};
+
 /// Read-only account view handed to the strategy; never capital authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AccountView {
+    pub economic: Option<EconomicInputs>,
     pub cash_free: i128,
     pub base_free: i128,
     pub position: i128,
@@ -1859,7 +2012,7 @@ impl StrategyEngine for NativeProgramEngine {
                 continue;
             }
             match rule.action {
-                RuleAction::BuyFakBudget { .. } | RuleAction::PlaceNative { .. } | RuleAction::SetState { .. } | RuleAction::TargetPosition { .. } =>
+                RuleAction::Custom(_) | RuleAction::BuyFakBudget { .. } | RuleAction::PlaceNative { .. } | RuleAction::SetState { .. } | RuleAction::Protect { .. } | RuleAction::TargetPosition { .. } =>
                     return Err(EconError::Unsupported("dynamic actions require a component manifest")),
                 RuleAction::NoOrder => {}
                 RuleAction::BuyIoc {
@@ -2021,7 +2174,7 @@ mod tests {
             },
             logical_time: LogicalTime::new(TimelineId::new("tl").unwrap(), seq as i64),
             features: std::collections::BTreeMap::new(),
-            account: AccountView {
+            account: AccountView { economic: None,
                 cash_free: Cash::parse("1000").unwrap().raw(),
                 base_free: 0,
                 position: 0,

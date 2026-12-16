@@ -208,7 +208,19 @@ fn account_read_refusal_preserves_code_without_echoing_response() {
     assert!(account_read_refusal("/api/v3/account", 403, &Json::Null).to_string().contains("HTTP 403, Binance code unavailable"));
 }
 
+type SymbolRules = std::sync::RwLock<BTreeMap<InstrumentId,(String,Option<Arc<TradingRules>>)>>;
+impl Scope {
+    fn includes(&self,id:&InstrumentId)->bool {
+        self.instruments.contains(id) || self.extra.read().is_ok_and(|rows|rows.contains_key(id))
+    }
+    fn symbols(&self)->Result<BTreeSet<InstrumentId>> {
+        let mut all=self.instruments.clone();
+        all.extend(self.extra.read().map_err(|_|invalid("symbol registry unavailable"))?.keys().cloned());
+        Ok(all)
+    }
+}
 struct Scope {
+    extra: SymbolRules,
     live: bool,
     perp_hedge_mode: bool,
     venue: VenueId,
@@ -239,7 +251,7 @@ impl NativeOrder {
             Some(_) => Product::parse(message.str_field("product")?)?,
         };
         let instrument = InstrumentId::new(message.str_field("instrument")?)?;
-        if product != scope.product || !scope.instruments.contains(&instrument) {
+        if product != scope.product || !scope.includes(&instrument) {
             return Err(invalid("native execution scope mismatch"));
         }
         let options = match (product, message.get("perp_options")) {
@@ -757,30 +769,12 @@ impl Client {
                         let code = response.body.int_field("code").unwrap_or(0);
                         // Duplicate client ID, timeout, generic engine errors and rate limits
                         // cannot prove execution did not happen. Query them by the original ID.
-                        if matches!(
-                            code,
-                            -1013
-                                | -1021
-                                | -1022
-                                | -1100
-                                | -1102
-                                | -1111
-                                | -1116
-                                | -1121
-                                | -2014
-                                | -2015
-                                | -2019
-                                | -2021
-                                | -2022
-                                | -4061
-                                | -4062
-                                | -4120
-                        ) {
+                        if let Some(reason) = reports::rejection_reason(client.scope.product, code, &response.body) {
                             reports.push(tracked.report(
                                 &client.scope,
                                 Kind::Rejected,
                                 jsonutil::now_ns(),
-                                &format!("binance:reject:{code}"),
+                                &format!("binance:reject:{code}:{reason}"),
                             ));
                             (client.sink)(VenueAdapterEvent::Reports(reports));
                             return None;
@@ -836,6 +830,8 @@ impl Client {
 }
 
 pub struct BinanceTransport {
+    staged_symbol: Mutex<Option<(InstrumentId,String,Option<Arc<TradingRules>>)>>,
+    primary_symbol: String,
     scheduler: crate::reconciliation::Scheduler,
     client: Arc<Client>,
     capability: String,
@@ -869,7 +865,7 @@ impl BinanceTransport {
         {
             return Err(invalid("invalid controlled peer credentials"));
         }
-        let scope = Scope {
+        let scope = Scope { extra: Default::default(),
             live: config.mode == myrmeon_core::ids::Mode::Live,
             perp_hedge_mode: config.perp_hedge_mode,
             venue: VenueId::new(&config.venue_name)?,
@@ -921,7 +917,7 @@ impl BinanceTransport {
             config.product.as_str(),
             myrmeon_platform::ipc::new_session_token()
         );
-        let portfolio_http = if config.capital_management && config.product == Product::Perpetual
+        let portfolio_http = if (config.capital_management || config.personal_books()) && config.product == Product::Perpetual
             && matches!(&native.endpoint, Endpoint::Official(_)) {
             Some(Http::binance_portfolio_read(native.timing.timeout)
                 .map_err(|_| invalid("official Binance portfolio TLS initialization failed"))?)
@@ -954,11 +950,17 @@ impl BinanceTransport {
                 }
             }
         }
-        Ok(Arc::new(Self {client: Arc::new(client), capability,
+        Ok(Arc::new(Self {staged_symbol:Default::default(), client: Arc::new(client), primary_symbol: config.instrument.clone(), capability,
             scheduler: crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))? }))
     }
 
     fn load_trading_rules(client: &mut Client, config: &ServiceConfig) -> Result<()> {
+        client.rules=Self::checked_rules(client,config)?;
+        Ok(())
+    }
+
+    fn checked_rules(client:&Client,config:&ServiceConfig)->Result<BTreeMap<InstrumentId,TradingRules>> {
+        let mut rules=BTreeMap::new();
         client.verify_position_mode()?;
         let public = ureq::Agent::new_with_config(ureq::config::Config::builder().proxy(crate::exchange_network::http_proxy().map_err(|_| invalid("invalid exchange proxy"))?).max_redirects(0).timeout_global(Some(client.http.timeout)).build());
         let (url, protocol) = if config.product == Product::Spot {
@@ -999,7 +1001,7 @@ impl BinanceTransport {
                     symbols.iter().any(|item| item.as_str() == Some(symbol.as_str()))
                 }))
             });
-            client.rules.insert(InstrumentId::new(symbol)?, TradingRules {
+            rules.insert(InstrumentId::new(symbol)?, TradingRules {
                 grid: rule,
                 order_types: options(row, "orderTypes")?.ok_or_else(|| invalid("missing Binance symbol order types"))?,
                 time_in_force: options(row, "timeInForce")?,
@@ -1017,7 +1019,34 @@ impl BinanceTransport {
                 spot_peg: spot && row.config_bool("pegInstructionsAllowed")?.unwrap_or(false),
             });
         }
-        account::risk_settings(client,config)
+        account::risk_settings(client,config,&mut rules)?;
+        Ok(rules)
+    }
+
+    pub(crate) fn stage_symbol(&self,c:&ServiceConfig,id:&InstrumentId,base:&str)->Result<()> {
+        if self.client.scope.includes(id) {return Ok(())}
+        let mut candidate=c.clone();
+        candidate.instrument=id.as_str().to_owned();
+        candidate.base=base.to_owned();
+        candidate.spot_instruments.clear();
+        if c.product==Product::Perpetual {
+            account::verify_capital_usdm_scope(&self.client,&candidate)
+                .map_err(|_|invalid("unverified dynamic USD-M wallet terms"))?;
+        } else { self.check_discount(id)?; }
+        let rule=if self.client.scope.live {
+            Some(Arc::new(Self::checked_rules(&self.client,&candidate)?.remove(id)
+                .ok_or_else(||invalid("missing dynamic symbol rules"))?))
+        } else { None };
+        *self.staged_symbol.lock().map_err(|_|invalid("symbol staging"))?=Some((id.clone(),base.to_owned(),rule));
+        Ok(())
+    }
+
+    pub(crate) fn publish_symbol(&self,id:&InstrumentId)->Result<()> {
+        if self.client.scope.includes(id){return Ok(())}
+        let (_,base,rule)=self.staged_symbol.lock().map_err(|_|invalid("symbol staging"))?.take()
+            .filter(|(key,_,_)|key==id).ok_or_else(||invalid("missing checked symbol"))?;
+        self.client.scope.extra.write().map_err(|_|invalid("symbol publication"))?.insert(id.clone(),(base,rule));
+        Ok(())
     }
 
     pub(crate) fn verify_live_opening(&self, config: &ServiceConfig) -> Result<()> {
@@ -1028,7 +1057,12 @@ impl BinanceTransport {
         if self.client.scope.product != Product::Spot {
             return Err(invalid("capital Spot fee proof requires a Spot account"));
         }
-        for instrument in &self.client.scope.instruments {
+        for instrument in &self.client.scope.symbols()? { self.check_discount(instrument)?; }
+        Ok(())
+    }
+
+    fn check_discount(&self,instrument:&InstrumentId)->Result<()> {
+        {
             let commission = self.client.read_query(RequestSpec {
                 method: Method::GET,
                 path: "/api/v3/account/commission",
@@ -1055,7 +1089,7 @@ impl BinanceTransport {
     }
 
     pub(crate) fn capital_usdm_funding(&self, from: u64, through: u64) -> Result<Json> {
-        account::capital_funding_window(&self.client, from, through)
+        account::capital_funding_window(&self.client, &self.primary_symbol, from, through)
     }
 
     pub(crate) fn bind_live_origin(&self, fresh: bool, opening: myrmeon_core::ids::Digest) -> Result<()> {
@@ -1105,7 +1139,7 @@ impl VenueTransport for BinanceTransport {
         if intent.account() != &scope.account
             || target.venue != scope.venue
             || target.product != scope.product
-            || !scope.instruments.contains(&target.instrument)
+            || !scope.includes(&target.instrument)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -1172,6 +1206,12 @@ impl VenueTransport for BinanceTransport {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if let Some(rule) = self.client.rules.get(&order.instrument) {
             rule.validate(&order).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        }
+        if !self.client.scope.instruments.contains(&order.instrument) {
+            let rule=self.client.scope.extra.read().map_err(|_|io::ErrorKind::PermissionDenied)?
+                .get(&order.instrument).and_then(|(_,rule)|rule.clone());
+            if let Some(rule)=rule {rule.validate(&order).map_err(io::Error::other)?;}
+            else if self.client.scope.live { return Err(io::ErrorKind::PermissionDenied.into()); }
         }
         let spec = RequestSpec::place(self.client.scope.product, &order).map_err(io::Error::other)?;
         // An accepted terminal cumulative may still need individual trades when its OMS

@@ -12,6 +12,7 @@ use crate::fixed::{Cash, Price, Qty};
 use crate::ids::{Digest, InstrumentId, Mode, Product, Side, VenueId};
 use crate::json::Json;
 use crate::time::LogicalTime;
+pub mod custom;
 
 /// Market channel kinds a source binding can declare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,6 +27,7 @@ pub enum ChannelKind {
     PerpFunding,
     PerpOpenInterest,
     Observation,
+    Custom,
 }
 
 impl ChannelKind {
@@ -41,6 +43,7 @@ impl ChannelKind {
             ChannelKind::PerpFunding => "PERP_FUNDING",
             ChannelKind::PerpOpenInterest => "PERP_OPEN_INTEREST",
             ChannelKind::Observation => "OBSERVATION",
+            ChannelKind::Custom => "CUSTOM",
         }
     }
 
@@ -56,6 +59,7 @@ impl ChannelKind {
             "PERP_FUNDING" => ChannelKind::PerpFunding,
             "PERP_OPEN_INTEREST" => ChannelKind::PerpOpenInterest,
             "OBSERVATION" => ChannelKind::Observation,
+            "CUSTOM" => ChannelKind::Custom,
             other => return Err(EconError::InvalidInput(format!("unknown market channel {other}"))),
         })
     }
@@ -91,6 +95,11 @@ pub struct SourceBinding {
 
 impl SourceBinding {
     pub fn validate(&self) -> Result<()> {
+        if self.channel == ChannelKind::Custom {
+            custom::check_binding(self)?;
+        } else if self.venue.as_str() == "custom" {
+            return Err(EconError::Unsupported("custom sources are read-only observations"));
+        }
         if self.alias.is_empty() || self.alias.len() > 64 {
             return Err(EconError::InvalidInput("invalid source alias".into()));
         }
@@ -205,6 +214,7 @@ impl Continuity {
 /// unified struct is used and unavailable fields are simply absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarketPayload {
+    Custom(Arc<custom::Fields>),
     Book {
         /// Compact immutable view produced by applying this occurrence at the source.
         /// Only calculation and its private checkpoint use this sidecar. The wire
@@ -362,6 +372,7 @@ impl MarketPayload {
                     },
                 ),
             MarketPayload::Empty => Json::object().set("kind", Json::str("EMPTY")),
+            MarketPayload::Custom(fields) => Json::object().set("kind", Json::str("CUSTOM")).set("fields",fields.json().clone()),
         }
     }
 
@@ -430,6 +441,8 @@ impl MarketPayload {
                 },
             },
             "EMPTY" => MarketPayload::Empty,
+            "CUSTOM" => MarketPayload::Custom(Arc::new(custom::Fields::parse(value.get("fields")
+                .ok_or_else(||EconError::InvalidInput("missing custom fields".into()))?)?)),
             other => return Err(EconError::InvalidInput(format!("unknown payload kind {other}"))),
         })
     }
@@ -453,6 +466,7 @@ impl MarketPayload {
             MarketPayload::PerpOpenInterest { .. } => ChannelKind::PerpOpenInterest,
             MarketPayload::Observation { .. } => ChannelKind::Observation,
             MarketPayload::Empty => ChannelKind::Observation,
+            MarketPayload::Custom(_) => ChannelKind::Custom,
         }
     }
 }
@@ -543,6 +557,17 @@ impl NormalizedMarketEvent {
 
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
+        if self.binding.channel == ChannelKind::Custom || self.kind == ChannelKind::Custom {
+            if self.kind != ChannelKind::Custom || self.binding.channel != self.kind
+                || self.schema_version != self.binding.schema_version
+                || self.source_generation == 0 || self.source_sequence == 0
+                || self.source_generation > i64::MAX as u64 || self.source_sequence > i64::MAX as u64
+                || self.received_at_ns < 0 || self.received_at_ns > self.available_at_ns
+                || self.occurred_at_ns.is_some_and(|v|v < 0)
+                || !matches!(&self.payload, MarketPayload::Custom(f) if f.matches(&self.binding)) {
+                return Err(EconError::InvalidInput("custom event does not match binding or clock".into()));
+            }
+        }
         if self.kind != self.payload.channel()
             && !(self.kind == ChannelKind::BookSnapshot
                 && matches!(self.payload, MarketPayload::Book { .. }))
@@ -606,7 +631,7 @@ impl NormalizedMarketEvent {
         let lt = value
             .get("logical_time")
             .ok_or_else(|| EconError::InvalidJson("missing logical_time".into()))?;
-        Ok(NormalizedMarketEvent {
+        let event = NormalizedMarketEvent {
             binding: SourceBinding::from_json(
                 value
                     .get("binding")
@@ -638,7 +663,15 @@ impl NormalizedMarketEvent {
                     .get("payload")
                     .ok_or_else(|| EconError::InvalidJson("missing payload".into()))?,
             )?,
-        })
+        };
+        if event.kind == ChannelKind::Custom || event.binding.channel == ChannelKind::Custom
+            || matches!(event.payload, MarketPayload::Custom(_)) {
+            event.validate()?;
+            if value.str_field("digest")? != event.digest().hex() {
+                return Err(EconError::InvalidInput("custom event digest mismatch".into()));
+            }
+        }
+        Ok(event)
     }
 }
 

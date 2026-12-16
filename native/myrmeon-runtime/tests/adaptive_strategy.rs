@@ -10,6 +10,39 @@ use myrmeon_core::{
 };
 use mc_support::*;
 
+#[test]
+fn protective_stop_survives_checkpoint_and_waits_for_terminal_evidence() {
+    let book = spot_book(1000);
+    let plan = plan(vec![],vec![]);
+    let manifest = component_manifest(plan.clone(),vec![book.clone()],vec![ChannelKind::BookSnapshot],Product::Spot,vec!["SPOT_IOC"]);
+    let p = program(vec![Json::object().set("id",Json::str("exit"))
+        .set("when",Json::object().set("kind",Json::str("ALWAYS")))
+        .set("action",Json::object().set("kind",Json::str("PROTECT_POSITION_IOC"))
+            .set("stop",constant("95")).set("take",constant("105")).set("price_offset_bps",Json::int(0)))]);
+    let mut running = engine(p.clone(), &manifest, &plan);
+    let mut state = WorkerState::default();
+    for (i,bid,qty,working,exit) in [(1,"90","1","0",true),(2,"100","0.4","0.4",false),
+        (3,"100","0.4","0",true),(4,"100","0","0",false),(5,"100","1","0",false)] {
+        let t = i as i64 * 10;
+        let mut step = input(cut(t,bid,"101",None,i),t,vec![book_event(book.clone(),i,t,bid,"101")],"1000",qty);
+        let mut row=Json::object();
+        for key in ["POSITION_AVG_ENTRY_PRICE","POSITION_COST_BASIS","REALIZED_PNL","CASH_RESERVED",
+            "PROJECTED_POSITION","PENDING_NET_QUANTITY","UNREALIZED_PNL","EXECUTION_SCOPE_EQUITY"] {
+            row=row.set(key,Json::Null);
+        }
+        step.account.economic=myrmeon_core::strategy::EconomicInputs::decode(&row.set("OPEN_ORDER_QUANTITY",Json::str(working)));
+        step.account.position=Cash::parse(qty).unwrap().raw();
+        step.account.projected_position=Some(step.account.position);
+        let draft=running.on_event(&mut state,&step,&virtual_clock(t)).unwrap();
+        if exit {
+            assert!(matches!(&draft.actions[..],[Action::PlaceIoc{side:Side::Sell,qty:q,..}] if Cash::from(*q).raw()==step.account.position));
+        } else {assert_eq!(draft.actions,vec![Action::NoOrder]);}
+        let snapshot=running.snapshot(&state);
+        running=engine(p.clone(),&manifest,&plan);
+        state=running.restore(&snapshot,0).unwrap();
+    }
+}
+
 fn adaptive_program(increment: &str) -> Program {
     let when = compare(raw_operand("spot-book", "best_bid"), "GT", constant("90"));
     let previous = Json::object().set("kind", Json::str("STATE"))

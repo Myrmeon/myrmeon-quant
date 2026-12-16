@@ -76,6 +76,7 @@ mcp/myrmeon_mcp_policy.py
 mcp/myrmeon_mcp_polymarket.py
 mcp/myrmeon_mcp_proc.py
 mcp/myrmeon_mcp_product.py
+mcp/myrmeon_proposals.py
 mcp/myrmeon_mcp_workbench.py
 mcp/myrmeon_mcp_experiments.py
 mcp/myrmeon_mcp_segments.py
@@ -149,6 +150,7 @@ mcp/skills/myrmeon-parent/SKILL.md
 mcp/skills/myrmeon-parent/references/prediction.md
 mcp/skills/myrmeon-parent/references/workspace.md
 mcp/skills/myrmeon-parent/templates/reviewer-activation.json
+mcp/skills/myrmeon-parent/templates/reviewer-response.json
 mcp/skills/myrmeon-parent/templates/reviewer-update.json
 mcp/templates/research-report.md
 desktop/bridge/workbench_bridge.py => desktop/bridge/workbench_bridge.py
@@ -175,3 +177,39 @@ tools/research/polymarket/project_capture.py
 tools/research/polymarket/record_reader.py
 tools/research/polymarket/replay_segments.py
 tools/research/polymarket/stream.py
+
+desktop/bridge/operator_live.py => desktop/bridge/operator_live.py
+release/runtime/Initialize-OperatorWorkspace.ps1 => scripts/Initialize-OperatorWorkspace.ps1
+release/runtime/Start-OperatorWorkbench.ps1 => scripts/Start-OperatorWorkbench.ps1
+docs/manual-live.md => docs/manual-live.md
+docs/manual-live-contract.schema.json => docs/manual-live-contract.schema.json
+examples/manual-live/polymarket-single.synthetic.json => examples/manual-live/polymarket-single.synthetic.json
+examples/manual-live/binance-spot-exit.synthetic.json => examples/manual-live/binance-spot-exit.synthetic.json
+examples/manual-live/binance-perp-exit.synthetic.json => examples/manual-live/binance-perp-exit.synthetic.json
+examples/manual-live/README.md => examples/manual-live/README.md
+docs/wind-down-design.md => docs/wind-down-design.md
+docs/custom-strategies.md
+docs/local-order-groups.md
+examples/exit-group.synthetic.json
+docs/exit-schedule.md
+docs/python-worker-isolation.md
+examples/exit-schedule.synthetic.json
+tools/research/prepare_paper_callback.py
+tools/research/paper_exit_group.py
+tools/research/myrmeon_strategy.py
+tools/research/myrmeon_source.py
+tools/research/myrmeon_intents.py
+tools/research/rust-strategy/Cargo.toml
+tools/research/rust-strategy/src/lib.rs
+examples/custom-strategy/process/Cargo.lock
+examples/custom-strategy/process/Cargo.toml
+examples/custom-strategy/process/src/main.rs
+docs/custom-observations.md
+tools/research/myrmeon_callback_host.py
+tools/research/myrmeon_export.py
+examples/custom-strategy/README.md
+examples/custom-strategy/run.py
+examples/custom-strategy/inventory_target.py
+examples/custom-strategy/inventory_events.py
+examples/custom-strategy/contract.py
+tools/check_custom_strategy.py

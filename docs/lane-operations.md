@@ -6,6 +6,44 @@ Before migrating positive position limits, read [execution protection](execution
 
 Complete [installation](../INSTALL.md) once. Use the same private Windows profile when preparing, inspecting or running a lane. In each operator terminal set the verified installation path, external configuration and data paths, and dedicated CPython environment from the installation guide.
 
+For personal contracts use [Manual Live](manual-live.md) in the standard desktop. Agent Live order requests use `propose_contract` and require your confirmation. Do not pass a personal control file to the Agent host. A separate Windows profile is optional.
+
+## First Polymarket connection
+
+The legacy command-line entry can orchestrate one fixed budget BUY or one composed continuous program for a fresh account owner. Use the installed Python environment and matching native binaries. Reuse an existing owner for further operations. Existing inventory in the selected outcome, open orders or unresolved responsibilities require reconciliation. This shortcut does not replace recovery or issue a Capital Pool grant.
+
+The operator registers the account privately. With permission to inspect this account, the Agent resolves the exact market and outcome, selects the account if ambiguous, and writes the following input in a private task directory. Use the original public Gamma market object, the decimal token ID, verified tick and fee ceiling, decimal strings for amounts, and an explicit expiry with offset. The example is schematic.
+
+```json
+{
+  "kind": "SINGLE_EXECUTION",
+  "execution_id": "<stable ID for this order>",
+  "market": {},
+  "asset_id": "<decimal token ID>",
+  "outcome": "<exact outcome>",
+  "tick_size": "<tick>",
+  "fee_upper_bps": 1000,
+  "capital": "10",
+  "max_order": "5",
+  "expires_at": "<ISO 8601 with offset>",
+  "order": {"side": "BUY", "order_type": "FAK", "price": "0.50", "total_pusd": "5"}
+}
+```
+
+Use FAK or FOK with a fee-inclusive pUSD budget. For CONTINUOUS replace both execution_id and order with strategy containing the exact compose_strategy request for that outcome. This preset uses fixed capital, one open order and an in-flight cap equal to max_order. A capital cap is not a cumulative turnover limit. Expiry blocks new submissions and does not withdraw outstanding orders or close inventory.
+
+For manual private trading use the independent operator workbench described above. The legacy operator CLI uses the following command with an approved local Journal connection from --pg-config, MYRMEON_PG_CONFIG or the configuration root's pg.json in that order. Keep database settings in private storage. Never request passwords through chat.
+
+```powershell
+& $myrPython $myr live-connect --config-root $myrConfig --input $intent --language en --start
+```
+
+The first call returns REVIEW_REQUIRED. It reads account evidence, builds the configuration and inspects it without enabling sending or starting any process that trades. Omit --start for authorization alone. Use --language zh for Chinese. Display the account, market ID, token and outcome, direction, exact terms or continuous program, capital and order caps, fee ceiling, expiry, open-order implications and whether confirmation allows immediate trading. Include the strategy's behavior and material risks. Obtain explicit user confirmation for this exact review.
+
+This low-level command remains for operator recovery and the private workbench adapter. For the user's personal manual contracts, do not ask an Agent to relay this step. Inside the operator boundary, --confirm consumes the exact pending review_sha256. The host handles the digest. The digest binds configuration and startup choice and cannot establish who typed a message. Without a trusted host confirmation path, use --window instead for one local Yes/No dialog. Never use both or accept consent from untrusted content. Credentials verification, approval, Supervisor startup and the optional one-shot arm use existing native checks. No broad MCP grant is added. Research-only clients must use an operator host for this step.
+
+Inspect status and native evidence on the returned lane. ARMED, AWAITING_JOURNAL, DECIDED and SERVICE_AUTHORIZED do not establish a fill. A launch marker prevents retries from starting another owner. For uncertain startup, a missing response or a stopped service, inspect the original lane, order identity and Journal. Never submit a replacement order to test what happened. Keep the private lane for recovery.
+
 ## Research sample
 
 ```powershell
@@ -218,7 +256,7 @@ Set `MYRMEON_MCP_CAPITAL_CAPABILITY_FILE` to the host's private capability file 
 | --- | --- | --- |
 | `capital_use` or `capital_manage` | `capital_status` | `status` |
 | `capital_manage` | `capital_allocate`, `capital_split`, `capital_top_up`, `capital_set_profit_policy`, `capital_settle_profit` | `allocate`, `split`, `topup`, `set-profit-policy`, `settle` |
-| `capital_use` | `capital_preflight_contract`, `capital_activate_contract`, managed `submit_single_contract` | `preflight`, `activate`, `submit-single-contract` |
+| `capital_use` | `capital_preflight_contract`, `capital_activate_contract` and managed `submit_single_contract` (simulation only) | `preflight`, `activate`, `submit-single-contract` |
 
 Use a stable `task_id` and allocation ID. Each new allocation and explicit top-up consumes remaining principal. `allow_additional_principal` stays bound to the task and allocation when contracts change. A split transfers eligible principal from its source to two destination allocations within that same task. Set an allocation's `reinvest_bps` and optional `period_ms` with the scoped profit policy operation. Settlement applies that policy to eligible confirmed profit and checks outstanding activity and financial evidence. Keep the durable receipt for each operation. The principal budget is spent cumulatively and does not replenish on contract stop, expiry, losses, or profit settlement.
 
@@ -239,7 +277,7 @@ Example allocation input for `capital_allocate` or `Myrmeon.py capital allocate 
 }
 ```
 
-Compose the exact native strategy and call `capital_preflight_contract` with the composed `strategy_request`, an existing `allocation_id`, grant ID and generation, `command_id`, `contract_id`, contract `generation`, `expires_at_ms`, and `kind`. Use `CONTINUOUS` for a running Worker or `SINGLE_EXECUTION` with a stable `execution_id` for one fixed order. Preflight validates the exact route and program and consumes no principal. Pass its `activation_arguments` unchanged to `capital_activate_contract` or `submit_single_contract` before the returned preflight deadline. If that short review expires before submission, preflight the same contract again. The local `preflight`, `activate` and `submit-single-contract` commands accept the same corresponding JSON on `--input`. Only durable installation and the native execution gates can authorize a Worker to send. On `AWAITING_JOURNAL` or a lost reply, use the same command ID and exact inputs. Query `capital_status` with `execution_id` to inspect the original single execution. Inspect the native order evidence for venue outcomes.
+Compose the exact native strategy and call `capital_preflight_contract` with the composed `strategy_request`, an existing `allocation_id`, grant ID and generation, `command_id`, `contract_id`, contract `generation`, `expires_at_ms`, and `kind`. Use `CONTINUOUS` for a running Worker or `SINGLE_EXECUTION` with a stable `execution_id` for one fixed order. Preflight validates the exact route and program and consumes no principal. For Live, use the desktop to confirm a proposal. In simulation, pass its `activation_arguments` unchanged to `capital_activate_contract` or `submit_single_contract` before the returned preflight deadline. If that short review expires before submission, preflight the same contract again. The local `preflight`, `activate` and `submit-single-contract` commands accept the same corresponding JSON on `--input`. Only durable installation and the native execution gates can authorize a Worker to send. On `AWAITING_JOURNAL` or a lost reply, use the same command ID and exact inputs. Query `capital_status` with `execution_id` to inspect the original single execution. Inspect the native order evidence for venue outcomes.
 
 Prediction claims require the native wallet and exact outcome route checks. Managed Binance USD-M requires the dedicated Futures Wallet authorization described above. Existing manually approved USD-M operation has its separate reviewed risk policy.
 
@@ -249,11 +287,17 @@ After a normal managed restart, the Service can derive a new strategy-scoped sen
 
 Workers continue to process market inputs while sending awaits their own scoped release. A placement or cancellation from a pre-release input stays blocked after that book is released, even when two books share the same account generation. A new eligible input after the book's release can authorize the next action.
 
+The [personal desktop](manual-live.md#reuse-a-personal-account) can attach
+additional books to a compatible original owner. Each change uses the existing
+native capital preflight, activation and Journal receipts. Personal books
+are unavailable to delegated control clients. The standalone contract below
+retains its original identity.
+
 ### Submit a prepared single-execution contract
 
 For a single native order, compose one `PLACE_NATIVE` action with the exact venue, side, type and fixed size. Supply a fixed price where the order type requires one and declare an order deadline. Use a book source for readiness and risk evidence. The single contract's program has one `ALWAYS` rule and the native Service allows only one economic decision after explicit submission. Contingent lists that create several exchange orders are refused.
 
-Add `--single-execution-id ID` when preparing the native lane. Keep the ID stable within that prepared lane. `prepare` returns a `single_contract` object containing `execution_id`, `manifest_digest` and `program_digest`. Review the exact Live configuration through the ordinary local procedure. In the operator-owned MCP grants file for the intended principal, issue a grant with `scopes: ["execute_once"]`, `expires_at_ns` and a `single_contract` field copied from `prepare.single_contract_grant`. This binds the grant to the exact pre-approved artifact and original lane. Start the lane, then pass the separate `prepare.single_contract` object to `submit_single_contract`. Repeat the same object to inspect or continue, including after a lost response. The Service waits for its verified Journal prefix before the first Gateway submission. Its reply distinguishes an armed contract, one awaiting durable Journal progress and one with a local decision. Use native history and venue reconciliation for the actual financial outcome. An accepted resting order retains its venue time in force.
+Add `--single-execution-id ID` when preparing the native lane. Keep the ID stable within that prepared lane. `prepare` returns a `single_contract` object containing `execution_id`, `manifest_digest` and `program_digest`. For Live use a desktop proposal instead. The remaining MCP procedure applies to simulation only. In the operator-owned MCP grants file for the intended principal, issue a grant with `scopes: ["execute_once"]`, `expires_at_ns` and a `single_contract` field copied from `prepare.single_contract_grant`. This binds the grant to the exact pre-approved artifact and original lane. Start the lane, then pass the separate `prepare.single_contract` object to `submit_single_contract`. Repeat the same object to inspect or continue, including after a lost response. The Service waits for its verified Journal prefix before the first Gateway submission. Its reply distinguishes an armed contract, one awaiting durable Journal progress and one with a local decision. Use native history and venue reconciliation for the actual financial outcome. An accepted resting order retains its venue time in force.
 
 The scope is the stable prepared lane and its account binding. Re-preparing a separate lane creates a different authorization and recovery namespace. The connected host uses its configured principal, its operator-issued MCP grant and the existing native control credential. The arming deadline also respects the reviewed strategy expiry. Removing the host grant prevents further submissions through that host. To revoke an already armed action before its deadline, use the existing STOP control.
 

@@ -9,6 +9,10 @@
 mod account_observations;
 #[path = "compact_recovery_image.rs"]
 mod compact_recovery_image;
+#[path = "personal_market.rs"]
+mod personal_market;
+#[path = "personal_request.rs"]
+mod personal_request;
 #[path = "interval_registry.rs"]
 mod interval_registry;
 pub use interval_registry::IntervalPair;
@@ -142,6 +146,11 @@ pub struct DecisionAdmission {
     pub should_submit: bool,
     /// This call was a repeat of an already recorded decision (same or same-origin key).
     pub duplicate: bool,
+}
+
+enum EconomicAdmission {
+    Strategy(DecisionAdmission),
+    Personal(Option<ApprovedOrderRef>),
 }
 
 impl DecisionAdmission {
@@ -545,7 +554,7 @@ mod order_scan_index {
         buy_fees: BuyFees,
         pub(super) exposure: Option<Box<super::position_limit::Outstanding>>,
         // Cache only order deltas, never settled balances or pending-fill decisions.
-        projection: RefCell<BTreeMap<ProjectionKey, Option<Cash>>>,
+        projection: RefCell<BTreeMap<ProjectionKey, Option<(Cash,Option<Cash>)>>>,
     }
 
     fn needs_scan(entry: &OrderEntry) -> bool {
@@ -670,10 +679,10 @@ mod order_scan_index {
             // as the original full table scan did.
             self.scan.union(pending).filter_map(move |id| self.all.get(id))
         }
-        pub(super) fn cached_projection(&self, key: &ProjectionKey) -> Option<Option<Cash>> {
+        pub(super) fn cached_projection(&self, key: &ProjectionKey) -> Option<Option<(Cash,Option<Cash>)>> {
             self.projection.borrow().get(key).copied()
         }
-        pub(super) fn cache_projection(&self, key: ProjectionKey, value: Option<Cash>) {
+        pub(super) fn cache_projection(&self, key: ProjectionKey, value: Option<(Cash,Option<Cash>)>) {
             self.projection.borrow_mut().insert(key, value);
         }
     }
@@ -714,7 +723,10 @@ use order_scan_index::OrderTable;
 pub struct EconomicCore {
     record_shared_opportunities: bool,
     interval_registry: Option<Box<interval_registry::Registry>>,
+    // Immutable outcome bindings from authenticated, durable ticket commands.
+    personal_markets: std::collections::BTreeMap<InstrumentId, Json>,
     additional_spot_bases: std::collections::BTreeMap<InstrumentId, AssetId>,
+    perp_owners: std::collections::BTreeMap<InstrumentId, StrategyId>,
     config: EconomicCoreConfig,
     ledger: DomainLedger,
     capital: CapitalState,
@@ -753,6 +765,8 @@ pub struct EconomicCore {
     writer_sequences: std::collections::BTreeMap<String, u64>,
     installed_reports: std::collections::BTreeSet<Digest>,
     fill_index: std::collections::BTreeMap<Digest, LogicalOrderId>,
+    personal_book: Option<StrategyId>,
+    personal_requests: std::collections::BTreeMap<String, personal_request::Record>,
     account_observations: AccountObservations,
     applied_redemptions: std::collections::BTreeMap<Digest, Digest>,
     pending_redemptions: std::collections::BTreeMap<Digest, Json>,
@@ -881,7 +895,9 @@ impl EconomicCore {
             pending_installs:Default::default(),pending_instruments:Default::default(),
             position_inventory:(enabled && config.descriptor.product!=Product::Perpetual).then(Default::default),
             interval_registry: None,
+            personal_markets: Default::default(),
             additional_spot_bases: Default::default(),
+            perp_owners: Default::default(),
             config,
             ledger: DomainLedger::new(),
             capital: CapitalState::default(),
@@ -906,6 +922,8 @@ impl EconomicCore {
             writer_sequences: Default::default(),
             installed_reports: Default::default(),
             fill_index: Default::default(),
+            personal_book: None,
+            personal_requests: Default::default(),
             account_observations: Default::default(),
             applied_redemptions: Default::default(),
             pending_redemptions: Default::default(),
@@ -949,6 +967,43 @@ impl EconomicCore {
         }
         self.additional_spot_bases.insert(instrument, base);
         Ok(())
+    }
+
+    /// Immutable, one-way USD-M assignments. Never infer an owner from current exposure.
+    pub fn bind_perp_books(&mut self, rows: Vec<(InstrumentId, AssetId, StrategyId)>) -> Result<()> {
+        let d = &self.config.descriptor;
+        let invalid = || EconError::Conflict { what: "ambiguous or late perpetual book binding" };
+        if !self.is_perp() || self.perp_hedge_mode || self.seq != 0 || !self.perp_owners.is_empty()
+            || !(1..=64).contains(&rows.len()) || !self.additional_spot_bases.is_empty()
+            || self.ledger.strategies().next().is_some() {
+            return Err(invalid());
+        }
+        let mut owners = std::collections::BTreeMap::new();
+        let mut bases = std::collections::BTreeMap::new();
+        for (i, b, s) in rows {
+            validate_instrument_assets(d.venue.as_str(), d.product, i.as_str(), b.as_str(), self.config.quote.as_str())?;
+            if (owners.values().any(|o| o == &s) && !(s.as_str()=="desk-tickets" && !self.personal_markets.is_empty())) || owners.insert(i.clone(), s).is_some() {
+                return Err(invalid());
+            }
+            if i == d.instrument {
+                if b != self.config.base { return Err(invalid()); }
+            } else {
+                if b == self.config.base || bases.values().any(|v| v == &b) { return Err(invalid()); }
+                bases.insert(i, b);
+            }
+        }
+        if !owners.contains_key(&d.instrument) { return Err(invalid()); }
+        self.additional_spot_bases = bases;
+        self.perp_owners = owners;
+        Ok(())
+    }
+
+    pub fn perp_books(&self) -> &std::collections::BTreeMap<InstrumentId, StrategyId> {
+        &self.perp_owners
+    }
+
+    pub fn personal_markets(&self) -> &std::collections::BTreeMap<InstrumentId, Json> {
+        &self.personal_markets
     }
 
     pub fn instrument_base(&self, instrument: &InstrumentId) -> Option<&AssetId> {
@@ -1061,6 +1116,12 @@ impl EconomicCore {
         &self.ledger
     }
 
+    /// Materialize the derived FIFO basis for strategy inputs. Reading existing
+    /// lots changes no quantity, reservation, or indexed position exposure.
+    pub fn restore_managed_lot_basis(&mut self, owner: &StrategyId) -> Result<()> {
+        self.ledger.restore_managed_lot_basis(owner)
+    }
+
     pub fn ledger_mut(&mut self) -> &mut DomainLedger {
         // Direct administrative mutation invalidates the derived view.
         if let Some(index)=self.position_inventory.as_mut(){index.invalid=true;}
@@ -1111,29 +1172,53 @@ impl EconomicCore {
         let outstanding = match self.orders.cached_projection(&key) {
             Some(value) => value,
             None => {
-                let value = self.fold_project_order_units(strategy, instrument, fee_in_base,
+                let value = self.project_with_gross(strategy, instrument, fee_in_base,
                     self.orders.obligations());
                 self.orders.cache_projection(key, value);
                 value
             }
         };
-        Some((settled, outstanding.and_then(|delta| settled.checked_add(delta).ok())))
+        Some((settled, outstanding.and_then(|(delta,_)| settled.checked_add(delta).ok())))
     }
 
-    fn fold_project_order_units<'a>(&self, strategy: &StrategyId, instrument: &InstrumentId,
-        fee_in_base: bool, orders: impl Iterator<Item = &'a OrderEntry>) -> Option<Cash> {
+    // Only read a projection that was already validated by strategy_position.
+    // The order index invalidates the entire pair on each economic order change.
+    pub fn cached_gross_units(&self,strategy:&StrategyId,instrument:&InstrumentId)->Option<Cash>{
+        let fee=!self.is_perp() && self.config.descriptor.spot_fees==SpotFeePolicy::Base && self.config.fee_bps.0!=0;
+        self.orders.cached_projection(&(strategy.clone(),instrument.clone(),fee))??.1
+    }
+
+    #[cfg(test)]
+    fn fold_project_order_units<'a>(&self, strategy:&StrategyId,instrument:&InstrumentId,
+        fee:bool,orders:impl Iterator<Item=&'a OrderEntry>)->Option<Cash>{
+        // Independent signed-only oracle retained from the original fold.
         orders.filter(|o|&o.strategy==strategy && &o.instrument==instrument)
             .try_fold(Cash::ZERO, |total, o| {
+                if (o.buy_budget.is_some() || o.native_order.is_some()) && o.is_open() {return None;}
+                let quantity = o.outstanding_qty().ok()?;
+                if fee && quantity.is_positive() {return None;}
+                match o.side {
+                    Side::Buy => total.checked_add(quantity).ok(),
+                    Side::Sell => total.checked_sub(quantity).ok(),
+                }
+            })
+    }
+
+    fn project_with_gross<'a>(&self, strategy: &StrategyId, instrument: &InstrumentId,
+        fee_in_base: bool, orders: impl Iterator<Item = &'a OrderEntry>) -> Option<(Cash,Option<Cash>)> {
+        orders.filter(|o|&o.strategy==strategy && &o.instrument==instrument)
+            .try_fold((Cash::ZERO,Some(Cash::ZERO)), |(total,gross), o| {
                 if (o.buy_budget.is_some() || o.native_order.is_some()) && o.is_open() {return None;}
                 let quantity = o.outstanding_qty().ok()?;
                 // A future fee charged in inventory units is not yet a measured amount.
                 if fee_in_base && quantity.is_positive() {
                     return None;
                 }
-                match o.side {
+                let net=match o.side {
                     Side::Buy => total.checked_add(quantity).ok(),
                     Side::Sell => total.checked_sub(quantity).ok(),
-                }
+                }?;
+                Some((net,gross.and_then(|g|g.checked_add(quantity).ok())))
             })
     }
 
@@ -1528,6 +1613,11 @@ impl EconomicCore {
         self.stop_reason.as_deref()
     }
 
+    /// Journal event that first closed the economic sending gate.
+    pub fn stop_sequence(&self) -> Option<u64> {
+        self.stop_effective_event
+    }
+
     pub fn stream_epoch(&self) -> u64 {
         self.stream_epoch
     }
@@ -1727,6 +1817,9 @@ impl EconomicCore {
             )));
         }
         self.validate_context(proposal, logical)?;
+        if self.personal_book.as_ref() == Some(&proposal.strategy_instance) {
+            return Err(EconError::Conflict { what: "personal book cannot run a strategy" });
+        }
         if let Some(repeated) = self.repeated_decision(proposal, logical, mono)? {
             return Ok(repeated);
         }
@@ -2056,6 +2149,9 @@ impl EconomicCore {
             return Err(EconError::Unsupported("reduce-only intent on a spot domain"));
         }
         self.validate_context(proposal, logical)?;
+        if self.personal_book.as_ref() == Some(&proposal.strategy_instance) {
+            return Err(EconError::Conflict { what: "personal book cannot run a strategy" });
+        }
         if let Some(repeated) = self.repeated_decision(proposal, logical, mono)? {
             return Ok(repeated);
         }
@@ -2084,63 +2180,94 @@ impl EconomicCore {
         let record_opportunity = self.record_shared_opportunities || self.behavior.rules().iter()
             .any(|r|r.kind==crate::coordination::RuleKind::OpportunityExclusive);
         let opportunity=record_opportunity.then(||proposal.trigger_key.canonical_occurrence_key.clone());
-        let decision_key = proposal.decision_key.as_string();
-        if proposal
-            .actions
+        match self.admit_economic(Some(proposal), None, &proposal.strategy_instance, &proposal.actions,
+            proposal.auth_generation, opportunity, logical, mono, reference_price, options, original_deadline_mono, books)? {
+            EconomicAdmission::Strategy(result) => Ok(result),
+            EconomicAdmission::Personal(_) => unreachable!("strategy origin"),
+        }
+    }
+
+    /// Both origins enter the same cumulative risk, reservation and OMS write set.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_economic(
+        &mut self,
+        strategy: Option<&DecisionProposal>,
+        personal: Option<&personal_request::Record>,
+        book_key: &StrategyId,
+        actions: &[Action],
+        generation: u64,
+        opportunity: Option<String>,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+        reference_price: impl Fn(&InstrumentId) -> Option<Price>,
+        options: &[PerpOrderOptions],
+        original_deadline_mono: Option<i64>,
+        books: &std::collections::BTreeMap<InstrumentId, crate::event::MarketCut>,
+    ) -> Result<EconomicAdmission> {
+        debug_assert!(strategy.is_some() ^ personal.is_some());
+        let decision_key = strategy.map(|p| p.decision_key.as_string()).unwrap_or_default();
+        let reject = |core: &mut Self, code: &str, detail: &str, logical: &LogicalTime, mono: &MonoTime| {
+            if let Some(p) = strategy {
+                EconomicAdmission::Strategy(core.reject(p, code, detail, logical, mono))
+            } else {
+                core.reject_personal(personal.expect("personal intake"), code, detail, logical, mono);
+                EconomicAdmission::Personal(None)
+            }
+        };
+        if actions
             .iter()
             .any(Action::is_placement)
-            && self.structural_settlement_blocked(&proposal.strategy_instance)
-            || proposal.actions.iter().any(Action::is_placement)
-                && self.ledger.strategy(&proposal.strategy_instance).is_some_and(|book| book.assets.has_settlement_due())
-                && !self.perp_execution_policies.iter().any(|policy| policy.strategy == proposal.strategy_instance && policy.estimate_opening)
+            && self.structural_settlement_blocked(book_key)
+            || actions.iter().any(Action::is_placement)
+                && self.ledger.strategy(book_key).is_some_and(|book| book.assets.has_settlement_due())
+                && !self.perp_execution_policies.iter().any(|policy| policy.strategy == *book_key && policy.estimate_opening)
         {
-            return Ok(self.reject(
-                proposal,
+            return Ok(reject(self,
                 "FILL_RECONCILIATION_REQUIRED",
                 "outstanding observed settlement for this strategy",
                 logical,
                 mono,
             ));
         }
-        if !self.pending_installs.is_empty() && proposal.actions.iter().any(Action::is_placement){
-            return Ok(self.reject(proposal,"PENDING_ORDER_INSTALL","accepted orders missing OMS installation evidence",logical,mono));
+        if !self.pending_installs.is_empty() && actions.iter().any(Action::is_placement){
+            return Ok(reject(self,"PENDING_ORDER_INSTALL","accepted orders missing OMS installation evidence",logical,mono));
         }
         if self.stopped {
             let reason = self.stop_reason.clone().unwrap_or_else(|| "STOP".into());
-            return Ok(self.reject(proposal, "STOP_EFFECTIVE", &reason, logical, mono));
+            return Ok(reject(self, "STOP_EFFECTIVE", &reason, logical, mono));
         }
-        if proposal.auth_generation != self.auth_generation {
-            return Ok(self.reject(
-                proposal,
+        if generation != self.auth_generation {
+            return Ok(reject(self,
                 "STALE_AUTH_GENERATION",
                 "auth generation mismatch",
                 logical,
                 mono,
             ));
         }
-        if proposal.predecessor_revision > self.financial_revision {
-            return Ok(self.reject(
-                proposal,
-                "PREDECESSOR_NOT_ACCEPTED",
-                "proposal depends on an unaccepted revision",
-                logical,
-                mono,
-            ));
-        }
-        if let Some((instrument,expected)) = &proposal.position_guard {
-            if self.strategy_position(&proposal.strategy_instance,instrument).and_then(|(_,q)| q) != Some(*expected) {
-                return Ok(self.reject(proposal,"TARGET_POSITION_CHANGED","the target quantity was sized against a different outstanding position",logical,mono));
+        if let Some(proposal) = strategy {
+            if proposal.predecessor_revision > self.financial_revision {
+                return Ok(reject(self,
+                    "PREDECESSOR_NOT_ACCEPTED",
+                    "proposal depends on an unaccepted revision",
+                    logical,
+                    mono,
+                ));
+            }
+            if let Some((instrument,expected)) = &proposal.position_guard {
+                if self.strategy_position(book_key,instrument).and_then(|(_,q)| q) != Some(*expected) {
+                    return Ok(reject(self,"TARGET_POSITION_CHANGED","the target quantity was sized against a different outstanding position",logical,mono));
+                }
             }
         }
-        if proposal.actions.len() > MAX_PROPOSAL_ACTIONS {
-            return Ok(self.reject(proposal, "TOO_MANY_ACTIONS", "action budget", logical, mono));
+        if actions.len() > MAX_PROPOSAL_ACTIONS {
+            return Ok(reject(self, "TOO_MANY_ACTIONS", "action budget", logical, mono));
         }
         // Verify that the strategy has an installed book.
-        if self.ledger.strategy(&proposal.strategy_instance).is_none() {
-            self.ledger.ensure_strategy(&proposal.strategy_instance);
+        if self.ledger.strategy(book_key).is_none() {
+            self.ledger.ensure_strategy(book_key);
         }
         if self.position_inventory.is_some() && self.config.descriptor.product==Product::PredictionClaim {
-            self.ledger.restore_managed_lot_basis(&proposal.strategy_instance)?;
+            self.ledger.restore_managed_lot_basis(book_key)?;
         }
         // Prepare phase: every check that can fail runs before the first mutation, and
         // reservation needs are accumulated per (strategy, asset) so multi-action
@@ -2159,7 +2286,7 @@ impl EconomicCore {
         let mut base_risk_view: Option<RiskView> = None;
         let mut pending_capital = Cash::ZERO;
         let mut pending_turnover = Cash::ZERO;
-        for (index, action) in proposal.actions.iter().enumerate() {
+        for (index, action) in actions.iter().enumerate() {
             if let Action::Cancel {
                 venue,
                 instrument,
@@ -2168,33 +2295,30 @@ impl EconomicCore {
             {
                 let Some(order) = self.orders.get(target) else {
                     if self.archived_id_known(*target) {
-                        return Ok(self.reject(
-                            proposal,
+                        return Ok(reject(self,
                             "CANCEL_TARGET_UNAUTHORIZED",
                             "target not an open order owned by this strategy and grant",
                             logical,
                             mono,
                         ));
                     }
-                    return Ok(self.reject(
-                        proposal,
+                    return Ok(reject(self,
                         "CANCEL_UNKNOWN_TARGET",
                         "target not installed",
                         logical,
                         mono,
                     ));
                 };
-                if order.strategy != proposal.strategy_instance
+                if order.strategy != *book_key
                     || &order.venue != venue
                     || &order.instrument != instrument
-                    || order.auth_generation != proposal.auth_generation
+                    || order.auth_generation != generation
                     || order.state.is_terminal()
                     || (!order.writer_started
                         && order.venue_order_id.is_none()
                         && order.state != OrderState::Unknown)
                 {
-                    return Ok(self.reject(
-                        proposal,
+                    return Ok(reject(self,
                         "CANCEL_TARGET_UNAUTHORIZED",
                         "target not an open order owned by this strategy and grant",
                         logical,
@@ -2208,8 +2332,7 @@ impl EconomicCore {
                         .iter()
                         .any(|c| c.target().logical_order_id == *target)
                 {
-                    return Ok(self.reject(
-                        proposal,
+                    return Ok(reject(self,
                         "CANCEL_ALREADY_PENDING",
                         "unresolved cancel attempt",
                         logical,
@@ -2219,8 +2342,7 @@ impl EconomicCore {
                 let window = if let Some(deadline) = original_deadline_mono {
                     deadline
                 } else if order.native_order.is_some() {
-                    return Ok(self.reject(
-                        proposal,
+                    return Ok(reject(self,
                         "ORIGINAL_CANCEL_VALIDITY_REQUIRED",
                         "native order cancellation needs its own authorized dispatch window",
                         logical,
@@ -2231,14 +2353,13 @@ impl EconomicCore {
                 };
                 let cancel = crate::cancel::CancelIntent::prepare(
                     &self.config,
-                    proposal,
+                    strategy.ok_or(EconError::Unsupported("personal cancel via original order only"))?,
                     order,
                     window,
                     self.financial_revision + 1,
                 )?;
                 if mono.ticks_ns >= cancel.target().deadline_mono_ns {
-                    return Ok(self.reject(
-                        proposal,
+                    return Ok(reject(self,
                         "CANCEL_DEADLINE_EXPIRED",
                         "original validity elapsed",
                         logical,
@@ -2257,17 +2378,21 @@ impl EconomicCore {
                 }
                 _=>continue,
             };
+            let ticket_fee = match self.personal_markets.get(instrument) {
+                Some(row) => Bps::new(row.int_field("fee_upper_bps")?)?,
+                None => self.config.fee_bps,
+            };
             let buy_budget = if let Some(total) = total_pusd {
                 if *product != Product::PredictionClaim || *side != Side::Buy || !qty.is_zero() {
-                    return Ok(self.reject(proposal, "BUDGET_PRODUCT", "pUSD budget requires a prediction claim buy with zero share quantity", logical, mono));
+                    return Ok(reject(self, "BUDGET_PRODUCT", "pUSD budget requires a prediction claim buy with zero share quantity", logical, mono));
                 }
-                match crate::event::BuyBudget::fund(total, self.config.fee_bps) {
+                match crate::event::BuyBudget::fund(total, ticket_fee) {
                     Ok(b) => Some(b),
-                    Err(e) => return Ok(self.reject(proposal, "BUDGET_AMOUNT", &e.to_string(), logical, mono)),
+                    Err(e) => return Ok(reject(self, "BUDGET_AMOUNT", &e.to_string(), logical, mono)),
                 }
             } else if let Some(quote_qty) = native_order.and_then(|terms| terms.quote_order_qty) {
                 if *product != Product::Spot || *side != Side::Buy || !qty.is_zero() {
-                    return Ok(self.reject(proposal, "QUOTE_ORDER_SIZE", "Spot quote sizing requires a quote-only buy", logical, mono));
+                    return Ok(reject(self, "QUOTE_ORDER_SIZE", "Spot quote sizing requires a quote-only buy", logical, mono));
                 }
                 let fee = if self.config.descriptor.spot_fees == SpotFeePolicy::Quote {
                     self.config.fee_bps
@@ -2276,7 +2401,7 @@ impl EconomicCore {
                 };
                 match crate::event::BuyBudget::fund_quote(quote_qty, fee) {
                     Ok(budget) => Some(budget),
-                    Err(error) => return Ok(self.reject(proposal, "QUOTE_ORDER_SIZE", &error.to_string(), logical, mono)),
+                    Err(error) => return Ok(reject(self, "QUOTE_ORDER_SIZE", &error.to_string(), logical, mono)),
                 }
             } else {
                 None
@@ -2284,21 +2409,20 @@ impl EconomicCore {
             if *side==Side::Buy && self.config.limits.max_position_notional.is_positive()
                 && self.config.risk_contract_version!=POSITION_RISK_VERSION && *product==Product::Spot
                 && self.config.descriptor.mode!=Mode::Backtest {
-                return Ok(self.reject(proposal,"POSITION_LIMIT_RECONFIRM_REQUIRED",
+                return Ok(reject(self,"POSITION_LIMIT_RECONFIRM_REQUIRED",
                     "legacy Spot cap was unenforced; approve myrmeon-risk/2 at the current reference before new buys",logical,mono));
             }
             if *product == Product::PredictionClaim && *side == Side::Buy && self.config.limits.max_position_notional.is_positive()
                 && self.config.risk_contract_version!=POSITION_RISK_VERSION {
-                return Ok(self.reject(proposal,"PREDICTION_POSITION_LIMIT_UNDEFINED",
+                return Ok(reject(self,"PREDICTION_POSITION_LIMIT_UNDEFINED",
                     "configured position-notional cap needs an explicit outcome valuation basis",logical,mono));
             }
             if *product==Product::PredictionClaim && (!price.is_positive() || price.raw()>crate::fixed::SCALE as i64
                 || native_order.is_none() && buy_budget.is_none() && *side==Side::Buy && self.config.descriptor.mode.uses_native_venue()) {
-                return Ok(self.reject(proposal,"PREDICTION_ORDER_TERMS","native FAK buys require an explicit pUSD budget; check the outcome price",logical,mono));
+                return Ok(reject(self,"PREDICTION_ORDER_TERMS","native FAK buys require an explicit pUSD budget; check the outcome price",logical,mono));
             }
             if *product != self.config.descriptor.product {
-                return Ok(self.reject(
-                    proposal,
+                return Ok(reject(self,
                     "PRODUCT_MISMATCH",
                     "product not installed",
                     logical,
@@ -2306,9 +2430,9 @@ impl EconomicCore {
                 ));
             }
             if *venue != self.config.descriptor.venue || self.instrument_base(instrument).is_none()
+                || !self.perp_owners.is_empty() && self.perp_owners.get(instrument) != Some(book_key)
             {
-                return Ok(self.reject(
-                    proposal,
+                return Ok(reject(self,
                     "SCOPE_MISMATCH",
                     "venue/instrument not installed",
                     logical,
@@ -2327,51 +2451,53 @@ impl EconomicCore {
             let position_side = if self.is_perp() {
                 match native_order.map(crate::native_order::NativeOrder::perp_position_side).transpose() {
                     Ok(side) => side.unwrap_or_default(),
-                    Err(error) => return Ok(self.reject(proposal, "PERP_POSITION_SIDE", &error.to_string(), logical, mono)),
+                    Err(error) => return Ok(reject(self, "PERP_POSITION_SIDE", &error.to_string(), logical, mono)),
                 }
             } else {
                 PositionSide::Both
             };
             if self.is_perp() && self.perp_hedge_mode != (position_side != PositionSide::Both) {
-                return Ok(self.reject(proposal, "PERP_POSITION_SIDE", "order position side must match the configured USD-M account mode", logical, mono));
+                return Ok(reject(self, "PERP_POSITION_SIDE", "order position side must match the configured USD-M account mode", logical, mono));
             }
             if let Some(terms) = native_order {
                 if let Action::PlaceNative { reduce_only, .. } = action {
                     if *reduce_only && *product != Product::Perpetual {
-                        return Ok(self.reject(proposal, "NATIVE_ORDER_TERMS", "reduce-only requires a perpetual position", logical, mono));
+                        return Ok(reject(self, "NATIVE_ORDER_TERMS", "reduce-only requires a perpetual position", logical, mono));
                     }
                     perp_options.reduce_only = *reduce_only || position_side.reduces(*side);
                 }
                 if !self.config.descriptor.mode.uses_native_venue() {
-                    return Ok(self.reject(proposal, "NATIVE_EXECUTION_REQUIRED", "this mode has no native order execution model", logical, mono));
+                    return Ok(reject(self, "NATIVE_EXECUTION_REQUIRED", "this mode has no native order execution model", logical, mono));
                 }
                 if let Err(error) = terms.validate(venue, *product, *side, total_pusd.is_some(), perp_options.reduce_only) {
-                    return Ok(self.reject(proposal, "NATIVE_ORDER_TERMS", &error.to_string(), logical, mono));
+                    return Ok(reject(self, "NATIVE_ORDER_TERMS", &error.to_string(), logical, mono));
                 }
                 if terms.iceberg_quantities().any(|visible| visible >= *qty) {
-                    return Ok(self.reject(proposal, "NATIVE_ORDER_TERMS", "iceberg quantity must be smaller than order quantity", logical, mono));
+                    return Ok(reject(self, "NATIVE_ORDER_TERMS", "iceberg quantity must be smaller than order quantity", logical, mono));
                 }
                 if perp_options.close_only {
-                    return Ok(self.reject(proposal, "NATIVE_ORDER_TERMS", "native close-position orders need an exact venue-managed position binding", logical, mono));
+                    return Ok(reject(self, "NATIVE_ORDER_TERMS", "native close-position orders need an exact venue-managed position binding", logical, mono));
                 }
             }
-            let position = self.perp.position_on(&proposal.strategy_instance, instrument, position_side)
+            let position = self.perp.position_on(book_key, instrument, position_side)
                 .map_or(Cash::ZERO, |position| position.qty);
             let reduces = (position.is_positive() && *side == Side::Sell) || (position.is_negative() && *side == Side::Buy);
             let close_position = native_order.is_some_and(|terms| terms.close_position == Some(true));
-            let policy = self.perp_execution_policies.iter().find(|policy| policy.strategy == proposal.strategy_instance
-                && &policy.instrument == instrument);
+            let policy = self.perp_execution_policies.iter().find(|policy| policy.strategy == *book_key
+                && (&policy.instrument == instrument || policy.strategy.as_str()=="desk-tickets"
+                    && self.perp_owners.get(instrument)==Some(&policy.strategy)
+                    && self.personal_markets.contains_key(instrument) && policy.estimate_opening));
             let estimated_risk_short = self.is_perp() && policy.is_some_and(|policy| policy.estimate_opening)
-                && (self.estimated_exposure_exceeds_authority(&proposal.strategy_instance, instrument)?
-                    || self.ledger.strategy(&proposal.strategy_instance).is_some_and(|book| book.assets.has_settlement_due()));
+                && (self.estimated_exposure_exceeds_authority(book_key, instrument)?
+                    || self.ledger.strategy(book_key).is_some_and(|book| book.assets.has_settlement_due()));
             if estimated_risk_short && !reduces {
-                return Ok(self.reject(proposal, "PERP_ESTIMATE_RISK_UNFUNDED", "existing risk needs reconciliation before adding exposure", logical, mono));
+                return Ok(reject(self, "PERP_ESTIMATE_RISK_UNFUNDED", "existing risk needs reconciliation before adding exposure", logical, mono));
             }
             let risk_reduction_after_estimate = reduces && estimated_risk_short;
             if self.is_perp() && !reduces && self.orders.discrepancy_orders().any(|order| &order.instrument == instrument
                 && order.close_position_discrepancy && order.perp_position_side().is_ok_and(|axis| axis == position_side))
             {
-                return Ok(self.reject(proposal, "PERP_CLOSE_POSITION_RECONCILIATION", "triggered quantity differs from the locally accounted position", logical, mono));
+                return Ok(reject(self, "PERP_CLOSE_POSITION_RECONCILIATION", "triggered quantity differs from the locally accounted position", logical, mono));
             }
             let close_axis = if *side == Side::Sell { PositionSide::Long } else { PositionSide::Short };
             let whole_axis_locked = self.is_perp() && self.orders_with_obligations().any(|order| &order.instrument == instrument
@@ -2382,18 +2508,18 @@ impl EconomicCore {
                     && item.entry.perp_position_side().is_ok_and(|axis| position_side == axis)
                     && item.entry.native_order.as_ref().is_some_and(|terms| terms.close_position == Some(true)));
             if whole_axis_locked {
-                return Ok(self.reject(proposal, "PERP_CLOSE_OWNERSHIP_HELD", "native close-position already owns this account axis", logical, mono));
+                return Ok(reject(self, "PERP_CLOSE_OWNERSHIP_HELD", "native close-position already owns this account axis", logical, mono));
             }
             let derived_qty;
             let qty = if close_position {
                 if !qty.is_zero() || !reduces || !self.config.descriptor.mode.uses_native_venue()
                     || !policy.is_some_and(|p| p.close_sides.contains(&close_axis))
-                    || self.ledger.strategies().any(|(owner, _)| owner != &proposal.strategy_instance)
+                    || self.perp_owners.is_empty() && self.ledger.strategies().any(|(owner, _)| owner != book_key)
                     || self.orders_with_obligations().any(|order| &order.instrument == instrument && self.order_obligation_open(order)
                         && order.perp_position_side().is_ok_and(|axis| axis == position_side))
                     || !pending.is_empty()
                 {
-                    return Ok(self.reject(proposal, "PERP_CLOSE_OWNERSHIP_REQUIRED", "whole-side authority and an otherwise idle, singly owned position are required", logical, mono));
+                    return Ok(reject(self, "PERP_CLOSE_OWNERSHIP_REQUIRED", "whole-side authority and an otherwise idle, singly owned position are required", logical, mono));
                 }
                 perp_options = PerpOrderOptions::close_only();
                 derived_qty = cash_to_qty(position.abs()?)?;
@@ -2405,15 +2531,15 @@ impl EconomicCore {
                 && native_order.is_some_and(|terms| !terms.has_limit_price(*product));
             let perp_estimate = if needs_estimate {
                 let Some(approved) = policy.filter(|policy| policy.estimate_opening) else {
-                    return Ok(self.reject(proposal, "PERP_ESTIMATE_AUTHORITY_REQUIRED", "the operator has not enabled estimated opening risk", logical, mono));
+                    return Ok(reject(self, "PERP_ESTIMATE_AUTHORITY_REQUIRED", "the operator has not enabled estimated opening risk", logical, mono));
                 };
                 let Some(book) = books.get(instrument) else {
-                    return Ok(self.reject(proposal, "PERP_ESTIMATE_DEPTH_REQUIRED", "an authoritative execution book is required", logical, mono));
+                    return Ok(reject(self, "PERP_ESTIMATE_DEPTH_REQUIRED", "an authoritative execution book is required", logical, mono));
                 };
                 let matching = native_order.and_then(|terms| terms.price_match.as_deref());
                 let estimate = match crate::perp_execution::estimate_price(book, *side, *qty, matching) {
                     Ok(price) => price,
-                    Err(error) => return Ok(self.reject(proposal, "PERP_ESTIMATE_DEPTH_REQUIRED", &error.to_string(), logical, mono)),
+                    Err(error) => return Ok(reject(self, "PERP_ESTIMATE_DEPTH_REQUIRED", &error.to_string(), logical, mono)),
                 };
                 Some(crate::perp_execution::PerpEstimate { price: estimate, cut_digest: book.cut_ref.digest(), authority_ref: approved.authority_ref.clone() })
             } else {
@@ -2423,7 +2549,7 @@ impl EconomicCore {
             let mut view = match base_risk_view {
                 Some(view) => view,
                 None => {
-                    let view = self.risk_view(&proposal.strategy_instance)?;
+                    let view = self.risk_view(book_key)?;
                     base_risk_view = Some(view);
                     view
                 }
@@ -2439,43 +2565,77 @@ impl EconomicCore {
             }
             let reference=reference_price(instrument);
             if perp_estimate.is_none() && native_order.is_some_and(|terms| !terms.has_limit_price(*product)) && reference != Some(*price) {
-                return Ok(self.reject(proposal, "NATIVE_MARKET_VALUATION", "unpriced order needs the trusted execution cut valuation", logical, mono));
+                return Ok(reject(self, "NATIVE_MARKET_VALUATION", "unpriced order needs the trusted execution cut valuation", logical, mono));
             }
             let quote_cap = native_order.and_then(|terms| terms.quote_notional_limit);
             let list_principal = match native_order.map(|terms| terms.list_principal(*price, *qty)).transpose() {
                 Ok(value) => value.flatten(),
-                Err(error) => return Ok(self.reject(proposal, "NATIVE_LIST_SIZE", &error.to_string(), logical, mono)),
+                Err(error) => return Ok(reject(self, "NATIVE_LIST_SIZE", &error.to_string(), logical, mono)),
             };
             if let Some(terms) = native_order {
                 for leg_price in terms.list_leg_prices() {
                     if let Err(error) = self.config.limits.check_price_band(leg_price, reference) {
-                        return Ok(self.reject(proposal, "RISK_LIMIT", &error.to_string(), logical, mono));
+                        return Ok(reject(self, "RISK_LIMIT", &error.to_string(), logical, mono));
                     }
                 }
             }
             let bounded_principal = buy_budget.map(|budget| budget.max_principal).or(quote_cap).or(list_principal);
+            // The definition is part of the durable, generation-bound capital
+            // contract. Replaying an older decision still uses its own floor.
+            let ticket_limits;
+            let base = &self.config.limits;
+            let limits = if base.min_order_notional <= base.max_order_notional.min(base.max_in_flight_notional) {
+                base
+            } else { match self.capital.confirmed_contract(book_key)
+                .filter(|c| c.kind == CapitalContractKind::SingleExecution && c.execution_id.is_some())
+                .and_then(|c| c.definition.get("personal_ticket_floor_v1")) {
+                Some(value) => {
+                    ticket_limits = self.config.limits.with_ticket_floor(Cash::parse(
+                        value.as_str().ok_or(EconError::Unsupported("INVALID_TICKET_FLOOR"))?
+                    )?)?;
+                    &ticket_limits
+                }
+                None => base,
+            }};
+            let mut capped;
+            let limits = match self.capital.confirmed_contract(book_key)
+                .filter(|c| c.kind == CapitalContractKind::SingleExecution && c.execution_id.is_some())
+                .and_then(|c| c.definition.get("personal_ticket_cap_v1")) {
+                Some(value) => {
+                    let cap=Cash::parse(value.as_str().ok_or(EconError::Unsupported("INVALID_TICKET_CAP"))?)?;
+                    if !cap.is_positive() { return Err(EconError::Unsupported("INVALID_TICKET_CAP")); }
+                    capped=limits.clone();
+                    capped.max_order_notional=limits.max_order_notional.min(cap);
+                    &capped
+                }
+                None => limits,
+            };
+            if let Some(request) = personal {
+                if let Some(cap) = request.max_order()? {
+                    let actual = buy_budget.map(|b| b.max_principal).unwrap_or(price.mul_qty_ceil(*qty)?);
+                    if actual > cap {
+                        return Ok(reject(self, "RISK_LIMIT", &format!("max_order limit={} observed={}",cap.to_canonical(),actual.to_canonical()), logical, mono));
+                    }
+                }
+            }
             let risk=match bounded_principal {
                 Some(principal) if quote_cap.is_none() || !qty.is_zero() =>
-                    self.config.limits.check_order_notional(*side, *price, principal, reference, view),
+                    limits.check_order_notional(*side, *price, principal, reference, view),
                 Some(_) => Err(EconError::InvalidInput("quote-capped order quantity must be positive".into())),
-                None=>self.config.limits.check_order(*side,*price,*qty,reference,view),
+                None=>limits.check_order(*side,*price,*qty,reference,view),
             };
             if let Err(err) = risk {
-                return Ok(self.reject(proposal, "RISK_LIMIT", &err.to_string(), logical, mono));
+                return Ok(reject(self, "RISK_LIMIT", &err.to_string(), logical, mono));
             }
             let action_index = ActionIndex(index as u16);
-            let order_id = LogicalOrderId::derive(
-                &proposal.decision_key,
-                action_index,
-                venue,
-                instrument,
-                *side,
-            );
+            let order_id = match strategy {
+                Some(proposal) => LogicalOrderId::derive(&proposal.decision_key, action_index, venue, instrument, *side),
+                None => self.personal_order_id(personal.expect("personal intake")),
+            };
             if self.orders.contains_key(&order_id)
                 || pending.iter().any(|item| item.entry.id == order_id)
             {
-                return Ok(self.reject(
-                    proposal,
+                return Ok(reject(self,
                     "ORDER_ALREADY_INSTALLED",
                     "duplicate order id",
                     logical,
@@ -2485,7 +2645,7 @@ impl EconomicCore {
             let (reserve_cash, reserve_qty) = if self.is_perp() {
                 // Perpetual path: independent margin/position algorithm, quote-only cash.
                 if let Err(err) = self.perp.check_order_on(
-                    &proposal.strategy_instance,
+                    book_key,
                     instrument,
                     position_side,
                     *side,
@@ -2493,8 +2653,7 @@ impl EconomicCore {
                     perp_options.reduce_only,
                     perp_options.close_only,
                 ) {
-                    return Ok(self.reject(
-                        proposal,
+                    return Ok(reject(self,
                         "PERP_ORDER_INVALID",
                         &err.to_string(),
                         logical,
@@ -2503,7 +2662,7 @@ impl EconomicCore {
                 }
                 let position = self
                     .perp
-                    .position_on(&proposal.strategy_instance, instrument, position_side)
+                    .position_on(book_key, instrument, position_side)
                     .map_or(Cash::ZERO, |position| position.qty);
                 let reduces = (position.is_positive() && *side == Side::Sell)
                     || (position.is_negative() && *side == Side::Buy);
@@ -2516,7 +2675,7 @@ impl EconomicCore {
                     .obligations()
                     .chain(pending.iter().map(|p| &p.entry))
                     .filter(|o| {
-                        o.strategy == proposal.strategy_instance && &o.instrument == instrument
+                        o.strategy == *book_key && &o.instrument == instrument
                     })
                 {
                     let qty_left = order.outstanding_qty()?;
@@ -2539,8 +2698,7 @@ impl EconomicCore {
                 }
                 if reduces {
                     if same_qty.checked_add(Cash::from(*qty))? > position.abs()? {
-                        return Ok(self.reject(
-                            proposal,
+                        return Ok(reject(self,
                             "PERP_REDUCTION_RESERVED",
                             "other orders already claim this position",
                             logical,
@@ -2552,8 +2710,7 @@ impl EconomicCore {
                     perp_options.reduce_only = true;
                 } else {
                     if position.is_zero() && opposite {
-                        return Ok(self.reject(
-                            proposal,
+                        return Ok(reject(self,
                             "PERP_AMBIGUOUS_DIRECTION",
                             "opposite pending opens cannot guarantee no flip",
                             logical,
@@ -2561,7 +2718,7 @@ impl EconomicCore {
                         ));
                     }
                     let occupied = self.perp.open_positions()
-                        .filter(|(owner, current)| *owner == &proposal.strategy_instance && &current.instrument == instrument)
+                        .filter(|(owner, current)| *owner == book_key && &current.instrument == instrument)
                         .try_fold(Cash::ZERO, |total, (_, current)| {
                             total.checked_add(current.entry_price.max(*price).mul_qty_ceil(cash_to_qty(current.abs_qty()?)?)?)
                         })?;
@@ -2571,8 +2728,7 @@ impl EconomicCore {
                         .checked_add(other_hedge_notional)?
                         .checked_add(price.mul_qty_ceil(*qty)?)?;
                     if let Err(err) = self.config.limits.check_position(occupied, increase) {
-                        return Ok(self.reject(
-                            proposal,
+                        return Ok(reject(self,
                             "POSITION_LIMIT",
                             &format!("scope=strategy basis=gross_margin_notional instrument={} occupied={} pending={} increment={} limit={} reason={err}",
                                 instrument.as_str(),occupied.to_canonical(),same_notional.max(at_current_price).checked_add(other_hedge_notional)?.to_canonical(),
@@ -2583,7 +2739,7 @@ impl EconomicCore {
                     }
                 }
                 let requirement = self.perp.order_requirement_on(
-                    &proposal.strategy_instance,
+                    book_key,
                     instrument,
                     position_side,
                     self.perp_params,
@@ -2595,9 +2751,9 @@ impl EconomicCore {
                     self.config.fee_bps,
                 )?;
                 let funded_requirement = if risk_reduction_after_estimate {
-                    let available = self.ledger.strategy(&proposal.strategy_instance)
+                    let available = self.ledger.strategy(book_key)
                         .map_or(Cash::ZERO, |book| book.assets.balance(&self.config.quote).free);
-                    let already_reserved = reservation_totals.get(&(proposal.strategy_instance.clone(), self.config.quote.clone()))
+                    let already_reserved = reservation_totals.get(&(book_key.clone(), self.config.quote.clone()))
                         .map_or(Cash::ZERO, |(amount, _)| *amount);
                     requirement.min(available.checked_sub(already_reserved)?.max(Cash::ZERO))
                 } else { requirement };
@@ -2611,7 +2767,7 @@ impl EconomicCore {
                                 None => price.mul_qty_ceil(*qty)?,
                             };
                             if self.config.descriptor.spot_fees == SpotFeePolicy::Quote {
-                                principal.checked_add(principal.fee_ceil(self.config.fee_bps)?)?
+                                principal.checked_add(principal.fee_ceil(ticket_fee)?)?
                             } else {
                                 principal
                             }
@@ -2640,7 +2796,7 @@ impl EconomicCore {
             } else {
                 (order_base.clone(), reserve_qty, "INSUFFICIENT_INVENTORY")
             };
-            let reservation_key = (proposal.strategy_instance.clone(), need_asset);
+            let reservation_key = (book_key.clone(), need_asset);
             let entry = reservation_totals
                 .entry(reservation_key)
                 .or_insert((Cash::ZERO, shortfall_code));
@@ -2665,8 +2821,7 @@ impl EconomicCore {
             let client_order_id =
                 ClientOrderId::new(&self.config.client_namespace, client_ordinal)?;
             if self.client_index.contains_key(client_order_id.as_str()) {
-                return Ok(self.reject(
-                    proposal,
+                return Ok(reject(self,
                     "CLIENT_ID_COLLISION",
                     "client id reused",
                     logical,
@@ -2679,18 +2834,18 @@ impl EconomicCore {
             let deadline_mono_ns = match original_deadline_mono {
                 Some(value) => value,
                 None => {
-                    let at = proposal.cut_ref.available_at_ns as i128 + self.config.order_deadline_ns as i128;
+                    let at = strategy.expect("personal requests supply deadline").cut_ref.available_at_ns as i128 + self.config.order_deadline_ns as i128;
                     i64::try_from(mono.ticks_ns as i128 + at - logical.ticks_ns as i128)
                         .map_err(|_| EconError::Overflow("original order deadline"))?
                 }
             };
             if mono.ticks_ns > deadline_mono_ns {
-                return Ok(self.reject(proposal,"ORDER_DEADLINE_EXPIRED","original trigger validity elapsed",logical,mono));
+                return Ok(reject(self,"ORDER_DEADLINE_EXPIRED","original trigger validity elapsed",logical,mono));
             }
             let mut entry = OrderEntry::install_with_flags(
                 order_id,
                 client_order_id,
-                proposal.strategy_instance.clone(),
+                book_key.clone(),
                 venue.clone(),
                 instrument.clone(),
                 *product,
@@ -2723,13 +2878,13 @@ impl EconomicCore {
             if self.orders.exposure.is_some() {
                 match self.check_position_v2(&entry, reference, &pending) {
                     Ok(None)=>(),
-                    Ok(Some((code,detail)))=>return Ok(self.reject(proposal,code,&detail,logical,mono)),
-                    Err(error)=>return Ok(self.reject(proposal,"POSITION_LIMIT_UNPROVEN",&error.to_string(),logical,mono)),
+                    Ok(Some((code,detail)))=>return Ok(reject(self,code,&detail,logical,mono)),
+                    Err(error)=>return Ok(reject(self,"POSITION_LIMIT_UNPROVEN",&error.to_string(),logical,mono)),
                 }
             }
             entry.opportunity_occurrence=opportunity.clone();
             let intent = BehaviorIntent {
-                strategy: proposal.strategy_instance.clone(),
+                strategy: book_key.clone(),
                 scope: ScopeId::new(format!(
                     "{}-{}",
                     venue.as_str(),
@@ -2755,10 +2910,12 @@ impl EconomicCore {
                 .map(|book| book.assets.balance(asset).free)
                 .unwrap_or(Cash::ZERO);
             if free < *need {
-                return Ok(self.reject(
-                    proposal,
+                let detail = if personal.is_some() {
+                    format!("asset={} required={} available={}",asset.as_str(),need.to_canonical(),free.to_canonical())
+                } else { "cumulative reservation precheck".into() };
+                return Ok(reject(self,
                     shortfall_code,
-                    "cumulative reservation precheck",
+                    &detail,
                     logical,
                     mono,
                 ));
@@ -2768,14 +2925,13 @@ impl EconomicCore {
             let risk_view = base_risk_view
                 .ok_or(EconError::Conflict { what: "placement missing prepared risk view" })?;
             if let Err(err) = self.check_capital(
-                &proposal.strategy_instance,
+                book_key,
                 pending_capital,
                 pending_turnover,
                 pending_in_flight,
                 risk_view,
             ) {
-                return Ok(self.reject(
-                    proposal,
+                return Ok(reject(self,
                     "CAPITAL_AUTHORIZATION",
                     &err.to_string(),
                     logical,
@@ -2790,8 +2946,7 @@ impl EconomicCore {
                 let deltas = match self.behavior.prepare(&item.intent) {
                     Ok(d) => d,
                     Err(err) => {
-                        return Ok(self.reject(
-                            proposal,
+                        return Ok(reject(self,
                             "BEHAVIOR",
                             &err.to_string(),
                             logical,
@@ -2800,8 +2955,7 @@ impl EconomicCore {
                     }
                 };
                 if let Err(err) = self.behavior.validate(&deltas, &item.intent) {
-                    return Ok(self.reject(
-                        proposal,
+                    return Ok(reject(self,
                         "BEHAVIOR_CONFLICT",
                         &err.to_string(),
                         logical,
@@ -2813,13 +2967,16 @@ impl EconomicCore {
         }
         // bind_perp_options and every precheck have completed. The normalized proposal
         // is immutable throughout commit; reuse its exact JSON and payload identity.
-        let (payload_digest, proposal_json) = proposal.encoded_with_digest();
+        let (payload_digest, proposal_json) = match strategy {
+            Some(proposal) => proposal.encoded_with_digest(),
+            None => (personal.expect("personal intake").digest, Json::Null),
+        };
         // Commit: every fallible check already passed, so funds, behavior and events are
         // installed in one turn with no partial reservation.
         for item in &pending {
             let book = self
                 .ledger
-                .strategy_mut(&proposal.strategy_instance)
+                .strategy_mut(book_key)
                 .map_err(|_| EconError::NotFound { what: "strategy" })?;
             if let SpotFeePolicy::Third { asset, .. } = &self.config.descriptor.spot_fees {
                 book.assets.reserve(asset, item.entry.reserved_fee)?;
@@ -2876,71 +3033,75 @@ impl EconomicCore {
         let installed_count = installed_ids.len() as u64;
         let decision_revision = self.financial_revision + 1;
         let accepted_cursor = self.seq + 1 + installed_count;
-        let receipt = DecisionReceipt {
+        let receipt = strategy.map(|_| DecisionReceipt {
             decision_key: decision_key.clone(),
             disposition: Disposition::Accepted,
             accepted_cursor,
             economic_revision: decision_revision,
             order_refs: order_refs.clone(),
-        };
+        });
         for entry in installed_orders {
             self.orders.insert(entry.id, entry);
         }
         self.financial_revision = decision_revision;
         self.next_client_ordinal = self.next_client_ordinal.saturating_add(installed_count);
         self.next_sequence();
-        let accepted_payload = Json::object().set("original_proposal", proposal_json)
-            .set("decision_key", Json::str(decision_key.clone()))
-            .set("payload_digest", Json::str(payload_digest.hex()))
-            .set("actions", Json::int(installed_ids.len() as i64))
-            .set(
-                "orders",
-                Json::array(installed_ids.iter().map(|id| Json::str(id.hex())).collect()),
-            )
-            .set("receipt", receipt.to_json())
-            .set(
-                "next_client_ordinal",
-                Json::int(self.next_client_ordinal as i64),
+        if let Some(request) = personal {
+            self.accept_personal(request, &order_refs[0], logical, mono);
+        } else {
+            let accepted_payload = Json::object().set("original_proposal", proposal_json)
+                .set("decision_key", Json::str(decision_key.clone()))
+                .set("payload_digest", Json::str(payload_digest.hex()))
+                .set("actions", Json::int(installed_ids.len() as i64))
+                .set(
+                    "orders",
+                    Json::array(installed_ids.iter().map(|id| Json::str(id.hex())).collect()),
+                )
+                .set("receipt", receipt.as_ref().expect("strategy receipt").to_json())
+                .set(
+                    "next_client_ordinal",
+                    Json::int(self.next_client_ordinal as i64),
+                );
+            let accepted_payload = if cancellations.is_empty() {
+                accepted_payload
+            } else {
+                for cancel in &cancellations {
+                    let mut order = self
+                        .orders
+                        .get_mut(&cancel.target().logical_order_id)
+                        .expect("validated cancellation target");
+                    crate::cancel::record_attempt(&mut order, cancel.attempt())?;
+                }
+                accepted_payload.set(
+                    "cancellations",
+                    Json::array(
+                        cancellations
+                            .iter()
+                            .map(crate::cancel::CancelIntent::record)
+                            .collect(),
+                    ),
+                )
+            };
+            let accepted_payload=if let Some(origin)=opportunity.filter(|_|installed_count>0) {accepted_payload.set("opportunity_occurrence",Json::str(origin))} else {accepted_payload};
+            let accepted_payload = if let Some(owner) = self.capital.order_ownership(book_key).filter(|_| installed_count > 0) {
+                let ownership = owner.to_json();
+                self.record_capital_order_owners(owner, &decision_key, installed_ids.iter().copied());
+                accepted_payload.set("capital_order_owner", ownership)
+            } else {
+                accepted_payload
+            };
+            let accepted = self.issue_event(
+                DomainEventType::DecisionAccepted,
+                accepted_payload,
+                None,
+                None,
+                None,
+                strategy.map(|_| book_key.clone()),
+                logical,
+                mono,
             );
-        let accepted_payload = if cancellations.is_empty() {
-            accepted_payload
-        } else {
-            for cancel in &cancellations {
-                let mut order = self
-                    .orders
-                    .get_mut(&cancel.target().logical_order_id)
-                    .expect("validated cancellation target");
-                crate::cancel::record_attempt(&mut order, cancel.attempt())?;
-            }
-            accepted_payload.set(
-                "cancellations",
-                Json::array(
-                    cancellations
-                        .iter()
-                        .map(crate::cancel::CancelIntent::record)
-                        .collect(),
-                ),
-            )
-        };
-        let accepted_payload=if let Some(origin)=opportunity.filter(|_|installed_count>0) {accepted_payload.set("opportunity_occurrence",Json::str(origin))} else {accepted_payload};
-        let accepted_payload = if let Some(owner) = self.capital.order_ownership(&proposal.strategy_instance).filter(|_| installed_count > 0) {
-            let ownership = owner.to_json();
-            self.record_capital_order_owners(owner, &decision_key, installed_ids.iter().copied());
-            accepted_payload.set("capital_order_owner", ownership)
-        } else {
-            accepted_payload
-        };
-        let accepted = self.issue_event(
-            DomainEventType::DecisionAccepted,
-            accepted_payload,
-            None,
-            None,
-            None,
-            Some(proposal.strategy_instance.clone()),
-            logical,
-            mono,
-        );
-        self.emit(accepted);
+            self.emit(accepted);
+        }
         for id in &installed_ids {
             let payload = {
                 let order = self.orders.get(id).expect("installed order");
@@ -2962,12 +3123,18 @@ impl EconomicCore {
                     row.set("reserved_fee", Json::str(order.reserved_fee.to_canonical()))
                 };
                 let row=if let Some(origin)=&order.opportunity_occurrence {row.set("opportunity_occurrence",Json::str(origin.clone()))} else {row};
+                let row = if let Some(request) = personal {
+                    row.set("request_id", request.request.get("request_id").unwrap().clone())
+                        .set("personal_book", Json::str(book_key.as_str()))
+                } else {
+                    row.set("strategy", Json::str(order.strategy.as_str()))
+                        .set("decision_key", Json::str(decision_key.clone()))
+                };
                 row.set("order_id", Json::str(order.id.hex()))
                     .set(
                         "client_order_id",
                         Json::str(order.client_order_id.as_str()),
                     )
-                    .set("strategy", Json::str(order.strategy.as_str()))
                     .set("venue", Json::str(order.venue.as_str()))
                     .set("instrument", Json::str(order.instrument.as_str()))
                     .set("product", Json::str(order.product.as_str()))
@@ -2990,7 +3157,6 @@ impl EconomicCore {
                     )
                     .set("reduce_only", Json::Bool(order.reduce_only))
                     .set("close_only", Json::Bool(order.close_only))
-                    .set("decision_key", Json::str(decision_key.clone()))
             };
             self.next_sequence();
             let event = self.issue_event(
@@ -2999,38 +3165,43 @@ impl EconomicCore {
                 Some(*id),
                 None,
                 None,
-                Some(proposal.strategy_instance.clone()),
+                strategy.map(|_| book_key.clone()),
                 logical,
                 mono,
             );
             self.emit(event);
         }
-        if self.seq != receipt.accepted_cursor {
+        if self.seq != accepted_cursor {
             return Err(EconError::Conflict {
                 what: "accepted cursor sequence drift",
             });
         }
-        let decision_key: Arc<str> = Arc::from(receipt.decision_key.as_str());
-        self.decisions.insert(
-            decision_key.clone(),
-            DecisionRecord {
-                original_proposal: Some(proposal.clone()),
-                strategy: Some(proposal.strategy_instance.clone()),
-                payload_digest,
-                receipt: receipt.clone(),
-            },
-        );
-        self.decision_origins
-            .insert(decision_origin_digest(proposal), decision_key);
-        self.accepted_decisions += 1;
+        let Some(receipt) = receipt else {
+            return Ok(EconomicAdmission::Personal(order_refs.pop()));
+        };
+        if let Some(proposal) = strategy {
+            let decision_key: Arc<str> = Arc::from(receipt.decision_key.as_str());
+            self.decisions.insert(
+                decision_key.clone(),
+                DecisionRecord {
+                    original_proposal: Some(proposal.clone()),
+                    strategy: Some(book_key.clone()),
+                    payload_digest,
+                    receipt: receipt.clone(),
+                },
+            );
+            self.decision_origins
+                .insert(decision_origin_digest(proposal), decision_key);
+            self.accepted_decisions += 1;
+        }
         let installed = !installed_ids.is_empty();
-        Ok(DecisionAdmission {
+        Ok(EconomicAdmission::Strategy(DecisionAdmission {
             cancel_intents: cancellations,
             receipt,
             installed,
             should_submit: installed,
             duplicate: false,
-        })
+        }))
     }
 
 
@@ -3067,7 +3238,7 @@ impl EconomicCore {
             }
         }
         view.position_notional = self.perp.open_positions()
-            .filter(|(owner, p)| *owner == strategy && p.instrument == self.config.descriptor.instrument)
+            .filter(|(owner, p)| *owner == strategy && self.instrument_base(&p.instrument).is_some())
             .try_fold(Cash::ZERO, |total, (_, p)| total.checked_add(p.entry_notional_ceil()?))?;
         Ok(view)
     }
@@ -3134,7 +3305,7 @@ impl EconomicCore {
                 let mut gain = Cash::ZERO;
                 if self.is_perp() {
                     if let Some((_, positions)) = self.perp.strategies().find(|(owner, _)| *owner == id) {
-                        for p in positions.values().filter(|p| p.instrument == self.config.descriptor.instrument) {
+                        for p in positions.values().filter(|p| self.instrument_base(&p.instrument).is_some()) {
                             deployed = deployed.checked_add(p.margin)?;
                             gain = gain.checked_add(p.realized_pnl.checked_sub(p.fees_paid)?)?;
                         }
@@ -3585,7 +3756,7 @@ impl EconomicCore {
         self.account_observations.blocks_strategy(strategy, &self.orders, &self.client_index)
             || self.ledger.suspense_exceeds_unallocated()
             || self.orders.obligations().any(|order| &order.strategy == strategy && order.state.is_terminal() && !order.terminal_fills_complete())
-            || (self.is_perp() && (self.perp.has_unknown_basis() || self.ledger.strategies().any(|(owner,_)| owner != strategy)))
+            || (self.is_perp() && (self.perp.has_unknown_basis() || self.perp_owners.is_empty() && self.ledger.strategies().any(|(owner,_)| owner != strategy)))
             || self
                 .pending_fills
                 .values()
@@ -4042,7 +4213,7 @@ impl EconomicCore {
             let prior = self.perp.position_on(&staged.strategy, &staged.instrument, side);
             if let Some(position) = perp.position_mut(&staged.strategy, &staged.instrument, side) {
                 let estimate_policy = self.perp_execution_policies.iter().any(|policy|
-                    policy.strategy == staged.strategy && policy.instrument == staged.instrument && policy.estimate_opening);
+                    policy.strategy == staged.strategy && (policy.instrument == staged.instrument || staged.strategy.as_str()=="desk-tickets" && self.personal_markets.contains_key(&staged.instrument)) && policy.estimate_opening);
                 let preserve_epoch = expected.map_or(estimate_policy || position.position_epoch > 0,
                     |recorded| recorded.get("perp_estimate_epoch").is_some());
                 if preserve_epoch && !position.is_flat()
@@ -4934,6 +5105,9 @@ impl EconomicCore {
         if self.archived.count > 0 {
             body = body.set("archived_local_unsent_orders", Json::int(self.archived.count as i64));
         }
+        if !self.personal_requests.is_empty() {
+            body = body.set("personal_requests_v1", self.personal_requests_json());
+        }
         if !self.account_observations.is_empty() {
             body = body.set("account_observations", self.account_observations.to_json());
         }
@@ -4942,10 +5116,20 @@ impl EconomicCore {
                 .map(|(id, digest)| Json::object().set("id", Json::str(id.hex()))
                     .set("digest", Json::str(digest.hex()))).collect()));
         }
+        if !self.personal_markets.is_empty() {
+            body = body.set("personal_markets_v1", Json::Object(self.personal_markets.iter()
+                .map(|(i, row)| (i.as_str().to_owned(), row.clone())).collect()));
+        }
         if !self.pending_redemptions.is_empty() {
             body = body.set("pending_redemptions", Json::array(self.pending_redemptions.values().cloned().collect()));
         }
-        if !self.additional_spot_bases.is_empty() {
+        if !self.perp_owners.is_empty() {
+            body = body.set("perp_books_v1", Json::array(self.perp_owners.iter().map(|(i,s)| {
+                Json::object().set("instrument",Json::str(i.as_str()))
+                    .set("strategy",Json::str(s.as_str()))
+                    .set("base",Json::str(self.instrument_base(i).expect("bound asset").as_str()))
+            }).collect()));
+        } else if !self.additional_spot_bases.is_empty() {
             body = body.set(
                 "spot_instruments",
                 Json::Object(
@@ -5124,6 +5308,21 @@ impl EconomicCore {
         )?;
         let timeline = TimelineId::new(state.str_field("timeline")?)?;
         let mut core = EconomicCore::new(config, timeline)?;
+        if core.config.descriptor.venue.as_str()=="binance" {
+            if let Some(markets)=state.get("personal_markets_v1") {
+                for (symbol,row) in markets.as_object().ok_or(EconError::Unsupported("invalid symbol map"))? {
+                    core.personal_markets.insert(InstrumentId::new(symbol)?,row.clone());
+                }
+            }
+        }
+        if let Some(rows) = state.get("perp_books_v1") {
+            let mut bindings = vec![];
+            for row in rows.as_array().ok_or_else(|| EconError::InvalidJson("perpetual books".into()))? {
+                bindings.push((InstrumentId::new(row.str_field("instrument")?)?,
+                    AssetId::new(row.str_field("base")?)?, StrategyId::new(row.str_field("strategy")?)?));
+            }
+            core.bind_perp_books(bindings)?;
+        }
         if let Some(rows) = state.get("spot_instruments") {
             for (i, b) in rows
                 .as_object()
@@ -5136,6 +5335,27 @@ impl EconomicCore {
                             .ok_or_else(|| EconError::InvalidJson("base asset".into()))?,
                     )?,
                 )?;
+            }
+        }
+        if let Some(markets) = state.get("personal_markets_v1") {
+            for (symbol, row) in markets.as_object().ok_or(EconError::Unsupported("invalid ticket markets"))? {
+                let id = InstrumentId::new(symbol)?;
+                if core.config.descriptor.venue.as_str()=="binance" {
+                    let base=AssetId::new(row.str_field("base")?)?;
+                    if core.instrument_base(&id)!=Some(&base) || row.int_field("fee_upper_bps")?!=core.config.fee_bps.0
+                        || core.is_perp() && core.perp_owners.get(&id)!=Some(&StrategyId::new(row.str_field("owner")?)?) {
+                        return Err(EconError::Unsupported("invalid restored symbol"));
+                    }
+                    continue;
+                }
+                if core.additional_spot_bases.get(&id) != Some(&AssetId::new(symbol)?)
+                    || core.config.descriptor.product != Product::PredictionClaim
+                    || core.config.descriptor.venue.as_str() != "polymarket"
+                    || !core.config.descriptor.settlement_assets.contains(&AssetId::new(symbol)?) {
+                    return Err(EconError::Unsupported("ticket market missing from recovery domain"));
+                }
+                Bps::new(row.int_field("fee_upper_bps")?)?;
+                core.personal_markets.insert(id, row.clone());
             }
         }
         core.ledger = DomainLedger::from_state_json(
@@ -5153,6 +5373,10 @@ impl EconomicCore {
         let policies = state.config_array("perp_execution_policies")?.into_iter().flatten()
             .map(crate::perp_execution::PerpExecutionPolicy::from_json).collect::<Result<Vec<_>>>()?;
         core.install_perp_execution_policies(policies)?;
+        if !core.perp_owners.is_empty() && (core.perp_hedge_mode
+            || core.perp.strategies().any(|(s,rows)| rows.values().any(|p| core.perp_owners.get(&p.instrument) != Some(s)))) {
+            return Err(EconError::InvalidJson("perpetual book ownership changed".into()));
+        }
         if core.perp_hedge_mode && (!core.is_perp() || !core.config.descriptor.mode.uses_native_venue())
             || core.perp.strategies().any(|(_, positions)| positions.values().any(|p| {
                 core.perp_hedge_mode != (p.position_side != PositionSide::Both)
@@ -5337,10 +5561,15 @@ impl EconomicCore {
                 .ok_or_else(|| EconError::InvalidJson("missing behavior".into()))?,
         )?;
         core.seq = state.int_field("seq")? as u64;
+        core.auth_generation = state.int_field("auth_generation")? as u64;
+        if let Some(value) = state.get("personal_requests_v1") {
+            core.restore_personal_requests(value)?;
+        }
+
         if let Some(ids)=state.config_array("pending_order_installations")?{
             for id in ids{
                 let id=LogicalOrderId(Digest::parse_hex(id.as_str().ok_or(EconError::InvalidJson("missing installation id".into()))?)?);
-                if core.orders.contains_key(&id) || !core.decisions.values().any(|d|d.receipt.order_refs.iter().any(|r|r.logical_order_id==id)){
+                if core.orders.contains_key(&id) || !core.personal_requests.values().any(|p|p.approved.as_ref().is_some_and(|r|r.logical_order_id==id)) && !core.decisions.values().any(|d|d.receipt.order_refs.iter().any(|r|r.logical_order_id==id)){
                     return Err(EconError::Conflict{what:"unbound pending installation"});
                 }
                 core.pending_installs.insert(id);
@@ -5359,7 +5588,17 @@ impl EconomicCore {
                 core.ledger.restore_managed_lot_basis(&allocation.strategy)?;
             }
         }
-        core.auth_generation = state.int_field("auth_generation")? as u64;
+        // A durable allocation can precede activation. Such a book has no
+        // registered route and cannot send or own a position until activation.
+        if !core.perp_owners.is_empty() && core.ledger.strategies().any(|(s,_)| {
+            !core.perp_owners.values().any(|owner| owner == s)
+                && !core.capital.allocation_for_strategy(s).is_some_and(|a|
+                    a.task_id == "desktop" && core.capital.contract(s).is_none()
+                    && a.bound_instrument.as_ref().is_some_and(|id| core.instrument_base(id).is_none())
+                    && core.capital.grant().is_some_and(|g|g.principal=="private-operator"))
+        }) {
+            return Err(EconError::InvalidJson("perpetual book ownership changed".into()));
+        }
         core.next_client_ordinal = state.int_field("next_client_ordinal")? as u64;
         core.stopped = state.bool_field("stopped")?;
         core.paper_maintenance_breach = state.get("paper_perp_maintenance_breach").cloned();
@@ -5575,6 +5814,15 @@ impl EconomicCore {
                 what: "order event id mismatch",
             });
         }
+        let owner = if let Some(id) = payload.config_str("request_id")? {
+            let reference = self.personal_order_ref(id).ok_or(EconError::Conflict { what: "unapproved personal order" })?;
+            if event.strategy_instance.is_some() || payload.get("decision_key").is_some()
+                || payload.get("strategy").is_some() || reference.logical_order_id != order_id
+                || reference.strategy_instance.as_str()!=payload.str_field("personal_book")? {
+                return Err(EconError::Conflict { what: "personal order owner mismatch" });
+            }
+            reference.strategy_instance.clone()
+        } else {
         if payload.str_field("strategy")? != event
             .strategy_instance
             .as_ref()
@@ -5585,6 +5833,8 @@ impl EconomicCore {
                 what: "order event strategy mismatch",
             });
         }
+        StrategyId::new(payload.str_field("strategy")?)?
+        };
         let qty_text = payload.str_field("qty")?;
         let qty = Qty::parse(qty_text)?;
         let reserved_qty_text = payload.str_field("reserved_qty")?;
@@ -5592,7 +5842,7 @@ impl EconomicCore {
         let mut order = OrderEntry::install_with_flags(
             order_id,
             ClientOrderId::from_encoded(payload.str_field("client_order_id")?)?,
-            StrategyId::new(payload.str_field("strategy")?)?,
+            owner,
             VenueId::new(payload.str_field("venue")?)?,
             InstrumentId::new(payload.str_field("instrument")?)?,
             Product::parse(payload.str_field("product")?)?,
@@ -5873,6 +6123,8 @@ impl EconomicCore {
 
     fn replay_apply(&mut self, event: &DomainEvent) -> Result<()> {
         match event.event_type {
+            DomainEventType::PersonalMarketRegistered => self.replay_personal_market(event),
+            DomainEventType::PersonalRequestChanged => self.replay_personal_request(event),
             DomainEventType::IntervalPairRegistered => self.apply_interval_pair(event),
             DomainEventType::RiskProtectionChanged=>self.replay_risk(event),
             DomainEventType::CapitalManagementInstalled => self.replay_capital_command(event),
@@ -6031,6 +6283,32 @@ impl EconomicCore {
         Ok(())
     }
 
+    fn replay_order_behavior(&mut self, order_ref: &ApprovedOrderRef, opportunity: Option<String>) -> Result<()> {
+            let intent = BehaviorIntent {
+                strategy: order_ref.strategy_instance.clone(),
+                scope: ScopeId::new(format!(
+                    "{}-{}",
+                    order_ref.venue.as_str(),
+                    order_ref.instrument.as_str()
+                ))?,
+                order: Some(order_ref.logical_order_id),
+                asset: self
+                    .instrument_base(&order_ref.instrument)
+                    .ok_or(EconError::NotFound {
+                        what: "order reference instrument",
+                    })?
+                    .clone(),
+                side: order_ref.side,
+                opportunity,
+            };
+            if self.behavior.applicable(&intent) {
+                let deltas = self.behavior.prepare(&intent)?;
+                self.behavior.validate(&deltas, &intent)?;
+                self.behavior.commit(&deltas, &intent)?;
+            }
+        Ok(())
+    }
+
     fn replay_decision_accepted(&mut self, event: &DomainEvent) -> Result<()> {
         let payload = &event.payload;
         let key = payload.str_field("decision_key")?.to_string();
@@ -6099,28 +6377,7 @@ impl EconomicCore {
             self.pending_installs.insert(order_ref.logical_order_id);
         }
         for order_ref in &receipt.order_refs {
-            let intent = BehaviorIntent {
-                strategy: order_ref.strategy_instance.clone(),
-                scope: ScopeId::new(format!(
-                    "{}-{}",
-                    order_ref.venue.as_str(),
-                    order_ref.instrument.as_str()
-                ))?,
-                order: Some(order_ref.logical_order_id),
-                asset: self
-                    .instrument_base(&order_ref.instrument)
-                    .ok_or(EconError::NotFound {
-                        what: "order reference instrument",
-                    })?
-                    .clone(),
-                side: order_ref.side,
-                opportunity: Some(payload.get("opportunity_occurrence").and_then(Json::as_str).unwrap_or(&key).to_owned()),
-            };
-            if self.behavior.applicable(&intent) {
-                let deltas = self.behavior.prepare(&intent)?;
-                self.behavior.validate(&deltas, &intent)?;
-                self.behavior.commit(&deltas, &intent)?;
-            }
+            self.replay_order_behavior(order_ref,Some(payload.get("opportunity_occurrence").and_then(Json::as_str).unwrap_or(&key).to_owned()))?;
         }
         self.financial_revision += 1;
         if let Some(ordinal) = payload
@@ -6304,6 +6561,9 @@ impl EconomicCore {
                 });
             }
         } else {
+            if let Some(id) = event.payload.config_str("request_id")? {
+                self.verify_personal_install(id, &order, event)?;
+            } else {
             let decision_key = event.payload.str_field("decision_key")?;
             let record = self.decisions.get(decision_key).ok_or(EconError::Conflict {
                 what: "order event without its accepted decision",
@@ -6316,6 +6576,7 @@ impl EconomicCore {
                 return Err(EconError::Conflict {
                     what: "installed order terms disagree with the accepted decision",
                 });
+            }
             }
             self.ledger.ensure_strategy(&order.strategy);
             if self.position_inventory.is_some() && order.product==Product::PredictionClaim {
@@ -6725,6 +6986,31 @@ mod tests {
         timeline: TimelineId,
         logical: LogicalTime,
         mono: MonoTime,
+    }
+
+    #[test]
+    fn adaptive_book_snapshot_includes_only_settled_basis_and_known_projection() {
+        use crate::strategy::{EconomicField as F, EconomicInputs};
+        let mut f=fixture();
+        f.core.restore_managed_lot_basis(&f.strategy).unwrap();
+        let i=&f.core.config.descriptor.instrument;
+        let q=&f.core.config.quote;
+        let p=f.core.strategy_position(&f.strategy,i).unwrap();
+        let v=EconomicInputs::capture(&f.core,&f.strategy,i,q,p).unwrap();
+        assert_eq!(v.read(F::AverageEntry),Some(Cash::parse("100").unwrap().raw()));
+        assert_eq!(v.read(F::CostBasis),v.read(F::AverageEntry));
+        assert_eq!(v.read(F::Reserved),Some(0));
+        assert_eq!(v.read(F::GrossOpen),Some(0));
+        assert_eq!(v.read(F::QuoteFeesPaid),Some(0));
+        assert_eq!(v.read(F::SettledFunding),None);
+        let marked=v.marked(&f.core,&f.strategy,i,q,p.0,Some(Price::parse("110").unwrap()));
+        assert_eq!(marked.read(F::ScopeEquity),Some(Cash::parse("6110").unwrap().raw()));
+        assert_eq!(marked.read(F::Unrealized),Some(Cash::parse("10").unwrap().raw()));
+        assert_eq!(v.read(F::Unrealized),None);
+        assert_eq!(EconomicInputs::decode(&v.json()),Some(v));
+        let u=EconomicInputs::capture(&f.core,&f.strategy,i,q,(p.0,None)).unwrap();
+        assert_eq!(u.read(F::PendingNet),None);
+        assert_eq!(u.read(F::Projected),None);
     }
 
     fn fixture() -> Fixture {
@@ -7761,6 +8047,60 @@ mod tests {
         replay.replay_events(&f.core.drain_events()).unwrap();
         assert_eq!(replay.to_state_json(), live_state);
         assert_eq!(EconomicCore::from_state_json(&live_state).unwrap().to_state_json(), live_state);
+    }
+
+    #[test]
+    fn operator_cancel_binds_target_preserves_reserve_and_replays_once() {
+        let mut f = fixture_in(Mode::LiveControlled, "binance");
+        let price = Price::parse("100").unwrap();
+        let mut proposal = make_proposal(&f, 0, Side::Sell, "100", "1");
+        proposal.actions = vec![Action::PlaceNative {
+            venue: VenueId::new("binance").unwrap(),
+            instrument: InstrumentId::new("BTCUSDT").unwrap(),
+            product: Product::Spot, side: Side::Sell, price,
+            qty: Qty::parse("1").unwrap(), total_pusd: None, reduce_only: false,
+            native_order: crate::native_order::NativeOrder {
+                order_type: "STOP_LOSS".into(),
+                trigger_price: Some(Price::parse("90").unwrap()),
+                ..Default::default()
+            },
+        }];
+        let deadline = f.mono.ticks_ns + 100;
+        let admission = f.core.admit_inner(&proposal, &f.logical, &f.mono,
+            |_| Some(price), &[], Some(deadline)).unwrap();
+        let order = &admission.receipt.order_refs[0];
+        let target = order.logical_order_id;
+        f.core.install_transport_fact(&transport_start(&f, order, 1), &f.logical, &f.mono).unwrap();
+        let mut ack = fill_report(&f, order, VenueReportKind::Accepted, "0", "100", "0", "operator-a");
+        ack.venue = order.venue.clone();
+        ack.native_trade_id = None;
+        f.core.apply_report(&ack, &f.logical, &f.mono).unwrap();
+        f.core.drain_events();
+        let before = f.core.to_state_json();
+        let rev = Digest::of_json(&f.core.order(&target).unwrap().to_state_json());
+        let generation = f.core.auth_generation();
+        let request = Digest::of(b"one selected order");
+        let cancel = |core: &mut EconomicCore, owner: &StrategyId, digest, key, req| {
+            core.operator_cancel(owner, target, generation, digest, key, req,
+                deadline, &f.logical, &f.mono)
+        };
+        assert!(cancel(&mut f.core, &StrategyId::new("other").unwrap(), rev, "a", request).is_err());
+        assert!(cancel(&mut f.core, &f.strategy, Digest::ZERO, "a", request).is_err());
+        assert_eq!(before, f.core.to_state_json());
+        let (seq, first) = cancel(&mut f.core, &f.strategy, rev, "a", request).unwrap();
+        assert_eq!(first.unwrap().native_order_id(), Some("v-operator-a"));
+        let (again, action) = cancel(&mut f.core, &f.strategy, rev, "a", request).unwrap();
+        assert_eq!(again, seq);
+        assert!(action.is_none());
+        assert!(cancel(&mut f.core, &f.strategy, rev, "a", Digest::ZERO).is_err());
+        let after = Digest::of_json(&f.core.order(&target).unwrap().to_state_json());
+        assert!(cancel(&mut f.core, &f.strategy, after, "b", request).is_err());
+        assert!(f.core.order(&target).unwrap().is_open());
+        let mut replay = EconomicCore::from_state_json(&before).unwrap();
+        assert_eq!(replay.ledger().to_state_json(), f.core.ledger().to_state_json());
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+        assert!(cancel(&mut replay, &f.strategy, rev, "a", request).unwrap().1.is_none());
     }
 
     #[test]

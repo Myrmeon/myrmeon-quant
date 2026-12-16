@@ -57,11 +57,23 @@ Use local `capital delegate` for a private task capability and set `MYRMEON_MCP_
 }
 ```
 
-`capital_use` permits contract preflight, continuous activation and managed `submit_single_contract`. `capital_manage` permits allocating, splitting, topping up and managing profit. Both permit status within the task and allowed books. Each operation requires the matching capability permission as well as the host scope. The operator issues and revokes the economic grant locally. Host access expiry leaves already installed contracts subject to their own deadlines and native STOP gates. Call `get_local_activity` to inspect trusted host scopes and `capital_status` to verify native authority and allocations. Use the exact preflight `activation_arguments` for execution and verify actual Worker and venue status independently. Use one configured scope per host connection. [Capital-managed Live procedure](../docs/lane-operations.md#set-up-a-capital-managed-live-owner)
+## Live proposals
+
+Use `propose_contract` with research access to deliver a draft to the same workspace's **Live trading → Agent proposals**. Pass one `contract` object using [myrmeon-manual-contract/1](../docs/manual-live.md) or the following change format. Obtain references from the user. Do not request keys, control files or a review digest.
+
+```json
+{"contract":{"schema":"myrmeon-operation-proposal/1","id":"<32 hex>","revision":"<64 hex>","operation":"CANCEL","order":"<64 hex>","order_revision":"<64 hex>"}}
+```
+
+For REDUCE_ONLY, CLOSE_AND_STOP or EMERGENCY_STOP omit both order fields. Each draft requires desktop confirmation. Identical submissions by the same principal return the same proposal ID. DELIVERED does not indicate approval, execution or fill. Archive removes a draft from the inbox without changing a contract. The inbox holds 64 pending drafts, each up to 450,000 encoded bytes including origin.
+
+Use `propose_contract` for all Live order requests, including changes. Existing grants do not replace desktop confirmation. Once approved, the native strategy operates independently of MCP.
+
+`capital_use` permits contract preflight. MCP activation and managed `submit_single_contract` are for simulation only. `capital_manage` permits allocating, splitting, topping up and managing profit. Both permit status within the task and allowed books. Each operation requires the matching capability permission as well as the host scope. The operator issues and revokes the economic grant locally. Host access expiry leaves already installed contracts subject to their own deadlines and native STOP gates. Call `get_local_activity` to inspect trusted host scopes and `capital_status` to verify native authority and allocations. Use the exact preflight `activation_arguments` for execution and verify actual Worker and venue status independently. Use one configured scope per host connection. [Capital-managed Live procedure](../docs/lane-operations.md#set-up-a-capital-managed-live-owner)
 
 For Binance USD-M, `capital_status` exposes the operator's account-liability scope alongside the task's trading limit. `FULL_USD_M_WALLET` includes subsequent deposits and retained gains in the one covered wallet. The separately approved principal still caps trading. The operator grants this authority locally for a dedicated account. [USD-M authorization](../docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 
-For relevant research tasks, call `read_research_method {}` with a research grant to read the active catalogue. Pass `method` and `revision` together to read the catalogue's chosen retained entry or an explicitly selected revision. Filesystem-capable hosts can open the entries from the same external DataRoot. See [RSI Workspace](../RSI-WORKSPACE.md). For real sending through an authorized local host, follow the [native lane workflow](../docs/lane-operations.md#native-execution-and-live). With `{"source":"program"}` the same tool reads the common AGENTS file. Add `"method":"myrmeon-strategy-operations"` to inspect the packaged method. The adopted catalogue remains the default selection.
+For relevant research tasks, call `read_research_method {}` with a research grant to read the active catalogue. Pass `method` and `revision` together to read the catalogue's chosen retained entry or an explicitly selected revision. Filesystem-capable hosts can open the entries from the same external DataRoot. See [RSI Workspace](../RSI-WORKSPACE.md). For independent operation by the user, follow the [native lane workflow](../docs/lane-operations.md#native-execution-and-live). With `{"source":"program"}` the same tool reads the common AGENTS file. Add `"method":"myrmeon-strategy-operations"` to inspect the packaged method. The adopted catalogue remains the default selection.
 
 ### Run a durable backtest
 
@@ -91,7 +103,7 @@ Use `rolling@1` for source-bound time or count statistics and an optional BUY/SE
 | Replay a fixed-clock research plan | See [interval plans](../docs/interval.md). Use `compose_strategy` with `interval`, then `run_interval_backtest` with the saved plan ID and registered dataset aliases. Read decisions, risk receipts, orders and fills with `read_interval_result`. Requires the optional interval development build and research and data access. |
 | Choose a historical interval | `get_dataset_quality` returns actual adapter coverage, gap samples, unknown fields, depth and input identity. `read_market_history` supports inclusive `start_ns`/`end_ns` in observation-availability time and `offset`/`limit` pagination. |
 | Reuse an existing Reader capture | `list_market_captures` shows captures under the configured DataRoot. `read_recent_market` queries active written frames by local availability. `read_market_capture` reads a verified finalized archive by venue occurrence time. Both archive reads run outside the Reader and Service. [Capture, snapshots and current limits](../docs/capabilities/Market-data.md#research-without-an-installed-strategy) |
-| Submit one prepared native contract | `submit_single_contract` requires `execute_once`, the existing authorized Service and the exact ID and digests printed by `prepare`. Repeat the same inputs to inspect the original execution. [Single-execution procedure](../docs/lane-operations.md#submit-a-prepared-single-execution-contract) |
+| Test one prepared contract in simulation | `submit_single_contract` requires `execute_once`, the existing authorized Service and the exact ID and digests printed by `prepare`. Repeat the same inputs to inspect the original execution. [Single-execution procedure](../docs/lane-operations.md#submit-a-prepared-single-execution-contract) |
 | Understand and build a strategy | `list_components` returns one descriptor per compiled component version, including ports, parameters, output precision, warmup and recovery. `get_strategy_language` shows exact keys for nested conditions, aliased fields, operands and actions, with copyable examples. `compose_strategy` accepts typed source bindings, a component plan, an execution scope and a program. Supply `instances: []` for zero indicators. |
 | Reuse and validate | Save the returned `plan_id`, read it with `get_component_plan` and pass it to `compose_strategy` to reuse the plan. Each component instance may choose a supported parameter window. Each strategy can declare its own `order_deadline_ns`. `validate_strategy_manifest` checks the final request and returns its exact validation digest. |
 | Run an arbitrary supported backtest | Pass `command_id`, the composed `request`, a catalog `target_id` and any explicit `datasets: [{"dataset_id":"…","alias":"…"}]` selections to `submit_backtest`. An omitted alias resolves when exactly one registered dataset matches its binding. Optional `window` carries `start_ns` and `end_ns`. Optional `event_limit` bounds processing. Data-quality exceptions require explicit issue codes in `quality.allowed_issues` and an explanatory `quality.note`. A legacy `preset_id` is also supported. |
@@ -176,6 +188,15 @@ Use `update_research_objective {"action":"activate","objective_id":"study-1","ti
 
 ### On-demand workspace navigation
 
-With research access use `read_research_method` with `{"method":"workspace-map"}` or `{"method":"tool-index"}`. For independent observation read the selected revision, for example `{"method":"myrmeon-reviewer","revision":"meta-continuity-2"}`. Use the actual catalogue revision. When no Meta-Researcher has been adopted, explicitly select `{"source":"program","method":"myrmeon-reviewer"}`. Pass the method to the delegated observer. None of these reads is required for idle startup. The host supplies collaboration and permitted file access. See [adoption and rollback](../RSI-WORKSPACE.md#independent-observation-and-reuse).
+With research access use `read_research_method` with `{"method":"workspace-map"}` or `{"method":"tool-index"}`. For independent observation read the selected revision, for example `{"method":"myrmeon-reviewer","revision":"meta-continuity-3"}`. Use the actual catalogue revision. When no Meta-Researcher has been adopted, explicitly select `{"source":"program","method":"myrmeon-reviewer"}`. Pass the method to the delegated observer. None of these reads is required for idle startup. The host supplies collaboration and permitted file access. See [adoption and rollback](../RSI-WORKSPACE.md#independent-observation-and-reuse).
 
 With research access, read_research_method accepts `{"method":"meta-index"}` for navigation. Use authorized file access to follow selected notes.
+## Custom sources and external strategy programs
+
+Discover the CUSTOM declaration with list_market_sources or get_strategy_language.
+Use compose_strategy with custom_sources to append typed read-only sources to
+the execution book. For external strategies use PYTHON or RUST_PROCESS and
+the matching digest of an explicitly staged research artifact. A local profile
+is required by the backtest service and Paper service. See [runtime setup](../docs/custom-strategies.md)
+and [source binding](../docs/custom-observations.md). MCP does not install code
+or confirm private desktop contracts.

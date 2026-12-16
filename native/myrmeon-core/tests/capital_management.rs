@@ -915,6 +915,51 @@ fn audit_a3_no_order_does_not_invalidate_a_verified_funding_cut() {
 }
 
 #[test]
+fn fixed_perp_books_funding_is_atomic_scoped_and_replayable() {
+    use myrmeon_core::ids::Mode;
+    let mut f = perp_core();
+    let mut config = f.core.config().clone();
+    config.descriptor.mode = Mode::LiveControlled;
+    let primary = config.descriptor.instrument.clone();
+    let other = InstrumentId::new("ETHUSDT").unwrap();
+    f.core = EconomicCore::new(config, f.timeline.clone()).unwrap();
+    let a = (primary.clone(),asset("BTC"),strategy("A"));
+    let b = (other.clone(),asset("ETH"),strategy("B"));
+    assert!(f.core.bind_perp_books(vec![a.clone(),a.clone()]).is_err());
+    f.core.bind_perp_books(vec![a,b]).unwrap();
+    f.core.install_balance(&asset("USDT"),cash("500")).unwrap();
+    committed(&mut f,grant("100",true,None).set("account_liability",Json::str("FULL_USD_M_WALLET"))
+        .set("instruments",Json::array(vec![Json::str(primary.as_str()),Json::str(other.as_str())])));
+    committed(&mut f,allocate("margin-a","A","50","main-task"));
+    committed(&mut f,allocate("margin-b","B","50","main-task"));
+    assert!(submit(&mut f,activate("other-market","B",1,None)).is_err());
+    let opening = f.core.to_state_json();
+    f.core.drain_events();
+    let (from,through) = f.core.usdm_funding_window(200).unwrap();
+    let fact = |i: &InstrumentId,id:&str,amount:&str| Json::object()
+        .set("kind",Json::str("FUNDING")).set("instrument",Json::str(i.as_str()))
+        .set("id",Json::str(id)).set("amount",Json::str(amount))
+        .set("asset",Json::str("USDT")).set("at_ns",Json::int(150_000_000));
+    let observation = Json::object().set("from_ms",Json::int(from as i64)).set("through_ms",Json::int(through as i64))
+        .set("account",Json::str(f.core.config().descriptor.account.as_str()))
+        .set("instrument",Json::str(primary.as_str())).set("asset",Json::str("USDT"))
+        .set("wallet",Json::str("501")).set("venue_flat",Json::Bool(true))
+        .set("rows",Json::array(vec![fact(&primary,"11","2"),fact(&other,"12","-1")]));
+    let post = |f:&mut Fixture, data| f.core.observe_usdm_funding_window(
+        f.core.usdm_funding_economic_sequence(),data,&f.logical,&f.mono);
+    assert!(post(&mut f,observation.clone().set("wallet",Json::str("502"))).is_err());
+    assert_eq!(opening,f.core.to_state_json());
+    post(&mut f,observation.clone()).unwrap();
+    post(&mut f,observation.set("through_ms",Json::int(201))).unwrap();
+    for (key,amount) in [("A","52"),("B","49")] {
+        assert_eq!(f.core.ledger().strategy(&strategy(key)).unwrap().assets.balance(&asset("USDT")).free,cash(amount));
+    }
+    let mut restored = EconomicCore::from_state_json(&opening).unwrap();
+    restored.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(restored.to_state_json(),f.core.to_state_json());
+}
+
+#[test]
 fn perp_profit_counts_attributed_funding_and_preserves_the_single_margin_owner() {
     let mut f = perp_core();
     let usdt = asset("USDT");

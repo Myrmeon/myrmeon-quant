@@ -18,6 +18,9 @@ pub(crate) struct Fence {
     pub mark_until: Option<i64>,
     pub strategy_expiry: BTreeMap<StrategyId, i64>,
     pub strategies: BTreeSet<StrategyId>,
+    // Separate from loss marks. Revaluation and risk-policy changes cannot clear it.
+    pub manual_reducing: Option<StrategyId>,
+    pub reducing_books: BTreeSet<StrategyId>,
 }
 impl Fence {
     // Returns whether queued authority must be invalidated for this scope.
@@ -60,16 +63,21 @@ impl Fence {
             || self.proof_generation.is_some_and(|g| g != generation)
     }
     fn deny(&self, strategy: &StrategyId, reduction: bool, now: i64, generation: u64) -> bool {
-        self.conflict
-            || !reduction
-                && (self.loss
-                    || self.mark_until.is_some_and(|t| now >= t)
-                    || self
-                        .strategy_expiry
-                        .get(strategy)
-                        .is_some_and(|t| now >= *t)
-                    || self.strategies.contains(strategy)
-                    || self.stale(generation, now))
+        self.restriction(strategy, reduction, now, generation).is_some()
+    }
+    pub(crate) fn restriction(&self, strategy: &StrategyId, reduction: bool, now: i64, generation: u64) -> Option<&'static str> {
+        if self.conflict { return Some("ACCOUNT_CONFLICT"); }
+        if reduction { return None; }
+        if self.manual_reducing.as_ref() == Some(strategy) || self.reducing_books.contains(strategy) {
+            return Some("REDUCE_ONLY");
+        }
+        if self.loss { return Some("ACCOUNT_LOSS_PROTECTION"); }
+        if self.strategies.contains(strategy) { return Some("STRATEGY_LOSS_PROTECTION"); }
+        if self.mark_until.is_some_and(|t| now >= t) { return Some("ACCOUNT_MARK_EXPIRED"); }
+        if self.strategy_expiry.get(strategy).is_some_and(|t| now >= *t) { return Some("STRATEGY_MARK_EXPIRED"); }
+        if self.proof_generation.is_some_and(|g| g != generation) { return Some("ACCOUNT_GENERATION_CHANGED"); }
+        if self.valid_until == Some(0) { return Some("ACCOUNT_SYNC_REQUIRED"); }
+        self.stale(generation, now).then_some("ACCOUNT_EVIDENCE_EXPIRED")
     }
     pub fn proposal(
         &self,
@@ -147,6 +155,7 @@ pub(crate) struct Snapshot {
     pub orders: BTreeSet<(String, String)>,
     pub margin: Option<Cash>,
     pub mark: Option<Cash>,
+    pub position_marks: BTreeMap<String,Cash>,
     pub public_mark_ns: Option<i64>,
 }
 pub(crate) fn unavailable() -> EconError {

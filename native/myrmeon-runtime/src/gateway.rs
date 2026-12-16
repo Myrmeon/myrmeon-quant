@@ -1194,6 +1194,7 @@ enum Admission {
 /// The lane gate state. STOP records are a *set of scoped records*, never one global bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EnqueueGrant {
+    personal_cancel: bool,
     risk:(u64,u64),
     lane: u64,
     strategy: u64,
@@ -1288,7 +1289,7 @@ impl LaneGate {
     }
 
     fn grant_for(&self, strategy: &StrategyId) -> EnqueueGrant {
-        EnqueueGrant { risk:(self.risk_epoch,self.risk_strategy_epoch.get(strategy).copied().unwrap_or_default()), lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
+        EnqueueGrant { personal_cancel:false, risk:(self.risk_epoch,self.risk_strategy_epoch.get(strategy).copied().unwrap_or_default()), lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
     }
 
     fn clear_stops(&mut self, lane: &LaneIdentity, target: &StopTarget) -> usize {
@@ -1434,7 +1435,7 @@ impl LaneGate {
             Some(NotSentReason::RiskRestricted)
         } else if !cancel && !self.capital_lease_matches(&order.strategy_instance, capital_lease, clock.ticks_ns) {
             Some(NotSentReason::StrategyAuthorizationExpired)
-        } else if self.strategy_leases.get(order.strategy_instance.as_str())
+        } else if !(cancel && grant.personal_cancel) && self.strategy_leases.get(order.strategy_instance.as_str())
             .is_some_and(|lease| lease.expired(crate::jsonutil::now_ns(), clock.ticks_ns)) {
             Some(NotSentReason::StrategyAuthorizationExpired)
         } else if clock.ticks_ns > order.deadline_mono_ns {
@@ -1731,30 +1732,39 @@ impl GatewayWriter {
         if self.is_sealed(&order.logical_order_id) {
             return SubmitAttemptOutcome::Sealed;
         }
-        self.enqueue(order, None, market, queued_mono_ns, capital_lease, #[cfg(feature = "interval")] None)
+        self.enqueue(order, None, false, market, queued_mono_ns, capital_lease, #[cfg(feature = "interval")] None)
     }
 
     #[cfg(feature = "interval")]
     pub(crate) fn submit_interval_paper(&self, order: ApprovedOrderRef, market: Option<MarketTicket>,
         queued_mono_ns:i64, lease:Option<Digest>, terms:crate::interval_paper::Terms) -> SubmitAttemptOutcome {
         if self.is_sealed(&order.logical_order_id) { return SubmitAttemptOutcome::Sealed; }
-        self.enqueue(order, None, market, queued_mono_ns, lease, Some(terms))
+        self.enqueue(order, None, false, market, queued_mono_ns, lease, Some(terms))
     }
 
     pub fn submit_cancel(&self, cancel: CancelIntent, queued_mono_ns: i64) -> SubmitAttemptOutcome {
+        self.enqueue_cancel(cancel, queued_mono_ns, false)
+    }
+
+    pub(crate) fn submit_personal_cancel(&self, cancel: CancelIntent, queued_mono_ns: i64) -> SubmitAttemptOutcome {
+        self.enqueue_cancel(cancel, queued_mono_ns, true)
+    }
+
+    fn enqueue_cancel(&self, cancel: CancelIntent, queued_mono_ns: i64, personal: bool) -> SubmitAttemptOutcome {
         if cancel.account().as_str() != self.account
             || self.risk_domain.as_ref() != Some(&cancel.target().domain)
             || self.is_sealed(&cancel.target().logical_order_id)
         {
             return SubmitAttemptOutcome::Sealed;
         }
-        self.enqueue(cancel.target().clone(), Some(cancel), None, queued_mono_ns, None, #[cfg(feature = "interval")] None)
+        self.enqueue(cancel.target().clone(), Some(cancel), personal, None, queued_mono_ns, None, #[cfg(feature = "interval")] None)
     }
 
     fn enqueue(
         &self,
         order: ApprovedOrderRef,
         cancel: Option<CancelIntent>,
+        personal_cancel: bool,
         market: Option<MarketTicket>,
         queued_mono_ns: i64,
         capital_lease: Option<Digest>,
@@ -1768,7 +1778,7 @@ impl GatewayWriter {
                 cancel,
                 market,
                 capital_lease,
-                grant: self.lock_gate().grant_for(&order.strategy_instance),
+                grant: EnqueueGrant { personal_cancel, ..self.lock_gate().grant_for(&order.strategy_instance) },
                 order,
                 queued_mono_ns,
             }),
@@ -1896,6 +1906,11 @@ impl GatewayWriter {
 
     pub(crate) fn strategy_lease_active(&self, strategy: &StrategyId) -> bool {
         self.lock_gate().strategy_leases.get(strategy.as_str())
+            .is_some_and(|lease| !lease.expired(crate::jsonutil::now_ns(), self.clock.now().ticks_ns))
+    }
+
+    pub(crate) fn capital_lease_active(&self, strategy: &StrategyId) -> bool {
+        self.lock_gate().capital_leases.get(strategy).and_then(Option::as_ref)
             .is_some_and(|lease| !lease.expired(crate::jsonutil::now_ns(), self.clock.now().ticks_ns))
     }
 
@@ -2555,6 +2570,7 @@ fn writer_loop(
                     let mut denied = None;
                     let mut started = false;
                     let mut first_write = 0;
+                    let mut inside_write = false;
                     let mut first = |try_write: &mut dyn FnMut() -> std::io::Result<usize>| {
                         if !started {
                             if let Some(barrier) = &barrier {
@@ -2577,7 +2593,10 @@ fn writer_loop(
                             Err(std::io::ErrorKind::PermissionDenied.into())
                         } else {
                             // Only a nonblocking syscall may run under the gate.
-                            try_write().and_then(|n| if n == 0 {
+                            inside_write = true;
+                            let written = try_write();
+                            inside_write = false;
+                            written.and_then(|n| if n == 0 {
                                 Err(std::io::ErrorKind::WriteZero.into())
                             } else { Ok(n) })
                         };
@@ -2623,6 +2642,16 @@ fn writer_loop(
                         Err(std::io::Error::other("native writer panic"))
                     });
                     let write_done = clock.now();
+                    // Unwinding from inside the syscall callback loses the prefix length.
+                    // Fence the attempt in OMS without counting a confirmed first byte.
+                    let unknown_prefix = panicked && inside_write && !started;
+                    if unknown_prefix {
+                        started = true;
+                        facts.lock().unwrap().emit(
+                            &order, cancel.as_ref(), TransportKind::WriterStarted,
+                            Digest::of(b"writer-start-prefix-unknown"), write_done.clone(), &sink,
+                        );
+                    }
                     {
                         let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
                         if started && write_result.is_err() && !state.capital_leases.is_empty() {
@@ -2667,7 +2696,7 @@ fn writer_loop(
                     } else {
                         TransportKind::PossiblySent
                     };
-                    if cancel.is_none() {
+                    if cancel.is_none() && !unknown_prefix {
                         facts.lock().unwrap().latency(&order, queued_mono_ns, dequeued, first_write, write_done.ticks_ns, kind, attempt);
                     }
                     let outcome_digest = cancel

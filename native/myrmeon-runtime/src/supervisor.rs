@@ -1,4 +1,4 @@
-﻿//! Native Supervisor: starts/stops the candidate components, drives control commands and
+//! Native Supervisor: starts/stops the candidate components, drives control commands and
 //! records real fault-injection timings. Not a trading authority.
 
 mod restart;
@@ -210,7 +210,16 @@ fn current_ready(spec: &ComponentSpec, handle: &mut ChildHandle) -> Result<Json>
     loop {
         if let Ok(document) = jsonutil::load(&ready) {
             if document.int_field("pid") == Ok(i64::from(handle.pid)) {
-                return Ok(document);
+                // Reconciliation can finish in memory before its corrections
+                // reach the Journal. Keep waiting within the same startup
+                // budget; only the Service can promote its own ready file.
+                let pending = handle.name == "service"
+                    && document.str_field("status") == Ok("BLOCKED")
+                    && document.bool_field("reconciled_in_memory") == Ok(true)
+                    && document.bool_field("economic_restore_complete") == Ok(false);
+                if !pending {
+                    return Ok(document);
+                }
             }
         }
         if let Some(status) = handle.wait_timeout(Duration::ZERO) {
@@ -254,7 +263,50 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     lock.try_lock().map_err(|err| EconError::InvalidInput(format!("lane already held or lock unavailable: {err}")))?;
     let faults = crate::faults::Context::beside(config_path, Some(config.mode.as_str()), Some(&config.scope), None);
     let boot = boot_namespace(&config.boot_file).map_err(|err| EconError::InvalidInput(format!("boot: {err}")))?;
-    let names = ["journal", "venue", "service", "reader", "worker"];
+    // A supplemental source uses the same native Reader binary. Start it before
+    // the execution feed so that the Worker sees its declared capabilities.
+    let mut names = vec!["journal", "venue", "service"];
+    let mut aliases = std::collections::BTreeSet::new();
+    for (key, spec) in &config.components {
+        let Some(alias) = key.strip_prefix("reader_") else { continue };
+        let doc = jsonutil::load(&spec.config)?;
+        if matches!(config.mode, Mode::Live | Mode::LiveControlled) {
+            let svc = config.components.get("service").ok_or(EconError::Unsupported("missing account service"))?;
+            let lane = crate::service::ServiceConfig::load(&svc.config)?;
+            let reader = crate::reader::ReaderConfig::load(&spec.config)?;
+            let first = config.components.get("reader").ok_or(EconError::Unsupported("missing primary reader"))?;
+            if !lane.personal_books() || config.mode != lane.mode || spec.interval || spec.program != first.program
+                || !spec.autostart || reader.custom_source.is_some() || reader.feed_mode != "wire"
+                || reader.token != lane.token || reader.timeline != lane.timeline
+                || reader.boot_file != lane.boot_file || reader.service_addr != lane.bind
+                || !lane.spot_instruments.contains_key(&reader.instrument)
+                || !aliases.insert(reader.instrument.clone()) || aliases.len()>63
+                || !alias.strip_prefix("route").is_some_and(|n| n.parse::<usize>().is_ok_and(|i| i>0 && i<=63 && i.to_string()==n))
+                || reader.ready_file != config.work_dir.join(format!("{key}-ready.json"))
+                || reader.raw_dir != config.work_dir.join(format!("{key}-raw"))
+                || (config.mode == Mode::LiveControlled && (reader.wire_public_ws.is_some()
+                    || reader.wire_public_addr.is_some() || reader.wire_rest_base.is_some()))
+                || (config.mode == Mode::Live && doc.str_field("wire_public_ws")? != "OFFICIAL")
+            {
+                return Err(EconError::Unsupported("invalid supplemental account Reader"));
+            }
+            names.push(key.as_str());
+            continue;
+        }
+        let source = jsonutil::object(&doc, "custom_source")?;
+        if config.mode != Mode::Paper || spec.interval
+            || config.components.get("reader").map(|r| &r.program) != Some(&spec.program)
+            || doc.str_field("feed_mode")? != "custom" || source.bool_field("archive_only")?
+            || source.str_field("alias")? != alias || alias.is_empty()
+            || !aliases.insert(alias.to_owned()) || aliases.len() > 16
+            || !source.str_field("publisher_addr")?.parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback() && a.port()!=0)
+        {
+            return Err(EconError::Unsupported("invalid supplemental Paper Reader"));
+        }
+        names.push(key.as_str());
+    }
+    names.extend(["reader","worker"]);
     let service = config.components.get("service").ok_or(EconError::Unsupported("lane needs Service"))?;
     let stop_path = PathBuf::from(jsonutil::string(&jsonutil::load(&service.config)?, "stop_file")?);
     let request_path = config.work_dir.join("supervisor-shutdown.json");
@@ -275,7 +327,7 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     };
     write_report(&report, "STARTING", &components)?;
     let mut phase = "READY";
-    for name in names {
+    for &name in &names {
         let Some(spec) = config.components.get(name) else { continue; };
         let result = start_component(name, spec, placement).and_then(|mut handle| {
             let ready = current_ready(spec, &mut handle);
@@ -337,7 +389,7 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
             report = report.set("shutdown_command_id", Json::str(request_id));
             if shutdown_ready(config, &boot, &stop_path).unwrap_or(false) {
                 let mut confirmed = true;
-                for name in names.into_iter().rev() {
+                for &name in names.iter().rev() {
                     if let Some(child) = managed.get_mut(name) {
                         if !child.handle.confirm_exit() && child.handle.terminate_tree().is_err() {
                             confirmed = false;

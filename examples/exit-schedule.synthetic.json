@@ -1,0 +1,13 @@
+{
+  "action": "exit_schedule",
+  "algorithm": {"kind": "TWAP", "slices": 4},
+  "start_ns": 1000000000,
+  "deadline_ns": 9000000000,
+  "interval_ns": 1000000000,
+  "max_lead_bps": 2500,
+  "now_ns": 1000000000,
+  "legs": [
+    {"key": "demo-a/spot", "initial":"10", "current":"10", "target":"2", "free":"10", "lot":"1", "clip":"4", "orders":"CLEAR"},
+    {"key": "demo-b/perp", "initial":"-14", "current":"-14", "target":"-2", "free":"14", "lot":"1", "clip":"5", "orders":"CLEAR"}
+  ]
+}

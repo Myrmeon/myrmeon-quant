@@ -1,0 +1,9 @@
+[package]
+name = "inventory-target"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+myrmeon-strategy = { path = "../../../tools/research/rust-strategy" }

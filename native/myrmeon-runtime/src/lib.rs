@@ -33,6 +33,7 @@ mod exchange_network;
 mod product_env;
 pub mod protocol;
 pub mod reader;
+pub mod custom_source;
 pub mod recovery;
 #[cfg(windows)]
 mod service_winsock_send;
@@ -40,6 +41,8 @@ pub mod service;
 pub mod supervisor;
 pub mod venue;
 pub mod worker;
+mod python_worker;
+pub use python_worker::run_profile_replay;
 mod worker_checkpoint;
 mod worker_adoption;
 

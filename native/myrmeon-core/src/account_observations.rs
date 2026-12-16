@@ -343,12 +343,20 @@ impl EconomicCore {
         self.account_observations.usdm_economic_sequence
     }
 
+    /// Signed posted cash only. An unattributed transfer across owners is unknown.
+    pub(crate) fn booked_funding(&self, strategy: &StrategyId) -> Option<Cash> {
+        if !self.is_perp() { return None; }
+        self.account_observations.settled_funding(strategy, self.ledger().strategies().nth(1).is_none())
+            .ok().flatten()
+    }
+
     pub(super) fn record_usdm_economic_transition(&mut self, event: &DomainEvent) {
         use DomainEventType::*;
         let changes_economics = match event.event_type {
             DecisionAccepted => ["orders", "cancellations"].iter().any(|key| event.payload.get(key)
                 .and_then(Json::as_array).is_some_and(|rows| !rows.is_empty())),
-            IntervalPairRegistered | RiskProtectionChanged | DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
+            PersonalRequestChanged => event.payload.get("approved").is_some(),
+            PersonalMarketRegistered | IntervalPairRegistered | RiskProtectionChanged | DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
             RecoveryObserved => event.payload.str_field("disposition") != Ok("USD_M_FUNDING_WINDOW"),
             OrderInstalled | ReservationReleased | TransportInstalled | OrderSent | OrderAcknowledged
             | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective
@@ -1207,16 +1215,24 @@ impl EconomicCore {
             || evidence.str_field("instrument")? != descriptor.instrument.as_str()
             || evidence.str_field("asset")? != self.config.quote.as_str()
         { return Err(invalid()); }
-        let mut allocations = self.capital.allocations();
-        let owner = allocations.next().ok_or_else(invalid)?.strategy.clone();
-        if allocations.next().is_some() || self.ledger.strategies().any(|(strategy, _)| strategy != &owner)
-            || !self.capital.grant().is_some_and(|grant| grant.account_liability == crate::capital::CapitalAccountLiability::FullUsdMWallet)
-        { return Err(invalid()); }
-        let book = self.ledger.strategy(&owner).ok_or_else(invalid)?;
-        let mut assets = book.assets.clone();
+        if !self.capital.grant().is_some_and(|grant| grant.account_liability == crate::capital::CapitalAccountLiability::FullUsdMWallet) {
+            return Err(invalid());
+        }
+        let mut owners = self.perp_owners.clone();
+        if owners.is_empty() {
+            let mut allocations = self.capital.allocations();
+            let owner = allocations.next().ok_or_else(invalid)?.strategy.clone();
+            if allocations.next().is_some() { return Err(invalid()); }
+            owners.insert(descriptor.instrument.clone(),owner);
+        }
         let quote = self.config.quote.clone();
-        let funding_owner = Some(owner.clone());
-        let mut total = self.account_observations.funding_totals.get(&funding_owner).copied().unwrap_or_default();
+        let mut staged = BTreeMap::new();
+        for (s, book) in self.ledger.strategies() {
+            if !owners.values().any(|v| v == s) { return Err(invalid()); }
+            let total = self.account_observations.funding_totals.get(&Some(s.clone())).copied().unwrap_or_default();
+            staged.insert(s.clone(), (book.assets.clone(), total));
+        }
+        if staged.is_empty() { return Err(invalid()); }
         let mut new = BTreeMap::new();
         let mut previous = None;
         let entries = rows(evidence, "rows")?;
@@ -1230,10 +1246,13 @@ impl EconomicCore {
             if id == 0 || at % 1_000_000 != 0 || ms < from || ms > through
                 || previous.is_some_and(|prior| (at, id) <= prior)
                 || row.str_field("kind")? != "FUNDING"
-                || row.str_field("instrument")? != descriptor.instrument.as_str()
+                || !owners.contains_key(&InstrumentId::new(row.str_field("instrument")?)?)
                 || row.str_field("asset")? != quote.as_str()
             { return Err(invalid()); }
             previous = Some((at, id));
+            let owner = owners.get(&InstrumentId::new(row.str_field("instrument")?)?).ok_or_else(invalid)?.clone();
+            if field(row, "strategy").is_some_and(|s| s != owner.as_str()) { return Err(invalid()); }
+            let (assets,total) = staged.get_mut(&owner).ok_or_else(invalid)?;
             let row = row.clone().set("strategy", Json::str(owner.as_str()))
                 .set("source", Json::str("binance-usdm-income"));
             let key = Self::settlement_key(&row)?;
@@ -1247,21 +1266,26 @@ impl EconomicCore {
             }
             if new.contains_key(&key) { return Err(EconError::DuplicateConflict { key }); }
             let amount = Cash::parse(row.str_field("amount")?)?;
-            total = total.checked_add(amount)?;
+            *total = total.checked_add(amount)?;
             assets.apply_external_cash(&quote, amount)?;
             new.insert(key, row);
         }
-        let before = book.assets.total(&quote)?;
-        let wallet_matches = self.ledger.total(&quote)?.checked_sub(before)?.checked_add(assets.total(&quote)?)?
-            .checked_add(self.perp.total_margin()?)? == wallet;
+        let mut expected = self.ledger.total(&quote)?.checked_add(self.perp.total_margin()?)?;
+        for (s,(assets,_)) in &staged {
+            let before = self.ledger.strategy(s).ok_or_else(invalid)?.assets.total(&quote)?;
+            expected = expected.checked_add(assets.total(&quote)?.checked_sub(before)?)?;
+        }
+        let wallet_matches = expected == wallet;
         if !wallet_matches {
             return Err(EconError::Conflict { what: "signed USD-M wallet does not reconcile to the funding window" });
         }
-        let proven = venue_flat && self.require_capital_book_clear(&owner, true).is_ok()
-            && !assets.has_settlement_due();
+        let proven = venue_flat && staged.iter().all(|(s,(a,_))| self.require_capital_book_clear(s,true).is_ok()
+            && !a.has_settlement_due());
         let economic_sequence = if new.is_empty() { self.usdm_funding_economic_sequence() } else { sequence };
-        self.ledger.strategy_mut(&owner)?.assets = assets;
-        self.account_observations.funding_totals.insert(funding_owner, total);
+        for (owner,(assets,total)) in staged {
+            self.ledger.strategy_mut(&owner)?.assets = assets;
+            self.account_observations.funding_totals.insert(Some(owner),total);
+        }
         self.account_observations.settlements.extend(new);
         self.account_observations.usdm_through_ms = Some(through);
         self.account_observations.usdm_economic_sequence = economic_sequence;
@@ -1347,17 +1371,17 @@ impl EconomicCore {
                 let instrument = InstrumentId::new(row.str_field("instrument")?)?;
                 if !self.is_perp()
                     || self.config.quote != asset
-                    || instrument != self.config.descriptor.instrument
+                    || self.instrument_base(&instrument).is_none()
                 {
                     return Err(EconError::InvalidInput(
                         "funding outside configured margin account".into(),
                     ));
                 }
-                let owners: Vec<_> = self
-                    .ledger
-                    .strategies()
-                    .map(|(owner, _)| owner.clone())
-                    .collect();
+                let owners: Vec<_> = if self.perp_owners.is_empty() {
+                    self.ledger.strategies().map(|(s,_)| s.clone()).collect()
+                } else {
+                    self.perp_owners.get(&instrument).cloned().into_iter().collect()
+                };
                 if owners.len() != 1
                     || field(row, "strategy").is_some_and(|s| s != owners[0].as_str())
                 {
@@ -1604,7 +1628,7 @@ impl EconomicCore {
             let qty = Cash::parse(row.str_field("qty")?)?;
             let margin = Cash::parse(row.str_field("margin")?)?;
             if !self.is_perp()
-                || instrument != self.config.descriptor.instrument
+                || self.instrument_base(&instrument).is_none()
                 || margin.is_negative()
                 || self.perp_hedge_mode != (side != crate::perp::PositionSide::Both)
                 || side == crate::perp::PositionSide::Long && qty.is_negative()
@@ -1631,9 +1655,11 @@ impl EconomicCore {
         if self.is_perp() {
             use crate::perp::PositionSide;
             let required: &[PositionSide] = if self.perp_hedge_mode { &[PositionSide::Long, PositionSide::Short] } else { &[PositionSide::Both] };
-            for side in required {
-                if !observed_positions.contains(&(self.config.descriptor.instrument.clone(), *side)) {
-                    problems.push(format!("missing position/margin {} side {}", self.config.descriptor.instrument.as_str(), side.as_str()));
+            for i in std::iter::once(&self.config.descriptor.instrument).chain(self.additional_spot_bases.keys()) {
+                for side in required {
+                    if !observed_positions.contains(&(i.clone(), *side)) {
+                        problems.push(format!("missing position/margin {} side {}", i.as_str(), side.as_str()));
+                    }
                 }
             }
         }

@@ -87,8 +87,7 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        // The bridge only issues read-only queries; stopping it must never stop
-        // native lanes, Backtest services or Journal writers.
+        // Stopping a UI bridge never sends STOP to a native lane or its supervisor.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -134,12 +133,93 @@ fn bridge_script() -> PathBuf {
     }
 }
 
+// Explorer starts the executable without the launcher's environment. Pin the
+// same saved profile for the window lifetime. Only configure the bridge child.
+fn desktop_bridge() -> Result<(Command, PathBuf), String> {
+    #[cfg(windows)]
+    if std::env::var_os("MYRMEON_DESKTOP_ROOT").is_none()
+        && std::env::var_os("MYRMEON_OPERATOR_ROOT").is_none()
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let program = exe.parent().and_then(|p| p.parent()).ok_or("Missing desktop directory")?;
+        let script = program.join("desktop/bridge/workbench_bridge.py");
+        if script.is_file() && program.join("scripts/Myrmeon.py").is_file() {
+            if program.join("../operator-profile.json").exists() {
+                return Err("Use the sealed operator launcher for this profile".into());
+            }
+            static PROFILE: std::sync::OnceLock<Result<Value, String>> = std::sync::OnceLock::new();
+            let profile = PROFILE.get_or_init(|| {
+                let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Missing LocalAppData")?)
+                    .join("Myrmeon");
+                let file = home.join("desktop-entry-v1.json");
+                if !file.exists() {
+                    return Ok(json!({"schema":"myrmeon-desktop-entry/1","ConfigRoot":home.join("config"),
+                        "DataRoot":home.join("data"),"Python":home.join("python312/Scripts/python.exe")}));
+                }
+                let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+                serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())
+            }).as_ref().map_err(Clone::clone)?;
+            if profile["schema"] != "myrmeon-desktop-entry/1" {
+                return Err("Unexpected desktop entry version".into());
+            }
+            let path = |key: &str| profile[key].as_str().map(PathBuf::from).filter(|v| v.is_absolute())
+                .ok_or_else(|| format!("Missing desktop setting: {key}"));
+            let config = path("ConfigRoot")?;
+            let data = path("DataRoot")?;
+            let python = path("Python")?;
+            if !python.is_file() {
+                return Err("Configure desktop Python with Start-Myrmeon-Desktop.ps1".into());
+            }
+            let storage = if profile["StorageConfig"].as_str().unwrap_or("").is_empty() {
+                config.join("storage.json")
+            } else { path("StorageConfig")? };
+            let bin = program.join("bin");
+            let mut cmd = Command::new(&python);
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().to_ascii_uppercase().starts_with("MYRMEON_") {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.current_dir(program)
+                .env("MYRMEON_DESKTOP_ROOT", program)
+                .env("MYRMEON_DESKTOP_PYTHON", python)
+                .env("MYRMEON_DESKTOP_CONFIG_ROOT", &config)
+                .env("MYRMEON_DATA_ROOT", data)
+                .env("MYRMEON_STORAGE_CONFIG", storage)
+                .env("MYRMEON_MCP_PRINCIPAL", "local-research")
+                .env("MYRMEON_UI_BIN_DIR", &bin);
+            for (key, file) in [
+                ("DESKTOP_STATE","desktop"), ("MCP_GRANT_FILE","grants.json"),
+                ("MCP_CONTROL_CONFIG","control.json"), ("MCP_RESEARCH_CATALOG","research-catalog.json"),
+                ("MCP_BACKTEST_PRESETS","backtest-presets.json"), ("MCP_STATE_DIR","runtime/mcp"),
+                ("MCP_STRATEGY_STATE_DIR","runtime/strategies"), ("MCP_AUDIT_LOG","runtime/logs/mcp-audit.jsonl"),
+                ("UI_ORDER_CACHE_DIR","runtime/ui/order-cache"),
+            ] {
+                cmd.env(format!("MYRMEON_{key}"), config.join(file));
+            }
+            if config.join("approvals.json").is_file() {
+                cmd.env("MYRMEON_MCP_APPROVAL_FILE", config.join("approvals.json"));
+            }
+            for (key, file) in [
+                ("DESKTOP_CONTROL","myrmeon-control"), ("MCP_CONTROL_BIN","myrmeon-control"),
+                ("MCP_SUPERVISOR_BIN","myrmeon-supervisor"), ("MCP_REPLAY_BIN","myrmeon-replay"),
+                ("MCP_READER_BIN","myrmeon-reader"), ("MCP_COMPONENTS_BIN","examples/list_components"),
+                ("MCP_VALIDATOR_BIN","examples/validate_strategy_manifest"),
+            ] {
+                cmd.env(format!("MYRMEON_{key}"), bin.join(format!("{file}.exe")));
+            }
+            return Ok((cmd,script));
+        }
+    }
+    Ok((Command::new(python_path()), bridge_script()))
+}
+
 fn spawn_bridge() -> Result<Bridge, String> {
-    let script = bridge_script();
+    let (mut command, script) = desktop_bridge()?;
     if !script.is_file() {
         return Err(format!("bridge script not found: {}", script.display()));
     }
-    let mut command = Command::new(python_path());
+    command.args(["-I", "-B"]);
     command
         .args(["-u", script.to_string_lossy().as_ref()])
         .stdin(Stdio::piped())
@@ -845,6 +925,78 @@ async fn lanes_live_history(lane_id: String, section: String, offset: u64) -> Re
     .map_err(|error| BridgeError::new("LIVE_HISTORY_QUERY_FAILED", error.to_string()))?
 }
 
+// These commands belong to the private desktop bridge. They are never MCP tools.
+#[tauri::command]
+async fn manual_strategy_import(app: tauri::AppHandle, language: String, digest: String) -> Result<Value, BridgeError> {
+    if digest.len()!=64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BridgeError::new("CONTRACT_INVALID", "Invalid SHA-256"));
+    }
+    let ext=match language.as_str() {
+        "PYTHON"=>"py", "RUST_PROCESS"=>"exe",
+        _=>return Err(BridgeError::new("CONTRACT_INVALID","Unknown external strategy")),
+    };
+    let (tx,rx)=mpsc::channel();
+    app.dialog().file().add_filter("Strategy", &[ext]).pick_file(move |path| { let _=tx.send(path); });
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked)=rx.recv().map_err(|_|BridgeError::new("DIALOG_FAILED","Selection failed"))?
+            else { return Ok(json!({"imported":false})); };
+        let source=picked.into_path().map_err(|_|BridgeError::new("CONTRACT_INVALID","Expected a local file"))?;
+        let mut bridge=spawn_bridge().map_err(|detail|BridgeError::new("BRIDGE_UNAVAILABLE",detail))?;
+        bridge.call("manual_live.import",json!({"language":language,"digest":digest,"source":source}))
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
+#[tauri::command]
+async fn manual_live_contract(request: Option<Value>) -> Result<Value, BridgeError> {
+    let (method, params) = match request {
+        None => ("manual_live.submitted", json!({})),
+        Some(v) if v.is_object() && v.to_string().len() <= 1024 &&
+            matches!(v["operation"].as_str(), Some("PUBLIC_TICKET_MARKET" | "TICKET_TEMPLATE" | "RESUME_OWNER" | "STOP_STRATEGY" | "WITHDRAW" | "HISTORY" | "STATUS" | "REDUCE_ONLY" | "CANCEL" | "CLOSE_AND_STOP" | "EMERGENCY_STOP")) =>
+            ("manual_live.manage", v),
+        _ => return Err(BridgeError::new("CONTRACT_INVALID", "Invalid manual operation")),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call(method, params)
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
+#[tauri::command]
+async fn manual_live_review(intent: Value, account: Option<String>, language: String) -> Result<Value, BridgeError> {
+    if !intent.is_object() || intent.to_string().len() > 500_000 {
+        return Err(BridgeError::new("CONTRACT_INVALID", "Expected contract JSON under 500 KB"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call("manual_live.review", json!({"intent": intent, "account": account, "language": language}))
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
+#[tauri::command]
+async fn contract_inbox(operation: String, proposal_id: Option<String>) -> Result<Value, BridgeError> {
+    match (operation.as_str(), proposal_id.as_deref()) {
+        ("list", None) => {},
+        ("archive" | "read", Some(key)) if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) => {},
+        _ => return Err(BridgeError::new("INVALID_PROPOSAL", "Invalid inbox request")),
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call("manual_live.inbox", json!({"operation":operation,"proposal_id":proposal_id}))
+    }).await.map_err(|e| BridgeError::new("INBOX_FAILED", e.to_string()))?
+}
+
+#[tauri::command]
+async fn manual_live_confirm(id: String, review_sha256: String) -> Result<Value, BridgeError> {
+    if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) ||
+        review_sha256.len() != 64 || !review_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(BridgeError::new("CONTRACT_INVALID", "Invalid reviewed contract identity"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call("manual_live.confirm", json!({"id": id, "review_sha256": review_sha256}))
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -852,6 +1004,31 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
+            // Tauri already supplies ICON_SMALL. Windows uses ICON_BIG for the
+            // taskbar. Load the shared icon from this executable, not the CWD.
+            #[cfg(windows)]
+            if let Some(main) = app.get_webview_window("main") {
+                use windows_sys::Win32::{
+                    System::LibraryLoader::GetModuleHandleW,
+                    UI::WindowsAndMessaging::{ICON_BIG, LoadIconW, SendMessageW, WM_SETICON},
+                };
+                let hwnd = main.hwnd()?.0;
+                let resource = tauri::utils::platform::WINDOWS_APP_ICON_RESOURCE_ID;
+                // SAFETY: setup runs on the UI thread with a live HWND. The
+                // resource ID is a MAKEINTRESOURCE value. LoadIconW returns a
+                // shared handle valid for the module lifetime. Do not destroy it.
+                unsafe {
+                    let module = GetModuleHandleW(std::ptr::null());
+                    if !module.is_null() {
+                        let icon = LoadIconW(module, resource as usize as *const u16);
+                        if !icon.is_null() {
+                            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+                        } else {
+                            log::warn!("Could not load the Windows taskbar icon");
+                        }
+                    }
+                }
+            }
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -909,7 +1086,12 @@ pub fn run() {
             accounts_status,
             accounts_observations,
             accounts_refresh,
-            accounts_setup_start
+            accounts_setup_start,
+            manual_live_contract,
+            contract_inbox,
+            manual_strategy_import,
+            manual_live_review,
+            manual_live_confirm
         ])
         .run(tauri::generate_context!())
         .expect("error while running Myrmeon desktop");

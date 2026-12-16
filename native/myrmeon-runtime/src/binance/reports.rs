@@ -7,6 +7,38 @@ use myrmeon_core::json::Json;
 use myrmeon_core::time::LogicalTime;
 use std::collections::BTreeMap;
 
+// Closed set of definitive placement failures. -2010 also covers duplicate
+// client IDs. Only this exact Spot refusal disambiguates the balance case.
+pub(super) fn rejection_reason(product: Product, code: i64, body: &Json) -> Option<&'static str> {
+    Some(match code {
+        -1013 => "INVALID_REQUEST",
+        -1021 => "INVALID_TIMESTAMP",
+        -1022 => "INVALID_SIGNATURE",
+        -1100 | -1102 => "INVALID_PARAMETER",
+        -1111 => "INVALID_PRECISION",
+        -1116 => "INVALID_ORDER_TYPE",
+        -1121 => "INVALID_SYMBOL",
+        -2010 if product == Product::Spot && body.get("msg").and_then(Json::as_str)
+            == Some("Account has insufficient balance for requested action.") => "INSUFFICIENT_BALANCE",
+        -2014 | -2015 => "CREDENTIAL_OR_PERMISSION",
+        -2019 => "INSUFFICIENT_MARGIN",
+        -2021 => "WOULD_TRIGGER_IMMEDIATELY",
+        -2022 => "REDUCE_ONLY_REJECTED",
+        -4061 => "POSITION_SIDE_MISMATCH",
+        -4062 => "REDUCE_ONLY_CONFLICT",
+        -4120 => "ORDER_TYPE_UNSUPPORTED",
+        _ => return None,
+    })
+}
+
+// A verified REJECTED order status proves rejection independently of its code.
+fn status_rejection(product: Product, body: &Json) -> String {
+    match body.int_field("code") {
+        Ok(code) if code < 0 => format!("binance:reject:{code}:{}", rejection_reason(product, code, body).unwrap_or("ORDER_REJECTED")),
+        _ => "binance:reject:NONE:ORDER_REJECTED".into(),
+    }
+}
+
 fn id(value: &Json, key: &str) -> Result<i64> {
     let n = value.int_field(key)?;
     if n < 0 {
@@ -181,7 +213,11 @@ impl Tracker {
         // Once a child exists, use its authoritative order/trade records.
         if let Some(kind) = terminal {
             if self.terminal_status.is_none() {
-                reports.push(self.report(scope, kind, ns, "binance:algo-order"));
+                let mut report = self.report(scope, kind, ns, "binance:algo-order");
+                if kind == Kind::Rejected {
+                    report.provenance = status_rejection(scope.product, body);
+                }
+                reports.push(report);
             }
             self.terminal = true;
             self.terminal_status = Some((kind, Qty::ZERO));
@@ -489,6 +525,9 @@ impl Tracker {
             if let Some(kind) = terminal {
                 if self.terminal_status.is_none() && kind != Kind::Filled {
                     let mut report = self.report(scope, kind, ns, "binance:order");
+                    if kind == Kind::Rejected {
+                        report.provenance = status_rejection(scope.product, body);
+                    }
                     report.qty = cumulative;
                     if (close_child || price_matched) && self.accounted < cumulative {
                         self.deferred_terminal = Some(report);

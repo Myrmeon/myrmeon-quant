@@ -13,8 +13,21 @@ use myrmeon_core::strategy::{
 };
 use std::process::Child;
 
+#[path="capital/personal_market.rs"] pub(super) mod personal_market;
+
 pub(super) struct Owner {
+    market_probe: Option<personal_market::Probe>,
     addr: String,
+    #[cfg(feature="polymarket-native")]
+    ticket_transport: Option<Arc<crate::polymarket::transport::Transport>>,
+    #[cfg(feature="polymarket-native")]
+    ticket_reader: Option<(InstrumentId, Arc<std::sync::atomic::AtomicBool>)>,
+    binance: Option<Arc<crate::binance::BinanceTransport>>,
+    symbol_readers: BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    waiting_ticket: std::collections::BTreeMap<StrategyId, (Digest, bool)>,
+    // At most one unsent proof per book. Never put an expired request back
+    // on the dispatch queue, even after a clock correction.
+    expired_ticket: std::collections::BTreeMap<StrategyId, Digest>,
     tx: mpsc::Sender<Event>,
     venue_funding_verified: bool,
     usdm_scope: Option<WalletScopeDeadline>,
@@ -118,6 +131,12 @@ impl Owner {
     ) -> Self {
         Self {
             addr,
+            #[cfg(feature="polymarket-native")]
+            ticket_transport: None,
+            #[cfg(feature="polymarket-native")]
+            ticket_reader: None,
+            market_probe: None,
+            binance:None, symbol_readers:Default::default(), waiting_ticket: Default::default(), expired_ticket: Default::default(),
             tx,
             venue_funding_verified,
             usdm_scope,
@@ -152,6 +171,11 @@ pub(super) fn owner_credential_binding(config: &ServiceConfig) -> Option<Digest>
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        #[cfg(feature="polymarket-native")]
+        if let Some((_, cancel)) = self.ticket_reader.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        for cancel in self.symbol_readers.values(){cancel.store(true,std::sync::atomic::Ordering::Release);}
         for child in self
             .workers
             .values_mut()
@@ -373,6 +397,10 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
     if capability.as_ref().is_some_and(|cap|!cap.use_contracts&&!cap.manage){
         send_error(rt,sid,invalid("RISK_ONLY_CAPABILITY"));return true;
     }
+    if rt.config.personal_books() && (principal != "private-operator" || !operator || capability.is_some()) {
+        send_error(rt, sid, invalid("PERSONAL_OWNER_REQUIRED"));
+        return true;
+    }
     if rt.capital_owner.is_none() {
         send_error(rt, sid, invalid("CAPITAL_MANAGEMENT_UNAVAILABLE"));
         return true;
@@ -413,19 +441,34 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         return true;
     }
     let owner = rt.capital_owner.as_mut().expect("checked owner");
-    if owner.verifying {
+    // A staged symbol belongs to exactly one activation until journal acknowledgement.
+    if owner.verifying || (owner.pending_activation.is_some()
+        && matches!(&request.action, CapitalAction::ActivateContract { .. })) {
         send_error(rt, sid, invalid("CAPITAL_VERIFICATION_BUSY"));
         return true;
     }
     owner.verifying = true;
     let tx = owner.tx.clone();
     let config = rt.config.clone();
+    #[cfg(feature="polymarket-native")]
+    let ticket_transport = owner.ticket_transport.clone();
+    let binance=owner.binance.clone();
     let principal = principal.to_owned();
     let raw = raw.clone();
     thread::spawn(move || {
         let binding = verified_binding(&config, &request, &raw).and_then(|binding| {
             if let CapitalAction::ActivateContract { contract, .. } = &request.action {
                 check_definition(&config, contract)?;
+                if let Some(row)=contract.definition.get("personal_symbol_v1") {
+                    let id=InstrumentId::new(contract.definition.str_field("instrument")?)?;
+                    binance.as_ref().ok_or_else(||invalid("BINANCE_OWNER_REQUIRED"))?.stage_symbol(&config,&id,row.str_field("base")?)?;
+                }
+                #[cfg(feature="polymarket-native")]
+                if let Some(row) = contract.definition.get("personal_market_v1") {
+                    let id = InstrumentId::new(contract.definition.str_field("instrument")?)?;
+                    ticket_transport.as_ref().ok_or_else(||invalid("PERSONAL_CLAIM_TRANSPORT_REQUIRED"))?
+                        .verify_ticket_market(&id, row)?;
+                }
             }
             Ok(binding)
         });
@@ -439,6 +482,209 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         }));
     });
     true
+}
+
+pub(super) fn add_binance_route(c:&mut ServiceConfig,id:&InstrumentId,row:&Json)->Result<()> {
+    if !(c.personal_books() || c.personal_order_owner()) || c.binance.is_none() || c.spot_instruments.contains_key(id.as_str()) {
+        return Err(invalid("INVALID_BINANCE_OWNER"));
+    }
+    let source=ticket_source(c,id.as_str())?;
+    let members=if c.product==Product::Perpetual { BTreeSet::from([row.str_field("owner")?.to_owned()]) }else{BTreeSet::new()};
+    c.spot_instruments.insert(id.as_str().to_owned(),(row.str_field("base")?.to_owned(),members));
+    c.market_sources.push(source);
+    Ok(())
+}
+
+pub(super) fn restore_symbols(rt:&mut Runtime,venue:Arc<crate::binance::BinanceTransport>)->Result<()> {
+    rt.capital_owner.as_mut().ok_or_else(||invalid("NO_BOOK_OWNER"))?.binance=Some(venue);
+    let rows=rt.core().personal_markets().clone();
+    for (id,row) in rows {
+        add_binance_route(&mut rt.config,&id,&row)?;
+        rt.authorized_sources.push(ticket_source(&rt.config,id.as_str())?);
+    }
+    Ok(())
+}
+
+fn subscribe_symbol(rt:&mut Runtime,c:&CapitalContract)->Result<()> {
+    subscribe_symbol_book(rt, c.definition.str_field("instrument")?, c.config_digest)
+}
+
+fn subscribe_symbol_book(rt:&mut Runtime,symbol:&str,key:Digest)->Result<()> {
+    use crate::polymarket::feed::{PairInput,PairLink};
+    use crate::reader::{ReaderConfig,run_config};
+    use std::sync::atomic::{AtomicBool,Ordering};
+    if rt.config.mode!=Mode::Live { return Ok(()); }
+    let config=&rt.config;
+    let owner=rt.capital_owner.as_mut().ok_or_else(||invalid("NO_BOOK_OWNER"))?;
+    if !owner.addr.parse::<std::net::SocketAddr>().is_ok_and(|addr|addr.ip().is_loopback()) {
+        return Err(invalid("LOCAL_READER_REQUIRED"));
+    }
+    let source=ticket_source(config,symbol)?;
+    let spot=config.product==Product::Spot;
+    let dir=config.status_file.with_extension("readers").join(key.hex());
+    let mut settings=ReaderConfig::from_settings(source.to_json()
+        .set("service_addr",Json::str(&owner.addr)).set("token",Json::str(&config.token))
+        .set("boot_file",Json::str(config.boot_file.to_string_lossy()))
+        .set("timeline",Json::str(&config.timeline))
+        .set("raw_dir",Json::str(dir.to_string_lossy()))
+        .set("ready_file",Json::str(dir.join("ready.json").to_string_lossy()))
+        .set("wire_protocol",Json::str(if spot{"binance-spot"}else{"binance-usdm-perp"}))
+        .set("wire_public_ws",Json::str("OFFICIAL"))
+        .set("wire_rest_base",Json::str(if spot{"https://api.binance.com"}else{"https://fapi.binance.com"}))
+        .set("snapshot_depth",Json::int(if spot{5000}else{1000}))
+        .set("interval_ms",Json::int(100)).set("publish_depth",Json::int(2)))?;
+    let cancel=Arc::new(AtomicBool::new(false));
+    let stop=cancel.clone();
+    thread::Builder::new().name("binance-book".into()).spawn(move||{
+        let mut delay=250;
+        while !cancel.load(Ordering::Acquire) {
+            settings.source_generation=jsonutil::now_ns().max(1) as u64;
+            let started=Instant::now();
+            let link=PairInput{link:PairLink::Single,cancel:cancel.clone(),end_ns:i64::MAX,
+                generation:0,refresh:Default::default()};
+            let _=run_config(settings.clone(),Some(link));
+            if started.elapsed()>Duration::from_secs(10){delay=250;}
+            thread::sleep(Duration::from_millis(delay));
+            delay=(delay*2).min(5000);
+        }
+    }).map_err(|_|invalid("BINANCE_READER_START_FAILED"))?;
+    if let Some(previous)=owner.symbol_readers.insert(symbol.to_owned(),stop) {
+        previous.store(true,Ordering::Release);
+    }
+    Ok(())
+}
+
+fn publish_symbol(rt:&mut Runtime,c:&CapitalContract)->Result<()> {
+    let Some(row)=c.definition.get("personal_symbol_v1") else{return Ok(())};
+    let id=InstrumentId::new(c.definition.str_field("instrument")?)?;
+    if !rt.config.spot_instruments.contains_key(id.as_str()) {
+        super::protection::registered_pair(rt);
+        rt.capital_owner.as_ref().and_then(|o|o.binance.as_ref()).ok_or_else(||invalid("NO_BINANCE_OWNER"))?.publish_symbol(&id)?;
+        add_binance_route(&mut rt.config,&id,row)?;
+        rt.authorized_sources.push(ticket_source(&rt.config,id.as_str())?);
+    }
+    Ok(())
+}
+
+fn ticket_source(config: &ServiceConfig, symbol: &str) -> Result<MarketSource> {
+    let mut source = config.market_sources.iter().find(|s|
+        s.product == config.product && s.instrument == config.instrument
+        && (if config.binance.is_some(){s.venue.starts_with("binance")}else{s.venue=="polymarket" && s.authorized_scope=="data:public:polymarket"})
+        && s.channels.contains(&ChannelKind::BookDelta))
+        .ok_or_else(|| invalid("PERSONAL_PUBLIC_BOOK_UNAVAILABLE"))?.clone();
+    source.instrument = symbol.to_owned();
+    Ok(source)
+}
+
+#[cfg(feature="polymarket-native")]
+fn expose_ticket_market(rt: &mut Runtime, id: &InstrumentId) -> Result<()> {
+    let source = ticket_source(&rt.config, id.as_str())?;
+    if rt.config.spot_instruments.contains_key(id.as_str()) || rt.config.instrument == id.as_str() {
+        return Err(invalid("DUPLICATE_TICKET_ROUTE"));
+    }
+    rt.config.spot_instruments.insert(id.as_str().to_owned(), (id.as_str().to_owned(), BTreeSet::new()));
+    rt.config.market_sources.push(source.clone());
+    rt.authorized_sources.push(source);
+    Ok(())
+}
+
+#[cfg(feature="polymarket-native")]
+pub(super) fn restore_ticket_markets(rt: &mut Runtime, transport: Arc<crate::polymarket::transport::Transport>) -> Result<()> {
+    rt.capital_owner.as_mut().ok_or_else(|| invalid("MISSING_TICKET_OWNER"))?.ticket_transport = Some(transport);
+    let ids: Vec<_> = rt.core().personal_markets().keys().cloned().collect();
+    for id in ids { expose_ticket_market(rt, &id)?; }
+    Ok(())
+}
+
+// One on-demand public Reader per personal ticket book. Retiring a Reader
+// never retires its claim, resting orders, or account reconciliation.
+#[cfg(feature="polymarket-native")]
+fn subscribe_ticket(rt: &mut Runtime, contract: &CapitalContract) -> Result<()> {
+    if contract.strategy.as_str() != "desk-tickets" || rt.config.mode != Mode::Live { return Ok(()); }
+    let owner = rt.capital_owner.as_mut().ok_or_else(||invalid("MISSING_TICKET_OWNER"))?;
+    let Some(row) = contract.definition.get("personal_market_v1") else {
+        if let Some((_, stop)) = owner.ticket_reader.take() { stop.store(true, Ordering::Release); }
+        return Ok(());
+    };
+    let id = InstrumentId::new(contract.definition.str_field("instrument")?)?;
+    let end_ns = i64::try_from(contract.expires_at_ms).ok().and_then(|n| n.checked_mul(1_000_000))
+        .ok_or_else(||invalid("INVALID_TICKET_EXPIRY"))?;
+    subscribe_claim_book(rt, id, row, contract.config_digest, end_ns, false)
+}
+
+#[cfg(feature="polymarket-native")]
+fn subscribe_claim_book(rt:&mut Runtime,id:InstrumentId,row:&Json,key:Digest,end_ns:i64,personal:bool)->Result<()> {
+    use crate::polymarket::feed::{PairInput, PairLink};
+    use crate::reader::{ReaderConfig, run_config};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let owner = rt.capital_owner.as_mut().ok_or_else(||invalid("MISSING_TICKET_OWNER"))?;
+    if !owner.addr.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback()) {
+        return Err(invalid("TICKET_READER_REQUIRES_LOCAL_SERVICE"));
+    }
+    let c = &rt.config;
+    let dir = c.status_file.with_extension("readers").join(key.hex());
+    let mut settings = ReaderConfig::from_settings(Json::object()
+        .set("service_addr", Json::str(&owner.addr))
+        .set("token", Json::str(&c.token))
+        .set("boot_file", Json::str(c.boot_file.to_string_lossy()))
+        .set("raw_dir", Json::str(dir.to_string_lossy()))
+        .set("ready_file", Json::str(dir.join("ready.json").to_string_lossy()))
+        .set("timeline", Json::str(&c.timeline))
+        .set("venue", Json::str("polymarket"))
+        .set("instrument", Json::str(id.as_str()))
+        .set("polymarket_market", row.get("market").ok_or_else(||invalid("MISSING_TICKET_MARKET"))?.clone())
+        .set("wire_protocol", Json::str("polymarket"))
+        .set("wire_public_ws", Json::str("OFFICIAL"))
+        .set("authorized_scope", Json::str("data:public:polymarket"))
+        .set("max_reconnects", Json::int(0))
+        .set("interval_ms", Json::int(0))
+        .set("publish_depth", Json::int(1)))?;
+    if !personal {
+        if let Some((_, stop)) = owner.ticket_reader.take() { stop.store(true, Ordering::Release); }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let initial = rt.restore.epoch;
+    thread::Builder::new().name("personal-book".into()).spawn(move || {
+        let mut delay = 250;
+        let mut generation = initial;
+        while !cancel.load(Ordering::Acquire) && jsonutil::now_ns() < end_ns {
+            generation = generation.saturating_add(1).max(jsonutil::now_ns().max(1) as u64);
+            settings.source_generation = generation;
+            let input = PairInput { link: PairLink::Single, cancel: cancel.clone(), end_ns,
+                generation: 0, refresh: Arc::new(AtomicU64::new(0)) };
+            let began = Instant::now();
+            let result = run_config(settings.clone(), Some(input));
+            if cancel.load(Ordering::Acquire) || jsonutil::now_ns() >= end_ns { break; }
+            let _ = jsonutil::save(&dir.join("retry.json"), &Json::object()
+                .set("reader_failed", Json::Bool(result.is_err())).set("time_ns", Json::int(jsonutil::now_ns())));
+            if began.elapsed() > Duration::from_secs(10) { delay = 250; }
+            thread::sleep(Duration::from_millis(delay));
+            delay = (delay * 2).min(5000);
+        }
+    }).map_err(|_|invalid("TICKET_READER_START_FAILED"))?;
+    if personal {
+        owner.symbol_readers.insert(id.as_str().to_owned(), stop);
+    } else {
+        owner.ticket_reader = Some((id, stop));
+    }
+    Ok(())
+}
+
+#[cfg(feature="polymarket-native")]
+fn publish_ticket(rt: &mut Runtime, contract: &CapitalContract) -> Result<()> {
+    let Some(row) = contract.definition.get("personal_market_v1") else { return Ok(()); };
+    let id = InstrumentId::new(contract.definition.str_field("instrument")?)?;
+    if rt.core().personal_markets().get(&id) != Some(row) {
+        return Err(invalid("TICKET_REGISTRATION_MISSING"));
+    }
+    if !rt.config.spot_instruments.contains_key(id.as_str()) {
+        super::protection::registered_pair(rt);
+        rt.capital_owner.as_ref().and_then(|o| o.ticket_transport.as_ref())
+            .ok_or_else(||invalid("TICKET_TRANSPORT_REQUIRED"))?.install_ticket_market(&id, row)?;
+        expose_ticket_market(rt, &id)?;
+    }
+    Ok(())
 }
 
 fn has_venue_funding_proof(config: &ServiceConfig) -> bool {
@@ -479,7 +725,51 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
         .definition
         .as_object()
         .ok_or_else(|| invalid("CAPITAL_DEFINITION_REQUIRED"))?;
-    if doc.len() != 3
+    let exit=doc.get("manual_exit");
+    if let Some(policy)=exit {
+        if !config.personal_books() || contract.execution_id.is_some()
+            || !config.execution_risk.as_ref().is_some_and(|r| r.bool_field("account_watch")==Ok(true))
+            || super::operator::limits(policy).is_err() {
+            return Err(invalid("INVALID_PRIVATE_EXIT_POLICY"));
+        }
+    }
+    let floor = doc.get("personal_ticket_floor_v1");
+    if floor.is_some() {
+        if !config.personal_books() || contract.execution_id.is_none()
+            || !contract.strategy.as_str().starts_with("desk-tickets")
+            || exit.is_some() {
+            return Err(invalid("PERSONAL_TICKET_REQUIRED"));
+        }
+        config.limits.with_ticket_floor(Cash::parse(contract.definition.str_field("personal_ticket_floor_v1")?)?)?;
+    }
+    let cap=doc.get("personal_ticket_cap_v1");
+    if cap.is_some() {
+        let value=Cash::parse(contract.definition.str_field("personal_ticket_cap_v1")?)?;
+        if !config.personal_books() || contract.execution_id.is_none() || exit.is_some()
+            || !contract.strategy.as_str().starts_with("desk-tickets") || !value.is_positive()
+            || value>config.limits.max_order_notional {
+            return Err(invalid("INVALID_PERSONAL_TICKET_CAP"));
+        }
+    }
+    let claim = doc.get("personal_market_v1");
+    if claim.is_some() && (!cfg!(feature="polymarket-native") || !config.personal_books()
+        || !config.manual_ticket_owner() || config.product != Product::PredictionClaim
+        || config.venue_name != "polymarket" || cap.is_none() || contract.strategy.as_str() != "desk-tickets") {
+        return Err(invalid("PRIVATE_PREDICTION_TICKET_REQUIRED"));
+    }
+    let symbol=doc.get("personal_symbol_v1");
+    if let Some(row)=symbol {
+        let primary=if config.manual_ticket_owner() || config.personal_order_owner(){"desk-tickets"}else{config.execution_authorizations[0].strategy_id.as_str()};
+        if !config.personal_books() || config.binance.is_none() || claim.is_some()
+            || !super::protection::watching(config)? || row.str_field("primary_owner")?!=primary
+            || row.str_field("owner")?!=contract.strategy.as_str() || row.str_field("quote")?!=config.quote
+            || row.int_field("fee_upper_bps")?!=config.fee_bps.0
+            || contract.definition.str_field("instrument")?!=format!("{}{}",row.str_field("base")?,config.quote)
+            || contract.strategy.as_str()=="desk-tickets" && (!config.manual_ticket_owner() || cap.is_none()) {
+            return Err(invalid("INVALID_BINANCE_SYMBOL_TERMS"));
+        }
+    }
+    if doc.len() != 3 + usize::from(symbol.is_some()) + usize::from(claim.is_some()) + usize::from(exit.is_some()) + usize::from(floor.is_some()) + usize::from(cap.is_some())
         || !["instrument", "manifest", "program"]
             .iter()
             .all(|key| doc.contains_key(*key))
@@ -488,7 +778,7 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
         return Err(invalid("CAPITAL_WORKER_DEFINITION_MISMATCH"));
     }
     let instrument = contract.definition.str_field("instrument")?;
-    if instrument != config.instrument && !config.spot_instruments.contains_key(instrument) {
+    if claim.is_none() && symbol.is_none() && instrument != config.instrument && !config.spot_instruments.contains_key(instrument) {
         return Err(invalid("CAPITAL_EXECUTION_ROUTE_UNAUTHORIZED"));
     }
     let manifest_doc = &doc["manifest"];
@@ -513,10 +803,17 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
     if ordered != manifest.requires_managed_ordered_candle() || ordered && !cfg!(feature = "candle") {
         return Err(invalid("CAPITAL_CANDLE_ORDERED_DEPLOYMENT_REQUIRED"));
     }
-    if manifest
-        .source_bindings
-        .iter()
-        .any(|binding| authorize_binding_in(&config.market_sources, binding).is_err())
+    let new_source;
+    let sources = if claim.is_some() || symbol.is_some() {
+        new_source = [ticket_source(config, instrument)?];
+        if manifest.source_bindings.len() != 1 {
+            return Err(invalid("TICKET_REQUIRES_ONE_BOOK"));
+        }
+        &new_source[..]
+    } else {
+        &config.market_sources[..]
+    };
+    if manifest.source_bindings.iter().any(|binding| authorize_binding_in(sources, binding).is_err())
     {
         return Err(invalid("CAPITAL_READER_SOURCE_UNAUTHORIZED"));
     }
@@ -540,6 +837,7 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
             return Err(invalid("CAPITAL_SINGLE_FIXED_INTENT_REQUIRED"));
         };
         let RuleAction::PlaceNative {
+            dynamic: None,
             price,
             quantity,
             total_pusd,
@@ -622,6 +920,23 @@ fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -
     }
 }
 
+// A ticket parked before dispatch has no OMS order or strategy decision yet.
+// Match both identity and immutable terms so a newer generation cannot inherit it.
+pub(super) fn ticket_wait(rt: &Runtime, owner: &StrategyId, id: &str) -> Option<&'static str> {
+    let tickets = rt.capital_owner.as_ref()?;
+    let contract = rt.core().capital().contract(owner)?;
+    if contract.contract_id != id { return None; }
+    if tickets.expired_ticket.get(owner) == Some(&contract.config_digest) {
+        return Some("EXPIRED_BEFORE_DISPATCH");
+    }
+    let (digest, _) = tickets.waiting_ticket.get(owner)?;
+    if contract.config_digest != *digest { return None; }
+    if rt.stopped || rt.core().is_stopped() || rt.stopped_strategies.contains(owner)
+        || rt.gateway.is_stopped() || rt.core().capital().active_contract(owner, now_ms()).is_none()
+    { return Some("SEND_GATE_CLOSED"); }
+    Some(rt.protection.wait_reason(rt))
+}
+
 fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capability>) -> Json {
     let capital = rt.core().capital();
     match rt.core().capital().grant() {
@@ -671,6 +986,8 @@ fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capa
                     pending.effect.str_field("execution_id") == Ok(execution)
                 }) {
                     "AWAITING_JOURNAL"
+                } else if let Some(reason) = ticket_wait(rt, &contract.strategy, &contract.contract_id) {
+                    reason
                 } else if rt
                     .core()
                     .capital()
@@ -862,6 +1179,19 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         capability,
     } = verified;
     let binding = binding?;
+    if matches!(&request.action, CapitalAction::Allocate { allocation, .. } if allocation.pending_symbol.is_some())
+        && !rt.config.personal_books() {
+        return Err(invalid("PERSONAL_SYMBOL_REQUIRES_DESKTOP"));
+    }
+    if rt.config.personal_books() {
+        let original = &if rt.config.personal_order_owner() { StrategyId::new("desk-tickets")? } else {rt.config.execution_authorizations[0].strategy_id.clone()};
+        match &request.action {
+            CapitalAction::Allocate { allocation, .. } if &allocation.strategy != original => {}
+            CapitalAction::ActivateContract { contract, .. } if &contract.strategy != original => {}
+            CapitalAction::Authorize(_) | CapitalAction::Revoke(_) => {}
+            _ => return Err(invalid("PERSONAL_ORIGINAL_BOOK_PROTECTED")),
+        }
+    }
     if capability
         .as_ref()
         .is_some_and(|cap| !capability_allows(rt, cap, &request))
@@ -954,7 +1284,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             return Err(invalid("CAPITAL_FEE_AND_FUNDING_SCOPE_UNVERIFIED"));
         }
         let manifest = contract_manifest(contract)?;
-        if rt.stopped_strategies.contains(&contract.strategy)
+        if rt.protection.reducing(&contract.strategy) || rt.stopped_strategies.contains(&contract.strategy)
             || rt.gateway.identity_conflicted(&contract.strategy)
             || rt
                 .core()
@@ -979,6 +1309,14 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             .contract(&contract.strategy)
             .is_some_and(|old| {
                 old.definition.get("instrument") != contract.definition.get("instrument")
+                    && !(rt.config.personal_books() && rt.config.manual_ticket_owner()
+                        && contract.strategy.as_str() == "desk-tickets"
+                        && old.execution_id.is_some() && contract.execution_id.is_some()
+                        && (contract.definition.get("personal_symbol_v1").is_some()
+                            || old.definition.get("personal_symbol_v1").is_some() && contract.definition.str_field("instrument")==Ok(rt.config.instrument.as_str())
+                            || contract.definition.get("personal_market_v1").is_some()
+                            || old.definition.get("personal_market_v1").is_some()
+                                && contract.definition.str_field("instrument") == Ok(rt.config.instrument.as_str())))
             })
         {
             return Err(invalid("CAPITAL_STABLE_BOOK_ROUTE_MISMATCH"));
@@ -1094,6 +1432,20 @@ pub(super) fn acknowledged(rt: &mut Runtime, released: &[DomainEvent]) {
                     let session = owner.pending_session.take();
                     let activated = owner.pending_activation.take();
                     let deferred_revoke = owner.deferred_revoke.take();
+                    // Even a simultaneous revoke or expiry must preserve the route for evidence.
+                    if let Some(contract) = activated.as_ref().and_then(|(id,_)| rt.core().capital().contract(id)).cloned() {
+                        let registration=publish_symbol(rt,&contract);
+                        #[cfg(feature="polymarket-native")]
+                        let registration=registration.and_then(|_|publish_ticket(rt,&contract));
+                        if let Err(error) = registration {
+                            rt.backpressure = true;
+                            rt.gateway.set_capital_risk_blocked(true);
+                            rt.diagnostics.append(rt.config.status_file.with_extension("install-errors.log"),
+                                &protocol::error_message("TICKET_REGISTRATION_FAILED", &error.to_string()));
+                            if let Some(sid) = session { send_error(rt, sid, error); }
+                            return;
+                        }
+                    }
                     if let Some(revoke) = deferred_revoke {
                         let sid = revoke.session;
                         match apply(rt, revoke) {
@@ -1107,7 +1459,24 @@ pub(super) fn acknowledged(rt: &mut Runtime, released: &[DomainEvent]) {
                         if let Some(contract) =
                             rt.core().capital().active_contract(&id, now_ms()).cloned()
                         {
-                            launch_and_log(rt, &contract, released && sends_open(rt), true);
+                            rt.capital_owner.as_mut().expect("owner").expired_ticket.remove(&id);
+                            let registration = contract.definition.get("personal_market_v1").is_some()
+                                || contract.definition.get("personal_symbol_v1").is_some();
+                            // The original market also needs a first account proof. Never spend
+                            // a one-shot decision on startup or loosen the registration barrier.
+                            let wait = rt.config.personal_books() && contract.execution_id.is_some()
+                                && rt.protection.pending_account_proof(rt)
+                                && !(rt.config.product != Product::Perpetual && contract.definition
+                                    .get("program").and_then(|p| p.get("rules")).and_then(Json::as_array)
+                                    .and_then(|rules| rules.first()).and_then(|r| r.get("action"))
+                                    .is_some_and(|a| a.str_field("side") == Ok("SELL")));
+                            if registration || wait {
+                                rt.gateway.close_capital_lease(&id);
+                                rt.capital_owner.as_mut().expect("owner").waiting_ticket.insert(id, (contract.config_digest, released));
+                            } else {
+                                rt.capital_owner.as_mut().expect("owner").waiting_ticket.remove(&id);
+                                launch_and_log(rt, &contract, released && sends_open(rt), true);
+                            }
                         }
                     }
                     if let Some(session) = session {
@@ -1277,6 +1646,11 @@ fn retry_failed_worker(rt: &mut Runtime, contract: &CapitalContract, installed_e
     let Some(owner) = rt.capital_owner.as_ref() else {
         return;
     };
+    // A repeated activation must not bypass the pending proof.
+    if owner.expired_ticket.get(strategy) == Some(&contract.config_digest)
+        || owner.waiting_ticket.get(strategy).is_some_and(|(digest,_)| *digest == contract.config_digest) {
+        return;
+    }
     let (restart_release, resume_allowed) = match owner.workers.get(strategy) {
         Some(worker)
             if worker.error.is_some()
@@ -1332,9 +1706,19 @@ fn launch(
         rt.domains
             .install_strategy_authorization(&rt.risk_domain, authorization)?;
     } else if rt.domains.authorization(&rt.risk_domain, strategy) != Some(&authorization) {
-        return Err(invalid("CAPITAL_STABLE_BOOK_ROUTE_MISMATCH"));
+        if !rt.config.personal_books() || !rt.config.manual_ticket_owner() {
+            return Err(invalid("CAPITAL_STABLE_BOOK_ROUTE_MISMATCH"));
+        }
+        rt.domains.select_personal_claim(&rt.risk_domain, authorization)?;
     }
     let receipt = recovered_single(rt, contract);
+    if contract.definition.get("personal_symbol_v1").is_some() && receipt.is_none() && resume_allowed {
+        subscribe_symbol(rt,contract)?;
+    }
+    #[cfg(feature="polymarket-native")]
+    if receipt.is_none() && resume_allowed && rt.config.manual_ticket_owner() {
+        subscribe_ticket(rt, contract)?;
+    }
     let owner = rt.capital_owner.as_mut().expect("enabled owner");
     let mut old_child = None;
     if let Some(old) = owner.workers.remove(strategy) {
@@ -1485,6 +1869,30 @@ pub(super) fn maintenance(rt: &mut Runtime) {
         return;
     }
     expire_usd_m_wallet_scope(rt);
+    if rt.capital_owner.as_ref().is_some_and(|o| !o.waiting_ticket.is_empty()) {
+        let now = now_ms();
+        let expired: Vec<_> = rt.capital_owner.as_ref().unwrap().waiting_ticket.iter()
+            .filter(|(id, (digest,_))| rt.core().capital().contract(id)
+                .is_some_and(|c| c.config_digest == *digest && now >= c.expires_at_ms))
+            .map(|(id,(digest,_))| (id.clone(),*digest)).collect();
+        let owner = rt.capital_owner.as_mut().unwrap();
+        for (id,digest) in expired {
+            owner.waiting_ticket.remove(&id);
+            owner.expired_ticket.insert(id,digest);
+        }
+    }
+    if rt.capital_owner.as_ref().is_some_and(|o|!o.waiting_ticket.is_empty())
+        // A restored Worker must establish readiness before the original
+        // restart gate can release a send lease. Never wait on our own lease.
+        && management_ready(rt) && rt.protection.restart_matched(rt) {
+        for (id, (digest, released)) in std::mem::take(&mut rt.capital_owner.as_mut().expect("owner").waiting_ticket) {
+            if let Some(c) = rt.core().capital().active_contract(&id, now_ms()).filter(|c| c.config_digest == digest).cloned() {
+                if rt.stopped_strategies.contains(&id) || rt.gateway.identity_conflicted(&id)
+                    || rt.durable_fences.contains_key(&id) { continue; }
+                launch_and_log(rt, &c, released && sends_open(rt), true);
+            }
+        }
+    }
     let owner = rt.capital_owner.as_mut().expect("enabled owner");
     for (id, worker) in &mut owner.workers {
         if !worker.ordered
@@ -2462,4 +2870,8 @@ fn launch_ordered_replacement(rt: &mut Runtime, id: &StrategyId) {
             }
         }
     });
+}
+
+pub(super) fn personal_ready(rt: &Runtime) -> bool {
+    sends_open(rt) && rt.capital_owner.as_ref().is_some_and(wallet_scope_valid)
 }

@@ -505,6 +505,15 @@ fn validate_core(doc: &Json) -> CoreResult {
 
     // ---- program verify ---------------------------------------------------------
     match program.verify(&manifest) {
+        Ok(()) if program.requires_external_strategy() && manifest.mode_compat != ["BACKTEST"]
+            && !(manifest.mode_compat == ["BACKTEST","PAPER"] && manifest.order_deadline_ns.is_some()
+                && manifest.native_program_digest.is_none())
+            && !(manifest.native_program_digest == Some(program.digest()) && manifest.order_deadline_ns.is_some()
+                && manifest.mode_compat == ["LIVE_CONTROLLED", "LIVE"]) => {
+            result.fail(Entry::from_error("program_verify", &EconError::Unsupported(
+                "External callbacks require Replay, deadline-bound Paper or pinned execution",
+            )))
+        }
         Ok(()) => result.pass("program_verify"),
         Err(error) => result.fail(Entry::from_error("program_verify", &error)),
     }
@@ -519,7 +528,7 @@ fn validate_core(doc: &Json) -> CoreResult {
     let has_trade_action = program
         .rules
         .iter()
-        .any(|rule| !matches!(rule.action, RuleAction::NoOrder | RuleAction::SetState { .. }));
+        .any(|rule| !matches!(rule.action, RuleAction::NoOrder | RuleAction::SetState { .. } | RuleAction::Custom(_)));
     match scope.as_ref() {
         None => {
             if has_trade_action {

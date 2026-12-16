@@ -699,3 +699,6 @@ impl IdentityExt for myrmeon_core::json::Json {
             .unwrap_or(0)
     }
 }
+
+#[path = "decision_contract/request_contention.rs"]
+mod request_contention;

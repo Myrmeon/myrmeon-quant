@@ -1532,6 +1532,7 @@ fn validate_pit(event: &NormalizedMarketEvent) -> Result<()> {
 
 fn payload_offers_field(payload: &MarketPayload, field: &str) -> bool {
     match (payload, field) {
+        (MarketPayload::Custom(fields), key) => fields.json().get(key).is_some(),
         (MarketPayload::Book { .. }, "bids" | "asks" | "update_id") => true,
         (MarketPayload::Book { bids, .. }, "best_bid") => !bids.is_empty(),
         (MarketPayload::Book { asks, .. }, "best_ask") => !asks.is_empty(),
@@ -1951,7 +1952,8 @@ fn visit_native_reader(feed: &HistoricalFeedConfig, reader_archive: bool, input:
             continue;
         }
         let doc = dataset_line(&line, index)?;
-        let row = if reader_archive {
+        let row = if reader_archive || (feed.binding.channel == ChannelKind::Custom
+            && doc.str_field("schema")? == "myrmeon-raw-market-event/1") {
             coverage.observe_record(&doc);
             match doc.str_field("schema")? {
                 "myrmeon-raw-wire/1" => continue,
@@ -3764,6 +3766,7 @@ impl ReplayMarketView {
             | MarketPayload::PerpFunding { .. }
             | MarketPayload::PerpOpenInterest { .. }
             | MarketPayload::Observation { .. }
+            | MarketPayload::Custom(_)
             | MarketPayload::Empty => {}
         }
         Ok(applied)

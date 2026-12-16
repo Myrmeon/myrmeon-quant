@@ -364,6 +364,13 @@ fn installed_orders_and_decisions(
                     .set("logical_ns", Json::int(event.logical_time.ticks_ns))
                     .set("decision", Json::str(receipt.decision_key))
                     .set("disposition", receipt.disposition.to_json())
+                    .set("risk_reason", match &receipt.disposition {
+                        Disposition::Rejected { code } if code == "RISK_RESTRICTED" => event.payload
+                            .get("detail").and_then(Json::as_str)
+                            .filter(|s| s.len() <= 64 && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
+                            .map_or(Json::Null, Json::str),
+                        _ => Json::Null,
+                    })
                     .set("orders", Json::int(receipt.order_refs.len() as i64))
                     .set(
                         "economic_revision",
@@ -387,7 +394,9 @@ fn installed_orders_and_decisions(
     Ok((order_ids, decisions))
 }
 
+mod order_activity;
 fn project_section(
+    events: &[&DomainEvent],
     config: &ServiceConfig,
     core: &EconomicCore,
     orders: &[(&LogicalOrderId, &OrderEntry)],
@@ -402,17 +411,7 @@ fn project_section(
             .ok_or_else(|| unavailable("HISTORY_LEDGER_UNAVAILABLE"))
     };
     Ok(match section {
-        "orders" => page(
-            orders.iter().map(|(_, order)| {
-                let mut json = order.to_state_json();
-                if let Json::Object(fields) = &mut json {
-                    fields.remove("fills");
-                }
-                json
-            }),
-            offset,
-            limit,
-        ),
+        "orders" => order_activity::orders_page(orders, events, owner, offset, limit),
         "fills" => page(
             orders.iter().flat_map(|(id, order)| {
                 order.fills.iter().map(move |fill| {
@@ -625,7 +624,7 @@ pub fn read(lane: &Path, id: &str, section: &str, offset: usize, limit: usize) -
                 .ok_or_else(|| unavailable("HISTORY_ORDER_IDENTITY_MISMATCH"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let (data, next) = project_section(&config, &core, orders.as_slice(), &install.owner, section, offset, limit)?;
+    let (data, next) = project_section(&events, &config, &core, orders.as_slice(), &install.owner, section, offset, limit)?;
     let data = if section == "performance" && config.product == Product::Perpetual {
         let breach = core.paper_maintenance_breach();
         let source = core.paper_margin_policy_source();
@@ -660,6 +659,10 @@ pub fn read(lane: &Path, id: &str, section: &str, offset: usize, limit: usize) -
 /// anchor or new persistence is involved. Events that cannot be proven to belong to
 /// this lane/worker are refused instead of guessed.
 pub fn read_live(lane: &Path, section: &str, offset: usize, limit: usize) -> Result<Json> {
+    read_live_contract(lane, section, offset, limit, None)
+}
+
+pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usize, contract: Option<&str>) -> Result<Json> {
     if !(1..=100).contains(&limit) || offset > i64::MAX as usize - limit {
         return Err(unavailable("HISTORY_PAGE_INVALID"));
     }
@@ -727,23 +730,51 @@ pub fn read_live(lane: &Path, section: &str, offset: usize, limit: usize) -> Res
     let head_event = events
         .last()
         .ok_or_else(|| unavailable("HISTORY_DURABLE_PREFIX_UNAVAILABLE"))?;
-    // Every durable event must be provably from this lane/worker. A mixed stream is
-    // reported unavailable instead of silently attributing another run's records.
-    for event in &events {
+    // A personal owner may install more strategies. Select the exact durable
+    // activation interval, even when successive tickets use the same strategy.
+    let mut selected = None;
+    let mut end = events.len();
+    let mut known = BTreeSet::from([owner.clone()]);
+    if contract.is_some() && (!config.personal_books() || !matches!(section, "orders" | "decisions")) {
+        return Err(mismatch());
+    }
+    for (index, event) in events.iter().enumerate() {
+        if config.personal_books() && event.event_type == DomainEventType::CapitalManagementInstalled {
+            if let Some(row) = event.payload.get("command").and_then(|c| c.get("contract")) {
+                let definition = row.get("definition").and_then(|v| v.get("manifest")).ok_or_else(mismatch)?;
+                let strategy = StrategyId::new(row.str_field("strategy_id")?)?;
+                if strategy == owner || definition.str_field("strategy_id")? != strategy.as_str()
+                    || Digest::of_json(definition).hex() != row.str_field("manifest_digest")? {
+                    return Err(mismatch());
+                }
+                known.insert(strategy.clone());
+                if selected.as_ref().is_some_and(|(_, id, _)| *id == strategy) {
+                    end = end.min(index);
+                }
+                if contract == Some(row.str_field("contract_id")?) {
+                    if selected.is_some() { return Err(mismatch()); }
+                    selected = Some((index, strategy, definition.str_field("strategy_version")?.to_owned()));
+                }
+            }
+        }
         if event.logical_run.as_str() != config.logical_run
             || event.domain_id.as_str() != config.risk_domain
             || event
                 .strategy_instance
                 .as_ref()
-                .is_some_and(|strategy| strategy != &owner)
+                .is_some_and(|strategy| !known.contains(strategy))
         {
             return Err(unavailable("HISTORY_STREAM_IDENTITY_MISMATCH"));
         }
     }
+    let (start, owner, version) = match contract {
+        Some(_) => selected.ok_or_else(mismatch)?,
+        None => (0, owner, version),
+    };
     let wants_decisions = section == "decisions";
     let decision_page = wants_decisions.then_some(offset..=offset + limit);
     let (order_ids, decisions) = installed_orders_and_decisions(
-        &events,
+        &events[start..end],
         &owner,
         &version,
         config.mode,
@@ -799,7 +830,7 @@ pub fn read_live(lane: &Path, section: &str, offset: usize, limit: usize) -> Res
                 .ok_or_else(|| unavailable("HISTORY_ORDER_IDENTITY_MISMATCH"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let (data, next) = project_section(&config, &core, orders.as_slice(), &owner, section, offset, limit)?;
+    let (data, next) = project_section(&events, &config, &core, orders.as_slice(), &owner, section, offset, limit)?;
     Ok(finish(
         response.set("coverage", Json::str("LANE_JOURNAL_STREAM")),
         data,

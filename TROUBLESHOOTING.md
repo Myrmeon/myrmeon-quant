@@ -1,5 +1,7 @@
 # Troubleshooting Myrmeon
 
+If a normal desktop asks for an isolated operator profile, check the running executable and restart the desktop from the updated 2.3.0 installation. Existing windows keep their original code. For an intentionally sealed profile, use the original login and launcher. A missing Journal connection requires the saved ConfigRoot's pg.json. A stale Agent proposal requires a fresh contract or order reference. Check My contracts before retrying any uncertain submission.
+
 Start with actual error messages, the package manifest, principal and configured paths. [Requirements](REQUIREMENTS.md) · [Install](INSTALL.md) · [Capabilities](CAPABILITIES.md)
 
 | Symptom | Inspect and recover |

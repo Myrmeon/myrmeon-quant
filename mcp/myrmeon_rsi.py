@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 METHODS = ('myrmeon-parent', 'myrmeon-context-management', 'myrmeon-strategy-operations', 'myrmeon-reviewer')
-INITIAL = 'meta-continuity-2'
+INITIAL = 'meta-continuity-3'
 PROGRAM_ROOT = Path(__file__).resolve().parent.parent
 REVISION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
 MAX_DOCUMENT = 256 * 1024

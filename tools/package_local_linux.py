@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 import tomllib
 
-BINS = ("myrmeon-control", "myrmeon-journal", "myrmeon-reader", "myrmeon-replay", "myrmeon-sim-venue",
+BINS = ("myrmeon-control", "myrmeon-journal", "myrmeon-reader", "myrmeon-replay", "myrmeon-paper-exit", "myrmeon-sim-venue",
         "myrmeon-strategy-worker", "myrmeon-supervisor", "myrmeon-trading-service")
 EXAMPLES = ("list_components", "validate_strategy_manifest")
 

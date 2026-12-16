@@ -36,7 +36,7 @@ fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identit
         return Ok(Identity { owner: Reference::live_owner(lane), binding: *binding, revision: 1,
             venue_account: Digest::of_json(&Json::array(vec![Json::str(&lane.venue_name), Json::str(lane.product.as_str()), Json::str(&lane.account)])) });
     }
-    if lane.mode != Mode::Live || !lane.capital_management {
+    if lane.mode != Mode::Live || !(lane.capital_management || lane.personal_books()) {
         return Err(error("LIVE_CAPITAL_MANAGEMENT_NOT_ENABLED"));
     }
     let reference = lane

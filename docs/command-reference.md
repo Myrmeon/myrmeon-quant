@@ -2,7 +2,12 @@
 
 The native Worker provides `--interval-series SPEC DIRECTORY SECONDS` and `--interval-series-plan LANE`. See [interval series](interval-series.md).
 
-This index covers the local MCP tools and eight Windows native executables. In a connected agent session you can ask in ordinary language. The agent discovers the schema with `tools/list`, selects a tool and supplies structured arguments. A shell command runs a local executable.
+The source candidate adds `myrmeon-paper-exit CONFIG.json DIRECTORY` for
+[coordinated simulated exits](exit-schedule.md). Use one persistent
+directory per simulation and send newline-delimited JSON frames on stdin.
+The process has no exchange connection or private account controls.
+
+This index covers the local MCP tools and nine Windows native executables. In a connected agent session you can ask in ordinary language. The agent discovers the schema with `tools/list`, selects a tool and supplies structured arguments. A shell command runs a local executable.
 
 **Example** · “Which BTC datasets can I use?” → `list_datasets` → select the venue, product and channel → `get_dataset_quality` with the returned dataset ID. For a worked research and Paper workflow see the [agent guide](../AGENTS.md).
 
@@ -35,8 +40,9 @@ Every managed request binds `grant_id` and `grant_generation` on the configured 
 | `capital_set_profit_policy` | Set the allocation's profit policy · 设置资金簿利润政策 | `allocation_id`, `reinvest_bps`, optional `period_ms` | `capital_manage` |
 | `capital_settle_profit` | Settle eligible realized profit under its policy · 按政策结算已实现利润 | `allocation_id` | `capital_manage` |
 | `capital_preflight_contract` | Check and bind an exact candidate with an existing allocation · 合同预审 | `allocation_id`, `contract_id`, `generation`, `expires_at_ms`, `kind`, `strategy_request`, `execution_id` for single execution | `capital_use` |
-| `capital_activate_contract` | Activate the exact continuous contract returned by preflight · 启用持续合同 | `contract` | `capital_use` |
-| `submit_single_contract` | Submit the exact single contract returned by preflight · 提交一次合同 | `contract`. Standalone prepared contracts use `execution_id`, `manifest_digest` and `program_digest` in their original form. | `capital_use` for managed, `execute_once` for standalone |
+| `propose_contract` | Deliver an order, strategy or change for user confirmation · 提交实盘提案 | `contract` | `research` |
+| `capital_activate_contract` | Simulation only · 仅模拟 · Activate the exact continuous contract returned by preflight · 启用持续合同 | `contract` | `capital_use` |
+| `submit_single_contract` | Simulation only · 仅模拟 · Submit the exact single contract returned by preflight · 提交一次合同 | `contract`. Standalone prepared contracts use `execution_id`, `manifest_digest` and `program_digest` in their original form. | `capital_use` for managed, `execute_once` for standalone |
 
 ## Market and historical data · 行情与历史数据
 

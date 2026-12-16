@@ -1270,7 +1270,12 @@ impl MultiDomain {
                 key: format!("strategy authorization for domain {domain}"),
             });
         }
-        if lane.core.is_perp() && (!entry.is_empty()
+        let books = lane.core.perp_books();
+        if !books.is_empty() {
+            if authorization.instruments.len() != 1 || authorization.instruments.iter().any(|i| books.get(i) != Some(&authorization.strategy)) {
+                return Err(EconError::Unsupported("perpetual strategy outside fixed book"));
+            }
+        } else if lane.core.is_perp() && (!entry.is_empty()
             || lane.core.ledger().strategies().any(|(owner, _)| owner != &authorization.strategy)) {
             return Err(EconError::Unsupported("one authorized strategy per real perpetual margin account"));
         }
@@ -1287,6 +1292,28 @@ impl MultiDomain {
         self.authorizations
             .get(domain)
             .and_then(|entry| entry.get(strategy))
+    }
+
+    /// Replace only the current placement target. Historical orders retain
+    /// their original identity and reservations when the next ticket is armed.
+    pub fn select_personal_claim(&mut self, domain: &RiskDomainId, auth: StrategyDomainAuthorization) -> Result<()> {
+        let core = self.core(domain).ok_or(EconError::Unsupported("missing personal domain"))?;
+        let id = auth.instruments.iter().next().ok_or(EconError::Unsupported("missing ticket instrument"))?;
+        let contract = core.capital().confirmed_contract(&auth.strategy)
+            .ok_or(EconError::Unsupported("ticket not durable"))?;
+        if auth.strategy.as_str() != "desk-tickets" || contract.execution_id.is_none()
+            || contract.definition.get("personal_ticket_cap_v1").is_none()
+            || contract.definition.str_field("instrument")? != id.as_str()
+            || auth.instruments.len() != 1 || !auth.can_trade
+            || auth.products != BTreeSet::from([core.config().descriptor.product])
+            || core.personal_markets().is_empty()
+            || (id != &core.config().descriptor.instrument && !core.personal_markets().contains_key(id)) {
+            return Err(EconError::Unsupported("unconfirmed private claim"));
+        }
+        let slot = self.authorizations.get_mut(domain).and_then(|m|m.get_mut(&auth.strategy))
+            .ok_or(EconError::Unsupported("missing private book"))?;
+        *slot = auth;
+        Ok(())
     }
 
     /// Extend only the owner bound to the confirmed pair.
@@ -2500,7 +2527,7 @@ impl MultiDomain {
             // Keep the economic books of an old unapproved shared margin account
             // available for reports/reconciliation without reinstalling its grants.
             let core = domain.core(&risk_domain).expect("validated lane");
-            if core.is_perp() && (strategies.len() > 1 || core.ledger().strategies().count() > 1) {
+            if core.is_perp() && core.perp_books().is_empty() && (strategies.len() > 1 || core.ledger().strategies().count() > 1) {
                 continue;
             }
             for authorization in strategies {

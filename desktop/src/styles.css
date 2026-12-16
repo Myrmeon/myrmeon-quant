@@ -2570,3 +2570,52 @@ button.danger { border-color: var(--danger, #c0392b); color: var(--danger, #e05a
 @container (max-width: 460px) {
   .entry-path { grid-template-columns: 1fr; }
 }
+
+/* Keep the review action visible while editing the ticket. */
+.proposal-inbox { padding:22px; }
+.proposal-inbox > div { display:flex; align-items:center; gap:16px; flex-wrap:wrap; padding:12px 0; border-bottom:1px solid var(--border-soft); }
+.proposal-inbox h2,.proposal-inbox time { margin:0 auto 0 0; }
+.proposal-inbox time,.proposal-inbox p { color:var(--secondary); }
+.dealing { container-type:inline-size; color:var(--text); font-size:15px; line-height:1.55; }
+.dealing nav { display:flex; gap:20px; flex-wrap:wrap; margin:4px 0 18px; border-bottom:1px solid var(--border); }
+.dealing nav button { padding:10px 0; border:0; border-bottom:3px solid transparent; border-radius:0; background:none; color:var(--secondary); font-size:15px; }
+.dealing nav button[aria-pressed=true] { color:var(--accent); border-color:currentColor; font-weight:650; }
+.deal-grid { display:grid; grid-template-columns:minmax(0, 1.5fr) minmax(290px, 1fr); gap:20px; align-items:start; }
+.deal-grid .panel { padding:22px; min-width:0; overflow-wrap:anywhere; }
+.deal-grid h2 { margin:0 0 16px; font-size:20px; line-height:1.35; }
+.deal-grid fieldset { margin:0; padding:0; border:0; min-width:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 18px; }
+.deal-grid .wide { grid-column:1/-1; }
+.deal-grid h3 { margin:6px 0 0; font-size:16px; padding-top:14px; border-top:1px solid var(--border-soft); }
+.deal-grid label { display:grid; min-width:0; gap:5px; font-size:14px; color:var(--secondary); }
+.deal-grid :is(input,select,textarea) { box-sizing:border-box; font:inherit; font-size:15px; font-variant-numeric:tabular-nums; color:var(--text); width:100%; min-width:0; min-height:42px; background:var(--bg); padding:8px 10px; border:1px solid var(--border); border-radius:6px; }
+.deal-grid textarea { font:14px/1.55 Consolas,monospace; resize:vertical; }
+.deal-grid aside { position:sticky; top:12px; border-top:3px solid var(--accent); }
+.deal-grid dl { display:block; margin:0 0 18px; }
+.deal-grid dl div { display:flex; justify-content:space-between; gap:15px; padding:9px 0; border-bottom:1px solid var(--border-soft); }
+.deal-grid dt { color:var(--secondary); flex-shrink:0; }
+.deal-grid dd { font-weight:600; margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+.deal-grid p { font-size:14px; color:var(--secondary); }
+.deal-grid [role=alert] { color:var(--bad); }
+.deal-grid pre { font:inherit; white-space:pre-wrap; max-height:45vh; overflow:auto; }
+.deal-grid .deal-primary { width:100%; min-height:44px; font-size:16px; font-weight:650; margin:4px 0; background:var(--accent); color:var(--bg); }
+@container (max-width: 760px) {
+  .deal-grid { grid-template-columns:1fr; }
+  .deal-grid aside { position:static; }
+  .deal-grid .panel { padding:16px; }
+}
+@container (max-width: 440px) {
+  .deal-grid fieldset { grid-template-columns:1fr; }
+}
+.order-activity { container-type:inline-size; }
+.order-activity .toolbar { flex-wrap:wrap; gap:6px; }
+.order-activity .toolbar [aria-pressed=true] {color:var(--amber-400);border-color:currentColor}
+.order-activity article {border-top:1px solid var(--ink-600)}
+.order-activity .order-line { display:grid;grid-template-columns:1.4fr 1fr 1fr 1.4fr auto;gap:12px;width:100%;height:auto;text-align:left;background:transparent;color:inherit;padding:14px 8px;white-space:normal;font-variant-numeric:tabular-nums; }
+.order-activity .order-line:hover,.order-activity [aria-expanded=true] {background:var(--ink-700)}
+.order-activity small {display:block;color:var(--paper-500);font-weight:400;margin-top:5px}
+.order-activity [data-state=FILLED] {color:#68d5ae}
+.order-activity [data-state=REJECTED],.order-activity [data-state=PROVEN_NOT_SENT] {color:#ff948d}
+.order-activity [data-state=UNKNOWN],.order-activity [data-state=PARTIALLY_FILLED] {color:var(--amber-300)}
+.order-detail {padding:8px 16px 18px;line-height:1.85;overflow-wrap:anywhere}
+.order-detail time {font-variant-numeric:tabular-nums;color:var(--paper-500)}
+@container(max-width:680px){.order-activity .order-line {grid-template-columns:1fr 1fr;overflow-wrap:anywhere}}

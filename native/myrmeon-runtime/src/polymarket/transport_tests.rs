@@ -133,7 +133,17 @@ fn controlled_budget_fok_ignores_foreign_rejection_and_owner() {
     controlled_order(OrderKind::Fok, K::Unknown);
 }
 
+#[test]
+fn controlled_gtc_sell_recovers_partial_fill_and_releases_only_unsold_shares() {
+    controlled_side(OrderKind::Gtc, K::Unknown, Side::Sell);
+}
+
 fn controlled_order(kind: OrderKind, initial: K) {
+    controlled_side(kind, initial, Side::Buy);
+}
+
+fn controlled_side(kind: OrderKind, initial: K, side: Side) {
+    let sell = side == Side::Sell;
     let reject = initial == K::Rejected;
     let foreign = !kind.rests() && initial == K::Unknown;
     use myrmeon_core::oms::OrderState;
@@ -202,6 +212,13 @@ fn controlled_order(kind: OrderKind, initial: K) {
         .unwrap();
     core.allocate(&strategy, &quote, Cash::parse("20").unwrap())
         .unwrap();
+    if sell {
+        let token = AssetId::new(base.instrument.as_str()).unwrap();
+        let inventory = Cash::parse("10").unwrap();
+        core.install_balance(&token, inventory).unwrap();
+        core.allocate_inventory(&strategy, &token, inventory, Cash::parse("4").unwrap())
+            .unwrap();
+    }
     let make_proposal = |seq: u64, action: Action| {
         let cut = cut_ref(&scope, seq, &timeline).unwrap();
         let trigger = TriggerKey {
@@ -236,7 +253,7 @@ fn controlled_order(kind: OrderKind, initial: K) {
             venue: venue.clone(),
             instrument: base.instrument.clone(),
             product: Product::PredictionClaim,
-            side: Side::Buy,
+            side,
             price,
             qty: if kind.rests() { qty } else { Qty::ZERO },
             total_pusd: (!kind.rests()).then_some(total),
@@ -256,6 +273,16 @@ fn controlled_order(kind: OrderKind, initial: K) {
         .unwrap()
         .order_refs
         .remove(0);
+    if kind.rests() {
+        let order = core.order(&approval.logical_order_id).unwrap();
+        assert!(order.buy_budget.is_none());
+        let expected = if sell {
+            (Cash::ZERO, Cash::parse("10").unwrap())
+        } else {
+            (total, Cash::ZERO)
+        };
+        assert_eq!((order.reserved_cash, order.reserved_qty), expected);
+    }
     let attempt = SendAttemptId::derive(approval.logical_order_id, 1, 0);
     let metadata = B256::from(*approval.logical_order_id.0.as_bytes());
     let fact = TransportFact {
@@ -310,13 +337,15 @@ fn controlled_order(kind: OrderKind, initial: K) {
                         Some(kind.rests())
                     );
                     let wire = order.get("order").unwrap();
+                    assert_eq!(wire.str_field("side"), Ok(side.as_str()));
+                    assert_eq!(wire.str_field("tokenId"), Ok(claim.asset_id.as_str()));
                     assert_eq!(
                         wire.str_field("makerAmount"),
-                        Ok(if fok { "2000000" } else { "5000000" })
+                        Ok(if sell { "10000000" } else if fok { "2000000" } else { "5000000" })
                     );
                     assert_eq!(
                         wire.str_field("takerAmount"),
-                        Ok(if fok { "4000000" } else { "10000000" })
+                        Ok(if sell { "5000000" } else if fok { "4000000" } else { "10000000" })
                     );
                     assert_eq!(
                         wire.str_field("expiration"),
@@ -329,7 +358,7 @@ fn controlled_order(kind: OrderKind, initial: K) {
                     let expected = signed_order_for_intent(
                         &claim,
                         if kind.rests() {
-                            OrderTarget::Shares(Side::Buy, qty)
+                            OrderTarget::Shares(side, qty)
                         } else {
                             OrderTarget::BuyCollateral(
                                 Cash::parse(if fok { "2" } else { "5" }).unwrap(),
@@ -407,7 +436,7 @@ fn controlled_order(kind: OrderKind, initial: K) {
                         .set("maker_address", text(wallet.funder))
                         .set("market", Json::str(&claim.condition))
                         .set("asset_id", Json::str(&claim.asset_id))
-                        .set("side", Json::str("BUY"))
+                        .set("side", Json::str(side.as_str()))
                         .set("order_type", Json::str(kind.as_str()))
                         .set("expiration", Json::str(terms.expiration_s.to_string()))
                         .set("original_size", Json::str("10"))
@@ -469,10 +498,10 @@ fn controlled_order(kind: OrderKind, initial: K) {
                 "eth_getTransactionReceipt" => {
                     assert_eq!(params.as_slice(), &[text(tx)]);
                     let body = (
-                        U256::ZERO,
+                        U256::from(u8::from(sell)),
                         U256::from(if kind.rests() { 17 } else { 512 }),
-                        U256::from(2_000_000),
-                        U256::from(4_000_000),
+                        U256::from(if sell { 4_000_000 } else { 2_000_000 }),
+                        U256::from(if sell { 2_000_000 } else { 4_000_000 }),
                         U256::from(10_000),
                         B256::ZERO,
                         state.metadata,
@@ -529,6 +558,8 @@ fn controlled_order(kind: OrderKind, initial: K) {
             account: account.clone(),
             timeline: timeline.clone(),
             claims: BTreeMap::from([(base.instrument.clone(), (base.clone(), tick))]),
+            claim_fees: Default::default(),
+            ticket_fees: Default::default(),
             fee_bps: Bps(100),
             order_identities: dir.clone(),
             sink: Arc::new({
@@ -676,6 +707,8 @@ fn controlled_order(kind: OrderKind, initial: K) {
         )
     );
     assert!(observed.recv_timeout(Duration::from_millis(120)).is_err());
+    assert_eq!(fill.fee_asset, quote);
+    assert_eq!(fill.fee, Cash::parse("0.01").unwrap());
     let cancel = make_proposal(
         2,
         Action::Cancel {
@@ -720,7 +753,11 @@ fn controlled_order(kind: OrderKind, initial: K) {
         partial.state,
         myrmeon_core::oms::OrderState::PartiallyFilled
     );
-    assert_eq!(partial.reserved_cash, Cash::parse("3.04").unwrap());
+    let remaining = Cash::parse(if sell { "6" } else { "3.04" }).unwrap();
+    assert_eq!(
+        (partial.reserved_cash, partial.reserved_qty),
+        if sell { (Cash::ZERO, remaining) } else { (remaining, Cash::ZERO) }
+    );
     transport.send_cancel(&cancel, &mut write).unwrap();
     let end = receive(&observed);
     assert_eq!(
@@ -736,8 +773,9 @@ fn controlled_order(kind: OrderKind, initial: K) {
     assert_eq!(settled.state, myrmeon_core::oms::OrderState::Canceled);
     assert_eq!(
         (settled.fills.len(), settled.reserved_cash, settled.released),
-        (1, Cash::ZERO, Cash::parse("3.04").unwrap())
+        (1, Cash::ZERO, remaining)
     );
+    assert_eq!(settled.reserved_qty, Cash::ZERO);
     assert!(observed.recv_timeout(Duration::from_millis(100)).is_err());
     let state = state.lock().unwrap();
     assert_eq!((state.posts, state.cancels), (1, 1));

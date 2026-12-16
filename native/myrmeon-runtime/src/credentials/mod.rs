@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use zeroize::{Zeroize, Zeroizing};
 
 mod storage;
+mod unused;
 mod observations;
 mod capital;
 pub(crate) mod capital_access;
@@ -324,6 +325,19 @@ impl Store {
         self.lock("catalogue.lock", "CREDENTIAL_CATALOGUE_BUSY")
     }
 
+    // The verified account scope is a UID, wallet or funding address.
+    // Symbols, logical run names, API keys and credential revisions never split it.
+    fn funds_lock(&self, binding: &Json) -> Result<File> {
+        let scope = Digest::of_json(&Json::array(vec![
+            Json::str("myrmeon-funds/1"),
+            Json::str(string(binding, "environment")?),
+            Json::str(string(binding, "venue")?),
+            Json::str(string(binding, "product")?),
+            Json::str(string(binding, "account_scope")?),
+        ]));
+        self.lock(&format!("funds-{}.lock", scope.hex()), "SHARED_FUNDS_WRITER_IN_USE")
+    }
+
     fn account_lock(&self, account: &str) -> Result<File> {
         self.lock(
             &format!("account-{account}.lock"),
@@ -403,7 +417,21 @@ fn status(store: &Store) -> Result<Json> {
     let views = catalogue
         .rows()?
         .iter()
-        .map(|(id, row)| view(id, row))
+        .map(|(id, row)| {
+            // Only the local status command needs a path. Do not expose the
+            // registry via ordinary acknowledgements or read-only snapshots.
+            let slots = slot_list(row)?;
+            let active = revision(row, "revision")?;
+            let current = slots.iter().find(|slot| slot.int_field("revision") == Ok(active));
+            let registered = slots.iter().rev().find(|slot| slot.get("service_config").is_some());
+            let get = |key: &str| registered.and_then(|s| s.get(key)).cloned().unwrap_or(Json::Null);
+            Ok(view(id, row)?
+                .set("approved_lane_sha256", current.and_then(|s| s.get("approved_lane_sha256")).cloned().unwrap_or(Json::Null))
+                .set("service_config", get("service_config"))
+                .set("registered_lane_sha256", get("approved_lane_sha256"))
+                .set("registered_revision", get("revision"))
+                .set("registered_risk_domain", get("registered_risk_domain")))
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(Json::object()
         .set("ok", Json::Bool(true))
@@ -504,14 +532,54 @@ fn authorize_live(store: &Store, request: &Json, lane: &crate::service::ServiceC
     let expected = revision(request, "expected_revision")?;
     let digest = lane.live_config_digest.ok_or_else(|| error("LIVE_CONFIG_REQUIRED"))?;
     if account != lane.account || !id(account) || expected <= 0
-        || (lane.execution_authorizations.is_empty() && !lane.capital_management)
+        || (lane.execution_authorizations.is_empty() && !lane.capital_management && !lane.personal_order_owner())
     {
         return Err(error("LIVE_CONFIG_ACCOUNT_AND_EXECUTION_GRANTS_REQUIRED"));
     }
-    authorize_revision(store, account, expected, &lane.venue_name, lane.product, digest)
+    let initial = match request.get("initial_or_same") {
+        None => false,
+        Some(Json::Bool(value)) => *value,
+        _ => return Err(error("INVALID_INITIAL_APPROVAL_MODE")),
+    };
+    let path = std::path::absolute(string(request, "service_config")?)
+        .map_err(|_| error("LIVE_SERVICE_PATH_REQUIRED"))?;
+    // The desktop reviews a temporary sibling copy. Only register its
+    // durable source after independently checking the same approved bytes.
+    let path = if path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with(".live-review-"))
+    {
+        let durable = lane.ready_file.with_file_name("service.json");
+        if !durable.is_absolute() || path.parent().and_then(|p| p.parent()) != durable.parent()
+            || Digest::of_json(&SecretJson(jsonutil::load(&durable)?).0) != digest
+        {
+            return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
+        }
+        durable
+    } else {
+        path
+    };
+    let path = path.to_str().ok_or_else(|| error("LIVE_SERVICE_PATH_REQUIRED"))?;
+    if let Some(proof) = request.get("replace_unused") {
+        if !initial { return Err(error("INITIAL_APPROVAL_REQUIRED")); }
+        return unused::replace(store,account,expected,lane,proof,digest,path);
+    }
+    commit_approval(store, account, expected, &lane.venue_name, lane.product, digest,
+        initial, None, Some((path, &lane.risk_domain)))
 }
 
+#[cfg(any(feature = "interval", test))]
 fn authorize_revision(store: &Store, account: &str, expected: i64, venue: &str, product: Product, digest: Digest) -> Result<Json> {
+    approve_lane(store, account, expected, venue, product, digest, false)
+}
+
+#[cfg(any(feature = "interval", test))]
+fn approve_lane(store: &Store, account: &str, expected: i64, venue: &str, product: Product, digest: Digest, initial: bool) -> Result<Json> {
+    commit_approval(store, account, expected, venue, product, digest, initial, None, None)
+}
+
+fn commit_approval(store: &Store, account: &str, expected: i64, venue: &str, product: Product,
+                   digest: Digest, initial: bool, previous: Option<(&str,Option<&str>)>,
+                   registry: Option<(&str, &str)>) -> Result<Json> {
     let _edit = store.edit_lock()?;
     let _lock = store.account_lock(account)?;
     let mut catalogue = store.read()?;
@@ -522,10 +590,45 @@ fn authorize_revision(store: &Store, account: &str, expected: i64, venue: &str, 
     let bind = row.get("binding").ok_or_else(|| error("INVALID_CREDENTIAL_CATALOGUE"))?;
     if string(bind,"venue")? != venue || string(bind,"product")? != product.as_str()
         || string(bind,"environment")? != "LIVE" { return Err(error("LIVE_CREDENTIAL_SCOPE_MISMATCH")); }
+    let mut retired=None;
+    if let Some((prior,path)) = previous {
+        if unused::unused(row,expected,prior).is_err() {
+            let source=SecretJson(jsonutil::load(std::path::Path::new(path.ok_or_else(||error("LIVE_OWNER_CHANGED_OR_RECOVERY_REQUIRED"))?))?);
+            unused::rejected_only(row,expected,prior,&source.0)?;
+            let old=object(row)?;
+            retired=Some(Json::object().set("owner",old.insert("owner".into(),Json::Null).unwrap_or(Json::Null))
+                .set("origin",old.insert("live_origin".into(),Json::Null).unwrap_or(Json::Null))
+                .set("digest",Json::str(prior)).set("at_ns",Json::int(jsonutil::now_ns())));
+        }
+    }
     let Some(Json::Array(slots)) = object(row)?.get_mut("slots") else { return Err(error("INVALID_CREDENTIAL_CATALOGUE")); };
     let slot = slots.iter_mut().find(|slot| slot.int_field("revision") == Ok(expected)).ok_or_else(|| error("STALE_CREDENTIAL_REVISION"))?;
     if slot.get("last_verified_at_ns").and_then(Json::as_i64).is_none() { return Err(error("LIVE_ACCOUNT_READ_VERIFICATION_REQUIRED")); }
-    object(slot)?.insert("approved_lane_sha256".into(), Json::str(digest.hex()));
+    // An onboarding race must never replace the existing economic owner.
+    if let Some(record)=retired {
+        object(slot)?.insert("retired_rejected_approval".into(),record);
+        object(slot)?.insert("used".into(),Json::Bool(false));
+    } else if let Some((prior,_))=previous {
+        object(slot)?.insert("retired_unused_approval".into(), Json::object()
+            .set("previous_sha256", Json::str(prior)).set("replacement_sha256",Json::str(digest.hex()))
+            .set("at_ns",Json::int(jsonutil::now_ns())));
+    } else if initial && slot.get("approved_lane_sha256").is_some() {
+        if slot.str_field("approved_lane_sha256")? != digest.hex() {
+            return Err(error("LIVE_LANE_ALREADY_BOUND"));
+        }
+        if registry.is_none() {
+            return Ok(view(account, row)?.set("approved_lane_sha256", Json::str(digest.hex())));
+        }
+    }
+    let slot = object(slot)?;
+    if let Some((path, domain)) = registry {
+        slot.insert("service_config".into(), Json::str(path));
+        slot.insert("registered_risk_domain".into(), Json::str(domain));
+    } else {
+        slot.remove("service_config");
+        slot.remove("registered_risk_domain");
+    }
+    slot.insert("approved_lane_sha256".into(), Json::str(digest.hex()));
     let receipt = view(account, row)?.set("approved_lane_sha256", Json::str(digest.hex()));
     store.save(&catalogue)?;
     Ok(receipt)
@@ -913,7 +1016,7 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
     let store = Store::local()?;
     match action {
         "status" => status(&store),
-        "apply" | "verify" | "authorize-live" | "inspect-live" => {
+        "apply" | "verify" | "authorize-live" | "inspect-live" | "inspect-binding" => {
             let mut bytes = Zeroizing::new(Vec::new());
             stdin
                 .take(MAX_COMMAND + 1)
@@ -923,6 +1026,11 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 return Err(error("CREDENTIAL_COMMAND_TOO_LARGE"));
             }
             let request = parse(&bytes)?;
+            if action=="inspect-binding" {
+                fields(&request.0,&["account_id","expected_revision","service_config"])?;
+                return unused::inspect(&store,string(&request.0,"account_id")?,
+                    revision(&request.0,"expected_revision")?,string(&request.0,"service_config")?);
+            }
             #[cfg(feature="interval")]
             let doc_for_grant = if matches!(action, "inspect-live" | "authorize-live") {
                 let path = std::path::Path::new(string(&request.0,"service_config")?);
@@ -973,7 +1081,13 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 })
             }
             else if action == "authorize-live" {
-                fields(&request.0, &["account_id", "expected_revision", "service_config"])?;
+                if request.0.get("replace_unused").is_some() {
+                    fields(&request.0, &["account_id","expected_revision","service_config","initial_or_same","replace_unused"])?;
+                } else if request.0.get("initial_or_same").is_some() {
+                    fields(&request.0, &["account_id", "expected_revision", "service_config", "initial_or_same"])?;
+                } else {
+                    fields(&request.0, &["account_id", "expected_revision", "service_config"])?;
+                }
                 let path = std::path::Path::new(string(&request.0,"service_config")?);
                 let lane = crate::service::ServiceConfig::load(path)?;
                 #[cfg(feature="interval")]
@@ -1017,6 +1131,19 @@ impl Reference {
     }
 
     fn live_owner(lane: &crate::service::ServiceConfig) -> Digest {
+        // This is a recovery owner within an immutable verified account
+        // binding. A personal account does not belong to its first symbol.
+        // Leave existing strategy and legacy owner digests byte-for-byte intact.
+        if lane.personal_order_owner() {
+            return Digest::of_json(&Json::array(vec![
+                Json::str("personal-recovery/1"),
+                Json::str(&lane.venue_name),
+                Json::str(lane.product.as_str()),
+                Json::str(&lane.domain_id),
+                Json::str(&lane.risk_domain),
+                Json::str(&lane.logical_run),
+            ]));
+        }
         Digest::of_json(&Json::array(vec![
             Json::str(&lane.domain_id),
             Json::str(&lane.risk_domain),
@@ -1084,6 +1211,7 @@ impl Reference {
         check_material(bind, material)?;
         Ok(Lease {
             _lock: lock,
+            _funds_lock: store.funds_lock(bind)?,
             store: Store {
                 path: store.path.clone(),
             },
@@ -1100,6 +1228,7 @@ impl Reference {
 
 pub(crate) struct Lease {
     _lock: File,
+    _funds_lock: File,
     store: Store,
     reference: Reference,
     owner: String,

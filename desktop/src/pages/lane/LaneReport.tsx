@@ -1,3 +1,4 @@
+import { Orders, Decision } from "./OrderActivity";
 import { useMemo, type ReactNode } from "react";
 import { t, type Language } from "../../i18n";
 
@@ -144,20 +145,7 @@ export function LaneReport({
       </>
     );
   } else if (section === "orders" && rows.length) {
-    body = (
-      <Table
-        columns={[
-          [t(language, "laneTime"), (row) => <span className="mono">{stamp(row.created_logical_ns)}</span>],
-          [t(language, "laneSide"), (row) => text(row.side)],
-          [t(language, "lanePrice"), (row) => <span className="mono">{text(row.price)}</span>],
-          [t(language, "laneQty"), (row) => <span className="mono">{text(row.qty)}</span>],
-          [t(language, "laneFilled"), (row) => <span className="mono">{text(row.filled_qty)}</span>],
-          [t(language, "laneFee"), (row) => <span className="mono">{text(row.fees)}</span>],
-          [t(language, "laneState"), (row) => text(row.state)],
-        ]}
-        rows={rows}
-      />
-    );
+    body = <Orders rows={rows} language={language}/>;
   } else if (section === "positions" && rows.length) {
     body = (
       <Table
@@ -181,7 +169,7 @@ export function LaneReport({
               ? actions.map((action) => `${text(action.side)} ${text(action.qty)} @ ${text(action.price)}`).join(" · ")
               : text(row.kind);
           }],
-          [t(language, "laneKind"), (row) => text(row.kind)],
+          [t(language, "laneKind"), (row) => <Decision row={row} language={language}/>],
         ]}
         rows={rows}
       />

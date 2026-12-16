@@ -3,13 +3,36 @@
 use std::path::PathBuf;
 
 fn main() {
-    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE | --market-catalog | --polymarket-claims | --polymarket-receipt | --polymarket-resolution | --polymarket-redemption-receipt") {
+    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE | --market-catalog | --custom-binding | --polymarket-claims | --polymarket-receipt | --polymarket-resolution | --polymarket-redemption-receipt") {
         return;
     }
     let mut args = std::env::args().skip(1);
     let mut config: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--custom-binding" => {
+                use myrmeon_core::{error::EconError, json::Json};
+                use myrmeon_runtime::custom_source::MAX_LINE;
+                use std::io::Read;
+                let mut text = String::new();
+                let result = std::io::stdin().take(MAX_LINE as u64 + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|e| EconError::InvalidInput(e.to_string()))
+                    .and_then(|size| {
+                        if size > MAX_LINE || args.next().is_some() || config.is_some() {
+                            return Err(EconError::InvalidInput("expected only a CUSTOM binding on stdin".into()));
+                        }
+                        myrmeon_runtime::reader::custom_binding(&Json::parse(&text)?)
+                    });
+                match result {
+                    Ok(binding) => println!("{}", binding.to_json().canonical_string()),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             "--polymarket-claims" | "--polymarket-receipt" | "--polymarket-resolution" | "--polymarket-redemption-receipt" => {
                 use std::io::Read;
                 let mut text = String::new();

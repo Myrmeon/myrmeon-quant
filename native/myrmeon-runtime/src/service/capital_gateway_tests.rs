@@ -411,6 +411,10 @@ fn panic_after_prefix_closes_queue_and_keeps_the_possible_send() {
 fn risk_change_and_recovery_do_not_revive_queued_authority() {
     blocked_after_queue(None)
 }
+#[test]
+fn operator_reduce_only_blocks_queued_opens_but_allows_covered_sales() {
+    blocked_after_queue_with_reduction(None, true)
+}
 #[cfg(feature="interval")]
 #[test]
 fn interval_opposite_reader_eof_precedes_priority_ack_and_first_write(){
@@ -422,9 +426,17 @@ fn interval_worker_eof_precedes_priority_ack_and_first_write(){
     blocked_after_queue(Some(2))
 }
 fn blocked_after_queue(eof:Option<usize>){
+    blocked_after_queue_with_reduction(eof, false)
+}
+fn blocked_after_queue_with_reduction(eof:Option<usize>,manual:bool){
     let strategy = StrategyId::new("stable-book").unwrap();
-    let old = approved(&strategy, "old");
-    let new = approved(&strategy, "new");
+    let mut old = approved(&strategy, "old");
+    let mut new = approved(&strategy, "new");
+    if manual {
+        old.product=Product::PredictionClaim;
+        new.product=Product::PredictionClaim;
+        new.side=Side::Sell;
+    }
 
 
     let (paused_tx, paused) = mpsc::channel();
@@ -466,6 +478,13 @@ fn blocked_after_queue(eof:Option<usize>){
         closed.store(true,Ordering::Release);
         #[cfg(feature="interval")]
         writer.bind_series_sessions(old.logical_order_id,[Arc::default(),Arc::default(),Arc::default()]);
+    }else if manual{
+        let mut fence=crate::account_watch::Fence::default();
+        fence.manual_reducing=Some(strategy.clone());
+        assert!(fence.order(&old,0));
+        assert!(!fence.order(&new,0));
+        assert!(!fence.order(&approved(&StrategyId::new("other").unwrap(),"other"),0));
+        writer.set_risk_fence(fence);
     }else{
     let mut fence=crate::account_watch::Fence::default();
     fence.strategies.insert(strategy.clone());

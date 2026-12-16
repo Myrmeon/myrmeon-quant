@@ -64,7 +64,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # Shared release-pipeline privacy mechanism (single definition of the remap/scan rules).
 . (Join-Path $PSScriptRoot 'privacy_guard.ps1')
 $expectedBinaryNames = @(
-    'myrmeon-control', 'myrmeon-journal', 'myrmeon-reader', 'myrmeon-replay', 'myrmeon-sim-venue',
+    'myrmeon-control', 'myrmeon-journal', 'myrmeon-reader', 'myrmeon-replay', 'myrmeon-paper-exit', 'myrmeon-sim-venue',
     'myrmeon-strategy-worker', 'myrmeon-supervisor', 'myrmeon-trading-service'
 )
 

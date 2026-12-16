@@ -1,5 +1,11 @@
 # Local operator credentials
 
+For [manual contracts](manual-live.md), link the exchange account in the private
+workbench's Accounts page. Strategies receive no credentials through the
+[custom callback protocol](custom-strategies.md). Use the approved account
+reference when selecting an execution scope. Do not distribute a key file with
+a strategy or put secrets in research code, agent prompts or exported reports.
+
 A bounded `series_authority` proposal needs explicit operator confirmation of its original scope digest. Public discovery alone grants no authority. See [interval series](interval-series.md).
 
 Run `.\bin\myrmeon-control.exe credentials setup` as the Windows operator. The separate local console accepts the market selection, a local name and hidden credentials. It displays the signed read findings and automatically registers an identity it can independently establish for a new account. Identity discovery failure leaves the catalogue unchanged and still displays successful readings. The rotation option replaces keys for the established identity. After new registration, correction or rotation, the revision starts without Live verification or sending approval.
@@ -33,6 +39,8 @@ Before changing an in-use credential, issue and verify scoped native STOP, allow
 
 For Binance, `credentials read ACCOUNT --config SERVICE` uses the matching Live Service file's `venue.timeout_ms` and `venue.recv_window_ms`. For `credentials verify`, include `service_config` in the private JSON request to use the same values. Standalone verification and setup use the same Service defaults of 5000 ms each. Check and synchronize the system clock when Binance reports `-1021 INVALID_TIMESTAMP`.
 
+For a first Polymarket connection see [one reviewed operator action](lane-operations.md#first-polymarket-connection). The existing manual procedure remains available.
+
 1. Inspect the redacted account after approved `credentials setup`. Onboarding leaves `live_enabled` false.
 2. If the operator has authorized private read verification, pass `{"account_id":"ACCOUNT","expected_revision":1}` privately to `credentials verify`. It signs only the supported account read. Success is `LIVE_ACCOUNT_READ_VERIFIED`. Binance USD-M checks the declared account and supported account settings.
 3. Pass the specific private lane `{"service_config":"ABSOLUTE_FILE"}` to `credentials inspect-live`. Inspect official route, lane digest, capital, risk and exact program grants. `inspect-live-worker FILE` validates the chosen Worker program identity. See [Operating scope](capabilities/Modes-and-operations.md).
@@ -52,3 +60,5 @@ For native Binance and Polymarket exchange connections, set `MYRMEON_EXCHANGE_PR
 Choose **使用已保存的凭据并核验** to reuse the saved binding or **轮换凭据** to change API material for the same signer and funding wallet. An unencumbered legacy record can be corrected after the local wallet review. A prior approval, recoverable use or active account lease blocks transferring the binding. New and rotated versions require separate sending authorization before a Live lane can use them. The Windows setup supports owner keys. Session keys, arbitrary ERC-1271 contracts and multi-owner or multi-threshold Safes require a different integration.
 
 The setup uses HTTPS Polygon reads. `MYRMEON_POLYGON_READ_RPC` selects an approved read-only RPC. The default comes from the official SDK production environment. The Live lane separately records the exact `service.venue.polygon_rpc_url` in its reviewed configuration. The product uses only read operations on Polygon for account authority, balances and reconciliation. [Polymarket wallet guide](../mcp/POLYMARKET.md)
+
+The [personal desktop](manual-live.md) uses the current user's account vault and keeps personal control files under ConfigRoot/personal. Agent proposals contain data only. Do not include credentials in a draft. A separate sealed operator profile is optional for OS isolation. Existing accounts are not migrated automatically.

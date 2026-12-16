@@ -234,7 +234,9 @@ fn live_permission_binds_exact_configuration_and_never_reopens_a_used_account_as
     verify_live(&store,&request,|_,_|Ok("44".into())).unwrap();
     assert!(key.load_in(&store,"binance",Product::Spot,"owner".into(),Some(cfg)).is_err());
     assert!(authorize_revision(&store,name,1,"binance",Product::Perpetual,cfg).is_err());
-    authorize_revision(&store,name,1,"binance",Product::Spot,cfg).unwrap();
+    approve_lane(&store,name,1,"binance",Product::Spot,cfg,true).unwrap();
+    approve_lane(&store,name,1,"binance",Product::Spot,cfg,true).unwrap();
+    assert!(approve_lane(&store,name,1,"binance",Product::Spot,Digest::ZERO,true).is_err());
     assert!(key.load_in(&store,"binance",Product::Spot,"owner".into(),Some(Digest::ZERO)).is_err());
     let lease=key.load_in(&store,"binance",Product::Spot,"owner".into(),Some(cfg)).unwrap();
     lease.confirm("44").unwrap();
@@ -249,6 +251,69 @@ fn live_permission_binds_exact_configuration_and_never_reopens_a_used_account_as
     assert!(retired.bind_live_origin(true,origin).is_err());
 }
 
+
+#[test]
+fn unused_approval_replacement_is_atomic_and_never_overwrites_ownership() {
+    let store = test_store("unused-grant");
+    let name = "example";
+    apply(&store,&put(name,"create",0,"44","LIVE")).unwrap();
+    let request = Json::object().set("account_id",Json::str(name)).set("expected_revision",Json::int(1));
+    verify_live(&store,&request,|_,_|Ok("44".into())).unwrap();
+    let old = Digest::of(b"unused");
+    let new = Digest::of(b"replacement");
+    approve_lane(&store,name,1,"binance",Product::Spot,old,true).unwrap();
+    let replace = |prior: Digest| commit_approval(&store,name,1,"binance",Product::Spot,new,true,Some((&prior.hex(),None)),None);
+    let key = Reference { id:name.into(),revision:1 };
+    let lease=key.load_in(&store,"binance",Product::Spot,"original".into(),Some(old)).unwrap();
+    assert!(replace(old).is_err());
+    drop(lease);
+    assert!(replace(Digest::ZERO).is_err());
+    let snapshot=store.read().unwrap();
+    let row=&snapshot.rows().unwrap()[name];
+    assert!(unused::unused(&row.clone().set("live_origin",Json::str(old.hex())),1,&old.hex()).is_err());
+    assert!(unused::unused(&row.clone().set("owner",Json::str("busy")),1,&old.hex()).is_err());
+    assert!(unused::unused(row,2,&old.hex()).is_err());
+    replace(old).unwrap();
+    assert!(replace(old).is_err());
+    assert!(key.load_in(&store,"binance",Product::Spot,"original".into(),Some(old)).is_err());
+    let replacement=key.load_in(&store,"binance",Product::Spot,"new".into(),Some(new)).unwrap();
+    replacement.confirm("44").unwrap();
+    drop(replacement);
+    assert!(replace(new).is_err());
+}
+
+// Invoked only by tools/check_unused_owner.py. Create an isolated test store
+// from scratch. Never touch the process's default profile or a real account.
+#[cfg(feature="polymarket-native")]
+#[test]
+#[ignore = "requires the disposable workspace from tools/check_unused_owner.py"]
+fn seed_unused_owner_fixture() {
+    use crate::polymarket::{signing::eoa_address, wallet::Wallet};
+    let root=PathBuf::from(std::env::var_os("MYRMEON_UNUSED_TEST_ROOT").unwrap());
+    let folder=root.join("isolated-operator");
+    std::fs::create_dir(&folder).unwrap();
+    let store=Store{path:folder.join("Myrmeon-credentials")};
+    let key=k256::ecdsa::SigningKey::from_slice(&[0x11;32]).unwrap();
+    let fixture=Json::object()
+        .set("private_key",Json::str(format!("0x{}","11".repeat(32))))
+        .set("api_key",Json::str("00000000-0000-0000-0000-000000000000"))
+        .set("api_secret",Json::str("cHVibGljLWZpeHR1cmUtb25seQ=="))
+        .set("passphrase",Json::str("public-fixture-only"));
+    setup::save_polymarket_wallet(&store,"mock",0,&fixture,Wallet::eoa(eoa_address(&key)),false).unwrap();
+    let old=jsonutil::load(&root.join("expired.json")).unwrap();
+    assert_eq!(old.str_field("mode"),Ok("LIVE"));
+    approve_lane(&store,"mock",1,"polymarket",Product::PredictionClaim,Digest::of_json(&old),true).unwrap();
+    if old.get("logical_run").is_some() {
+        let mut catalogue=store.read().unwrap();
+        let row=catalogue.rows_mut().unwrap().get_mut("mock").unwrap();
+        let data=object(row).unwrap();
+        data.insert("owner".into(),Json::str("fixture-owner"));
+        data.insert("live_origin".into(),Json::str("fixture-origin"));
+        let Some(Json::Array(slots))=data.get_mut("slots") else {panic!()};
+        object(&mut slots[0]).unwrap().insert("used".into(),Json::Bool(true));
+        store.save(&catalogue).unwrap();
+    }
+}
 
 fn observed_account(scope: &str) -> Json {
     Json::object()

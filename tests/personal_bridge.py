@@ -1,0 +1,138 @@
+"""Synthetic desktop and CLI checks. No personal profile or network."""
+import json,sys,tempfile,shutil
+from pathlib import Path
+here=Path(__file__).resolve().parent
+src=here.parent
+sys.path[:0]=[str(src/p) for p in ('mcp','desktop/bridge','release/runtime')]
+import Myrmeon as c,operator_live as bridge
+calls=[]
+account=dict(venue="polymarket",product="PREDICTION_CLAIM",account_id="mock",revision=1,live_enabled=False,verification="LIVE_ACCOUNT_READ_VERIFIED",environment="LIVE",state="CONFIGURED")
+row=dict(request="WAITING",actions=["WITHDRAW"],write="NOT_STARTED",liability="NONE")
+def native(name,*a,**kw):
+    if name=='myrmeon-reader':
+        return [dict(mapping="RESOLVED",outcomes=[dict(asset_id="512",name="Yes",instrument="fixture-yes")])]
+    assert name=='myrmeon-control',name
+    if a[:2]==('credentials','status'): return dict(accounts=[account])
+    if a[0]=='validate-lane': return dict(scope='fixture',reader_bindings=[],market_sources=[])
+    if a[:2]==('credentials','inspect-live'): return dict(strategy_grants=[],lane_sha256='c'*64)
+    if a[:2]==('credentials','authorize-live'):
+        svc=c.document(Path(kw["request"]["service_config"]))
+        assert svc["execution_authorizations"]==[] and not svc["capital_management"]
+        assert svc["execution_risk"]["manual_operator"]=="personal-order-v1"
+        lane=Path(svc["ready_file"]).parent
+        assert "worker" not in c.document(lane/"supervisor.json")["components"]
+        account.update(live_enabled=True,service_config=str(lane/"service.json"))
+        return dict(approved_lane_sha256="c"*64)
+    if a[-1]=="status": return dict(auth_generation=1)
+    assert a[3]=="personal-order"
+    data=c.document(Path(a[-1]))
+    op=data["operation"]
+    calls.append(op)
+    assert data["request_id"]=="synthetic-single-example"
+    if op in ("PREVIEW","SUBMIT"):
+        assert data["terms"]["account_scope"]=="mock"
+        assert data["terms"]["order"]["quantity"]=="10"
+    if op=="SUBMIT":
+        assert data["review_sha256"]=="f"*64
+        if "--pending" in sys.argv:
+            return dict(status="OK",phase="REQUEST",state="AWAITING_JOURNAL",request_id=data["request_id"])
+    if op=="WITHDRAW": row.update(request="WITHDRAWN",actions=[],write="PROVEN_NOT_SENT")
+    if op=="CANCEL":
+        assert data["order"]=="a"*64 and data["order_revision"]=="b"*64
+        row["orders"][0].update(cancel_state="PENDING",cancelable=False)
+    return dict(row,status="OK",request_id=data["request_id"],review_sha256="f"*64)
+c.native=native
+c.initial_collateral=lambda a:"100"
+c.binary=lambda name:name
+c.ports=lambda n:["127.0.0.1:12345"]*n
+c.private_pg=lambda path:{}
+c.launch_reviewed=lambda lane,res,grant:dict(res,status="SERVICE_AUTHORIZED")
+with tempfile.TemporaryDirectory() as tmp:
+    home=Path(tmp).resolve()
+    c.PROGRAM=home/'fixture'
+    shutil.copytree(src/'release/templates',c.PROGRAM/'config')
+    config=home/'config'
+    config.mkdir()
+    op=bridge.PersonalOperator(config,c.PROGRAM)
+    op.cli=lambda:c
+    d=c.document(src/'examples/manual-live/polymarket-single.synthetic.json')
+    d["single_execution"]["order"]=dict(order_type="GTC",side="BUY",price="0.50",quantity="10")
+    def review(): return op.review(d,"mock","zh")
+    r=review()
+    assert r["account_only"] and not calls
+    assert op.confirm(r["id"],r["review_sha256"])["status"]=="PERSONAL_ACCOUNT_ENABLED" and not calls
+    r=review()
+    assert calls==["PREVIEW"]
+    ident=r["id"]
+    assert op.confirm(ident,r["review_sha256"])["status"]==("AWAITING_JOURNAL" if "--pending" in sys.argv else "PERSONAL_ORDER_RECEIVED")
+    try: op.confirm(ident,r["review_sha256"])
+    except ValueError as e: assert 'Already submitted' in str(e)
+    else: assert False
+    assert calls.count("SUBMIT")==1
+    def status(): return op.manage(dict(id=ident,operation="STATUS"))
+    st=status()
+    assert st["personal"]["withdraw"]
+    print("M1 PASS no worker, activation-only, preview, waiting, double-click guard")
+    r=op.manage(dict(id=ident,operation="WITHDRAW",revision=st["revision"]))
+    assert r["personal"]["request"]=="WITHDRAWN"
+    for state in ("EXPIRED","REJECTED"):
+        row.update(request=state)
+        assert status()["personal"]["request"]==state
+    print("M2 PASS withdrawal, expiry and rejection display")
+    row.update(request="ADMITTED",write="POSSIBLY_SENT",liability="RESERVED")
+    assert status()["personal"]["liability"]=="RESERVED"
+    row.update(order="PARTIALLY_FILLED",write="CONFIRMED",actions=["CANCEL"],orders=[dict(id="a"*64,revision="b"*64,cancelable=True)])
+    st=status()
+    r=op.manage(dict(id=ident,operation="CANCEL",revision=st["revision"],order="a"*64,order_revision="b"*64))
+    assert r["orders"][0]["cancel_state"]=="PENDING"
+    row.update(liability="FEE_PENDING")
+    assert status()["personal"]["liability"]=="FEE_PENDING" and calls.count("SUBMIT")==1
+    print("M3 PASS unknown, partial, original-order cancellation, fee pending")
+    for product in ("SPOT","PERP"):
+        market=dict(venue="binance",product=product,base="ETH",quote="USDT",instrument="ETHUSDT")
+        if product=="PERP": market.update(initial_margin_bps=1000,maintenance_margin_bps=500)
+        i=dict(kind="SINGLE_EXECUTION",execution_id="mock",execution=market,capital="100",max_order="50",
+               max_position_notional="100",fee_upper_bps=20,order=dict(side="BUY",order_type="LIMIT",quantity="0.02",price="2000",time_in_force="GTC"))
+        spec,_=c.connection_plan(i,dict(account,venue="binance",product=product),1,reuse=True,personal=True)
+        assert c.personal_terms(i,spec["service"]["domain"],1,1)["order"]["quantity_kind"]=="BASE"
+        print("M1 PASS "+product+" normalized no compiler")
+
+    import importlib.util,argparse
+    from unittest.mock import patch
+    (c.PROGRAM/"desktop/bridge").mkdir(parents=True)
+    shutil.copyfile(src/"desktop/bridge/operator_live.py",c.PROGRAM/"desktop/bridge/operator_live.py")
+    c.write(home/"input.json",d)
+    args=argparse.Namespace(input=home/"input.json",config_root=config,confirm=None,window=False,start=True,language="zh",account="mock",pg_config=None)
+    def factory(spec):
+        import types
+        m=types.ModuleType(spec.name)
+        class Loader:
+            def exec_module(self,module): module.PersonalOperator=lambda *_:op;module.IDENTITY=bridge.IDENTITY
+        spec.loader=Loader()
+        return m
+    with patch.object(importlib.util,"module_from_spec",factory):
+        r=c.connect_live(args)
+        assert r["status"]=="REVIEW_REQUIRED"
+        assert c.connect_live(args)["id"]==r["id"]
+        args.confirm="0"*64
+        try: c.connect_live(args)
+        except FileNotFoundError: pass
+        else: assert False
+        assert calls.count("SUBMIT")==1
+        print("M1 PASS CLI preview reuses receipt, unknown digest blocked")
+    lane=Path(account["service_config"]).parent
+    c.write(lane/"supervisor-report.json",dict(pid=123,launch_id="fixture",state="READY",components={k:dict(status="READY") for k in ["service","journal","reader"]}))
+    assert c.supervisor_phase(lane,123,restoring_account=True)=="READY"
+    c.resume_owner(lane)
+    assert calls.count("SUBMIT")==1
+    print("M3 PASS original service reattach, no resubmit")
+
+    from types import SimpleNamespace
+    service=c.document(lane/"service.json")
+    service["execution_risk"]["manual_operator"]="legacy"
+    (lane/"service.json").write_text(json.dumps(service))
+    with patch.object(c,'desktop_binding',return_value=(lane,None)),patch.object(c,'additional_contract',return_value="original") as old:
+        for registered in (account,dict(account,service_config=None)):
+            assert c.personal_connect(SimpleNamespace(start=True),lane.parent.parent.parent,lane,{},registered,1)=="original"
+        assert old.call_count==2
+    print('PASS preserve existing legacy owner with and without registered path')

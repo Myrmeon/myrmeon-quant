@@ -668,7 +668,7 @@ impl DomainLedger {
         }
     }
 
-    pub(crate) fn restore_managed_lot_basis(&mut self, owner: &StrategyId) -> Result<()> {
+    pub fn restore_managed_lot_basis(&mut self, owner: &StrategyId) -> Result<()> {
         let book = self.strategy_mut(owner)?;
         book.enable_managed_lot_basis();
         book.managed_lot_basis().map(|_| ())

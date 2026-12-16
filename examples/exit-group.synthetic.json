@@ -1,0 +1,20 @@
+{
+  "action": "exit_group",
+  "group_id": "synthetic-position-cycle-1",
+  "venue": "sim",
+  "instrument": "XYZ",
+  "product": "SPOT",
+  "close_side": "SELL",
+  "link": "OUO",
+  "cap": "10",
+  "events": [
+    {"seq":1,"type":"PARENT","cumulative":"10"},
+    {"seq":2,"type":"DECISION","position":"10","available":"10","clear":true,"stop":false,"take":true,"limit":"110"},
+    {"seq":3,"type":"REPORT","attempt":2,"cumulative":"4","terminal":false},
+    {"seq":4,"type":"DECISION","position":"6","available":"6","clear":true,"stop":true,"take":false,"limit":"90"},
+    {"seq":5,"type":"REPORT","attempt":2,"cumulative":"4","terminal":true},
+    {"seq":6,"type":"DECISION","position":"6","available":"6","clear":true,"stop":true,"take":false,"limit":"90"},
+    {"seq":7,"type":"REPORT","attempt":6,"cumulative":"6","terminal":true},
+    {"seq":8,"type":"DECISION","position":"0","available":"0","clear":true,"stop":true,"take":false,"limit":"90"}
+  ]
+}

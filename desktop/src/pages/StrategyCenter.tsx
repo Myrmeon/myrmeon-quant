@@ -11,6 +11,7 @@ import { ReportPanel } from "./research/ReportPanel";
 import { NewBacktest } from "./research/NewBacktest";
 import { MarkdownView } from "../components/Markdown";
 import { TradingRecords } from "./lane/TradingRecords";
+import { ManualLive } from "./lane/ManualLive";
 import { t, type Language } from "../i18n";
 
 type Tab = "strategies" | "experiments" | "reports" | "paper" | "live";
@@ -246,7 +247,7 @@ export function StrategyCenterPage({ language }: { language: Language }) {
       ) : null}
 
       {tab === "paper" ? <TradingRecords language={language} mode="PAPER" /> : null}
-      {tab === "live" ? <TradingRecords language={language} mode="LIVE" /> : null}
+      {tab === "live" ? <ManualLive language={language} /> : null}
 
       {tab === "reports" ? (
         <div className="split">

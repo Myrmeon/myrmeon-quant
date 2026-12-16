@@ -1,5 +1,14 @@
 # Strategy composition and learning
 
+See [custom strategies](../custom-strategies.md) for named inputs, compiled Rust
+functions, standalone Rust and Python processes in Replay and Paper, and export to native rules.
+[Custom observations](../custom-observations.md) supply external inputs. [Operator actions](../wind-down-design.md)
+describe supervised exit and cancellation semantics.
+
+Use EXIT_ESTIMATE for depth and fee estimates, [EXIT_SLICE](../exit-schedule.md)
+for scheduled reductions and [local groups](../local-order-groups.md) for
+the supported order relationships and their recovery boundaries.
+
 An optional `first_match` list gives group priority after confirmation and limits the plan to a single attempt per session. See [interval series](../interval-series.md).
 
 The optional [interval research graph](../interval.md) supports fixed-time, multi-source replay and read-only shadow decisions. Look for the separate interval capability before use. With the matching development binaries, use run_interval_backtest on registered sources and read_interval_result for evidence. Only an explicit execution block creates a simulated account in that tool. A separate [loopback Paper harness](../interval.md#controlled-paper) exercises one fixed-share FAK attempt with a pinned Service, two Readers, a Worker, a local venue and a Journal. It has no MCP deployment entry.
@@ -77,3 +86,28 @@ The user ZIP registers CPU. The build-time `candle-cuda` feature enables a separ
 | Recovery | `deterministic_worker_recovery` is an explicit CPU Paper opt-in. Window models may have one candidate fit pending. Restore the exact schema, manifest, model and queue/cursor, or use authorized rewarm. |
 
 For a simple component try `{"backend":"cpu","label":"direction","horizon_events":2,"output":"sigmoid","loss":"bce","min_samples":4,"batch_size":4}` with the declared typed sample, label and feature bindings. Inspect matured labels, sample cursor, training steps, prediction unit, state digest and loss. Keep label availability causal. The Worker can be running while learning pauses. An invalid numeric state remains visible and may render the run incomplete or refused. A replay accepting `COMPONENT_INVALID` does so explicitly and retains evidence of the first invalid calculation. [Candle recipes and recovery](../../mcp/CANDLE.md)
+
+## Adaptive decisions
+
+Use the existing component manifest and compose_strategy. All operands read the same decision input and the previous committed state. Use a SET_STATE rule to write the next state. A simple update action is
+
+```json
+{"kind":"SET_STATE","name":"line","value":{"kind":"ADAPTIVE_EMA","register":"line","input":{"kind":"BEST_BID"},"period":{"kind":"STATE","name":"period","initial":"10"},"max_period":50}}
+```
+
+Declare a separate SET_STATE writer for period. A volatility comparison can choose the next period. Use whole sample counts between 1 and max_period (at most 10000). An unseeded EMA starts at its first valid input. Subsequent updates add twice the difference divided by period plus one, truncating the increment toward zero. Reuse the same EMA operand for this step's comparison, or read the previous line with STATE. For fixed time grids see [interval calculations](../interval.md).
+
+Combine COMPARE and CALC for entry conditions. TARGET_POSITION_IOC sizes the difference from projected inventory. Polymarket native buys require BUY_FAK_BUDGET with a total_pusd operand, for example a fraction of CASH_FREE. Account, market and order checks still apply. ECONOMIC fields are scoped to the strategy. POSITION_AVG_ENTRY_PRICE and POSITION_COST_BASIS use recorded cost. REALIZED_PNL, CASH_RESERVED, PROJECTED_POSITION, PENDING_NET_QUANTITY, OPEN_ORDER_QUANTITY, UNREALIZED_PNL and EXECUTION_SCOPE_EQUITY expose additional ledger and mark information. Missing cost or valuation stays unknown. Scope equity is unsuitable as a total across instruments.
+
+For local exits declare one ALWAYS rule with PROTECT_POSITION_IOC, absolute stop and take price operands and price_offset_bps from 0 to 9999. Use CALC on POSITION_AVG_ENTRY_PRICE for relative levels. Long positions exit against bids and shorts against asks. Stops latch across checkpoints until flat. Take-profit levels are evaluated again on each trigger. Pending exposure blocks another exit. This requires a running strategy, valid quotes and authorization. Fills and prices are never guaranteed.
+
+For a venue conditional order, PLACE_NATIVE_BOUND takes the same fields as PLACE_NATIVE plus dynamic_term with field, value operand and positive decimal string min and max. The template must specify the selected trigger_price, activation_price or callback_rate within bounds. Only one parameter can change at submission. A resting order keeps its terms. Do not combine this action with local protection. Single-execution contracts remain fixed.
+
+For fixed-instrument Workers see [Journal-backed protective legs](../local-order-groups.md).
+The service defaults to OUO for eligible STOP and TAKE actions. OCO retires
+the opposite leg after a fill. Use the separate operator
+[handoff during Close and stop](../wind-down-design.md#declaring-an-exit)
+to request cancellation of eligible resting exits before an approved local
+reduction. A cancellation request alone releases no inventory.
+
+For a continuous IOC-only variant, compose with native_ioc=true, an exact supported venue and explicit order_deadline_ns. This pins the program digest for LIVE_CONTROLLED and LIVE. Separate authorization remains required. Omit native_ioc for ordinary simulation. Native conditional orders cannot be simulated by pretending they are immediate orders. Test changes on synthetic data before use. A changed program needs its own review.

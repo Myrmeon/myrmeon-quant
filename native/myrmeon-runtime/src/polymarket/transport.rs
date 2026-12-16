@@ -82,6 +82,8 @@ struct Client {
     timeline: TimelineId,
     claims: BTreeMap<InstrumentId, (OutcomeAsset, Price)>,
     rolling_claims: std::sync::RwLock<BTreeMap<InstrumentId,(OutcomeAsset,Price)>>,
+    ticket_fees: std::sync::RwLock<BTreeMap<InstrumentId, Bps>>,
+    claim_fees: BTreeMap<InstrumentId, Bps>,
     fee_bps: Bps,
     order_identities: PathBuf,
     sink: Sink,
@@ -148,16 +150,16 @@ fn terminal_kind(kind: OrderKind, status: OrderStatus, full: bool, qty: Qty) -> 
     }
 }
 
-fn placement_kind(t: &Tracked, status: u16, body: &Json, reused: bool) -> K {
+fn placement_result(order: B256, terms: OrderTerms, status: u16, body: &Json, reused: bool) -> (K, Option<String>) {
     let id = body.get("orderID").and_then(Json::as_str).unwrap_or_default();
-    let verified_id = id.parse::<B256>().ok() == Some(t.order);
+    let verified_id = id.parse::<B256>().ok() == Some(order);
     let success = body.get("success").and_then(Json::as_bool);
     if status == 200
         && success == Some(true)
         && verified_id
         && matches!(body.get("status").and_then(Json::as_str), Some("live" | "matched" | "delayed" | "unmatched"))
     {
-        return K::Accepted;
+        return (K::Accepted, None);
     }
     let reason = if status == 200 && success == Some(false) {
         body.get("errorMsg").and_then(Json::as_str)
@@ -166,19 +168,54 @@ fn placement_kind(t: &Tracked, status: u16, body: &Json, reused: bool) -> K {
     } else {
         None
     };
-    let refused = match reason {
-        Some("not enough balance / allowance") => true,
-        Some("invalid expiration") => t.terms.kind == OrderKind::Gtd,
-        Some("invalid post-only order: order crosses book") => t.terms.post_only,
-        Some("order couldn't be fully filled. FOK orders are fully filled or killed.") => t.terms.kind == OrderKind::Fok,
-        Some("no orders found to match with FAK order. FAK orders are partially filled or killed if no match is found.") => t.terms.kind == OrderKind::Fak,
-        _ => false,
+    // Only emit fixed tags. A free-form response may contain private details.
+    let tag = match reason {
+        Some("not enough balance / allowance") => "BALANCE_OR_ALLOWANCE",
+        Some("invalid expiration") if terms.kind == OrderKind::Gtd => "INVALID_EXPIRATION",
+        Some("invalid post-only order: order crosses book") if terms.post_only => "POST_ONLY_WOULD_CROSS",
+        Some("order couldn't be fully filled. FOK orders are fully filled or killed.") if terms.kind == OrderKind::Fok => "FOK_NOT_FILLED",
+        Some("no orders found to match with FAK order. FAK orders are partially filled or killed if no match is found.") if terms.kind == OrderKind::Fak => "FAK_NO_MATCH",
+        _ => return (K::Unknown, None),
     };
-    if refused && rejection_bound(verified_id, id, reused) { K::Rejected } else { K::Unknown }
+    if rejection_bound(verified_id, id, reused) {
+        (K::Rejected, Some(format!("polymarket:reject:{status}:{tag}")))
+    } else {
+        (K::Unknown, None)
+    }
 }
 
 fn rejection_bound(verified_id: bool, id: &str, reused: bool) -> bool {
     verified_id || (!reused && id.is_empty())
+}
+
+#[test]
+fn rejection_provenance_requires_exact_terms_identity_and_whitelisted_text() {
+    let order = B256::repeat_byte(7);
+    let body = Json::object().set("error", Json::str("not enough balance / allowance"));
+    assert_eq!(placement_result(order, OrderTerms::FAK, 400, &body, false),
+        (K::Rejected, Some("polymarket:reject:400:BALANCE_OR_ALLOWANCE".into())));
+    for (status, row, reused) in [
+        (400, body.clone(), true),
+        (400, body.clone().set("orderID", Json::str("other")), false),
+        (403, body.clone(), false),
+        (400, body.clone().set("success", Json::Bool(true)), false),
+        (400, body.set("error", Json::str("not enough balance / allowance: private")), false),
+    ] {
+        assert_eq!(placement_result(order, OrderTerms::FAK, status, &row, reused), (K::Unknown, None));
+    }
+    for (terms, text, tag) in [
+        (OrderTerms::new(OrderKind::Fok, None, false).unwrap(), "order couldn't be fully filled. FOK orders are fully filled or killed.", "FOK_NOT_FILLED"),
+        (OrderTerms::FAK, "no orders found to match with FAK order. FAK orders are partially filled or killed if no match is found.", "FAK_NO_MATCH"),
+        (OrderTerms::new(OrderKind::Gtd, Some(1), false).unwrap(), "invalid expiration", "INVALID_EXPIRATION"),
+        (OrderTerms::new(OrderKind::Gtc, None, true).unwrap(), "invalid post-only order: order crosses book", "POST_ONLY_WOULD_CROSS"),
+    ] {
+        let row = Json::object().set("success", Json::Bool(false))
+            .set("orderID", Json::str(format!("{order:#x}"))).set("errorMsg", Json::str(text));
+        assert_eq!(placement_result(order, terms, 200, &row, true),
+            (K::Rejected, Some(format!("polymarket:reject:200:{tag}"))));
+        let wrong = OrderTerms::new(OrderKind::Gtc, None, false).unwrap();
+        assert_eq!(placement_result(order, wrong, 200, &row, true), (K::Unknown, None));
+    }
 }
 
 #[test]
@@ -266,6 +303,76 @@ impl Transport {
         extra.extend(additions);
         Ok(())
     }
+    fn ticket_terms(&self, id: &InstrumentId, row: &Json) -> Result<(OutcomeAsset, Price, Bps)> {
+        let asset = row.str_field("asset_id")?;
+        let claim = market_outcomes(field(row, "market")?)?.into_iter()
+            .find(|c| c.instrument == *id && c.asset_id == asset)
+            .ok_or_else(|| invalid("ticket outcome binding"))?;
+        claim.route()?;
+        if claim.version == super::MarketVersion::PositionManager {
+            super::positions::v2_condition(&claim)?;
+        }
+        let tick = Price::parse(row.str_field("tick_size")?)?;
+        let fee = Bps::new(row.int_field("fee_upper_bps")?)?;
+        if !tick.is_positive() || tick.raw() >= SCALE as i64
+            || self.client.claims.values().any(|(other,_)| other.asset_id == asset || other.instrument == *id) {
+            return Err(invalid("ticket conflicts with static market"));
+        }
+        let extras = self.client.rolling_claims.read().map_err(|_| invalid("claim lock"))?;
+        if !extras.contains_key(id) && self.client.claims.len() + extras.len() >= 576 {
+            return Err(invalid("account observation capacity exceeded"));
+        }
+        if extras.iter().any(|(key, (c, t))| {
+            if key == id { c != &claim || *t != tick } else { c.asset_id == asset }
+        }) {
+            return Err(invalid("conflicting ticket asset or price grid"));
+        }
+        Ok((claim, tick, fee))
+    }
+
+    // Called by the authenticated contract verifier, never on the writer or
+    // economic event loop. No network access during Journal application.
+    pub(crate) fn verify_ticket_market(&self, id: &InstrumentId, row: &Json) -> Result<()> {
+        let (claim, tick, fee) = self.ticket_terms(id, row)?;
+        let client = &self.client;
+        if client.live { self.verify_terms_with_ceiling(&claim, tick, fee)?; }
+        if let Some(old) = client.ticket_fees.read().map_err(|_| invalid("ticket fee lock"))?.get(id) {
+            if *old != fee { return Err(invalid("ticket fee binding changed")); }
+            return Ok(());
+        }
+        let polygon = Polygon { agent: &client.rpc, url: &client.rpc_url };
+        polygon.check_chain()?;
+        let path = client.wallet.balance_path(claim.route()?.allowance_asset, Some(&claim.asset_id));
+        if client.clob_get(&path)?.str_field("balance")? != "0"
+            || polygon.position(client.wallet, &claim)?.to_string() != "0" {
+            return Err(invalid("new ticket outcome already has inventory to reconcile"));
+        }
+        let page = client.clob_get("/data/orders")?;
+        if !matches!(page.str_field("next_cursor")?, "LTE=" | "") {
+            return Err(invalid("incomplete opening order coverage"));
+        }
+        for order in array(&page, "data")? {
+            if order.str_field("asset_id")? == claim.asset_id {
+                return Err(invalid("unreconciled orders on the new ticket outcome"));
+            }
+        }
+        Ok(())
+    }
+
+    // On recovery inventory can be nonzero. The normal recovery witness and
+    // account watcher reconcile it, never reset balances to the opening value.
+    pub(crate) fn install_ticket_market(&self, id: &InstrumentId, row: &Json) -> Result<()> {
+        let (claim, tick, fee) = self.ticket_terms(id, row)?;
+        let mut claims = self.client.rolling_claims.write().map_err(|_| invalid("claim lock"))?;
+        let mut fees = self.client.ticket_fees.write().map_err(|_| invalid("ticket fee lock"))?;
+        if fees.get(id).is_some_and(|old| *old != fee) {
+            return Err(invalid("conflicting ticket fee evidence"));
+        }
+        fees.insert(id.clone(), fee);
+        claims.insert(id.clone(), (claim, tick));
+        Ok(())
+    }
+
     fn rolling_claim(&self,id:&InstrumentId)->Result<(OutcomeAsset,Price)>{
         self.client.rolling_claims.read().ok().and_then(|extra|extra.get(id).cloned()).ok_or_else(||invalid("unregistered claim"))
     }
@@ -336,6 +443,7 @@ impl Transport {
             .chain(service.spot_instruments.keys().map(String::as_str))
             .collect::<BTreeSet<_>>();
         let mut claims = BTreeMap::new();
+        let mut claim_fees = BTreeMap::new();
         for row in array(cfg, "claims")? {
             let aid = row.str_field("asset_id")?;
             let claim = market_outcomes(field(row, "market")?)?
@@ -347,10 +455,13 @@ impl Transport {
                 super::positions::v2_condition(&claim)?;
             }
             let tick = Price::parse(row.str_field("tick_size")?)?;
+            let fee = Bps::new(row.int_field("fee_upper_bps")?)?;
+            claim_fees.insert(claim.instrument.clone(), fee);
             // The peer's explicit maximum is part of the trusted, local financial fixture.
             if !tick.is_positive()
                 || tick.raw() >= SCALE as i64
-                || row.int_field("fee_upper_bps")? != service.fee_bps.0
+                || fee.0 > service.fee_bps.0
+                || (fee != service.fee_bps && !service.personal_books())
                 || !want.contains(claim.instrument.as_str())
                 || claims
                     .insert(claim.instrument.clone(), (claim, tick))
@@ -448,6 +559,8 @@ impl Transport {
                 timeline: TimelineId::new(&service.timeline)?,
                 claims,
                 rolling_claims:Default::default(),
+                ticket_fees:Default::default(),
+            claim_fees,
             fee_bps: service.fee_bps,
             order_identities: service.status_file.with_extension("polymarket-orders"),
                 sink,
@@ -548,6 +661,11 @@ impl Transport {
     }
 
     fn verify_claim_terms(&self, claim: &OutcomeAsset, tick: Price) -> Result<()> {
+        self.verify_terms_with_ceiling(claim, tick,
+            *self.client.claim_fees.get(&claim.instrument).unwrap_or(&self.client.fee_bps))
+    }
+
+    fn verify_terms_with_ceiling(&self, claim: &OutcomeAsset, tick: Price, ceiling: Bps) -> Result<()> {
         let client = &self.client;
         let raw = crate::native_http::public_document(&client.rpc,
             &format!("https://gamma-api.polymarket.com/markets/{}", claim.market_id))
@@ -566,7 +684,7 @@ impl Transport {
             let rate = field(schedule, "rate")?;
             let rate = Cash::parse(&rate.as_str().map(str::to_owned).unwrap_or_else(|| rate.canonical_string()))?;
             if schedule.int_field("exponent")? < 1 || rate.is_negative()
-                || rate.raw() > i128::from(client.fee_bps.0) * (SCALE / 10_000) {
+                || rate.raw() > i128::from(ceiling.0) * (SCALE / 10_000) {
                 return Err(invalid("CLOB fees exceed authorized reserve model"));
             }
         }
@@ -1068,8 +1186,12 @@ impl Client {
             if std::mem::take(&mut initial) {
                 let response = pending.take().and_then(|p| p.read().ok());
                 drop(reply.take());
-                let kind = response.as_ref().map_or(K::Unknown, |r| placement_kind(&t, r.status, &r.body, r.reused));
-                if let Ok(r) = client.report(&t, kind, jsonutil::now_ns()) {
+                let (kind, provenance) = response.as_ref().map_or((K::Unknown, None), |r|
+                    placement_result(t.order, t.terms, r.status, &r.body, r.reused));
+                if let Ok(mut r) = client.report(&t, kind, jsonutil::now_ns()) {
+                    if let Some(reason) = provenance {
+                        r.provenance = reason;
+                    }
                     (client.sink)(VenueAdapterEvent::Reports(vec![r]));
                 }
                 if kind == K::Rejected {
@@ -1225,7 +1347,13 @@ impl VenueTransport for Transport {
                     Some(budget) => u128::try_from(budget.total.raw() / 100).map_err(|_| invalid("invalid collateral budget"))?,
                     None if side == Side::Buy => {
                         let principal = price.mul_qty_ceil(quantity)?;
-                        let reserve = principal.checked_add(principal.fee_ceil(self.client.fee_bps)?)?;
+                        let fee = if self.client.claims.contains_key(&instrument) {
+                            self.client.fee_bps
+                        } else {
+                            self.client.ticket_fees.read().map_err(|_| invalid("ticket fee lock"))?
+                                .get(&instrument).copied().unwrap_or(self.client.fee_bps)
+                        };
+                        let reserve = principal.checked_add(principal.fee_ceil(fee)?)?;
                         u128::try_from(reserve.raw()).map_err(|_| invalid("invalid collateral reserve"))?.div_ceil(100)
                     }
                     None => wire_amounts(order_target(terms, side, quantity, budget)?, price, *tick)?.1,

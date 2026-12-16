@@ -22,6 +22,10 @@ pub struct ControlClientConfig {
 impl ControlClientConfig {
     pub fn load(path: &std::path::Path) -> Result<ControlClientConfig> {
         let value = crate::jsonutil::load(path)?;
+        Self::from_document(&value)
+    }
+
+    pub fn from_document(value: &Json) -> Result<ControlClientConfig> {
         Ok(ControlClientConfig {
             addr: crate::jsonutil::string(&value, "control_addr")?,
             token: crate::jsonutil::string(&value, "token")?,

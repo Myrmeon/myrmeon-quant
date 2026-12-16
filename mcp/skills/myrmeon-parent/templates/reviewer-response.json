@@ -1,0 +1,10 @@
+{
+  "protocol": "myrmeon-meta/2",
+  "event": "parent_response",
+  "objective_id": "<objective_id>",
+  "local_run_id": "<local_run_id>",
+  "issue": "<issue_or_message_reference>",
+  "decision": "<parent_decision>",
+  "basis": "<brief_reason_or_evidence_reference>",
+  "next": "<next_action_or_revisit_condition>"
+}

@@ -12,6 +12,7 @@ pub mod market;
 pub mod manifest_validation;
 pub mod error;
 pub mod event;
+pub mod exit_schedule;
 pub mod fixed;
 pub mod ids;
 pub mod json;

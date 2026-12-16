@@ -14,7 +14,7 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 
 fn scope(product: Product) -> Scope {
-    Scope {
+    Scope { extra:Default::default(),
         live: false,
         perp_hedge_mode: false,
         product,
@@ -157,6 +157,36 @@ fn perp_reduce_only_is_encoded_and_strict_close_and_cross_scope_are_refused() {
 }
 
 #[test]
+fn rejection_provenance_filters_untrusted_details_and_keeps_unknowns_unresolved() {
+    for code in [-2010, -1007, -1003, 0] {
+        assert_eq!(reports::rejection_reason(Product::Spot, code, &Json::object()), None);
+    }
+    let reason = "Account has insufficient balance for requested action.";
+    let detail = Json::object().set("msg", Json::str(reason));
+    assert_eq!(reports::rejection_reason(Product::Spot, -2010, &detail), Some("INSUFFICIENT_BALANCE"));
+    assert_eq!(reports::rejection_reason(Product::Perpetual, -2010, &detail), None);
+    for message in ["Duplicate order sent.", &format!("{reason} ")] {
+        let row = Json::object().set("msg", Json::str(message));
+        assert_eq!(reports::rejection_reason(Product::Spot, -2010, &row), None);
+    }
+    let scope = scope(Product::Spot);
+    let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"0","status":"REJECTED","transactTime":2000,"msg":"private"}"#).unwrap();
+    for (code, expected) in [
+        (Json::Null, "binance:reject:NONE:ORDER_REJECTED"),
+        (Json::str("private"), "binance:reject:NONE:ORDER_REJECTED"),
+        (Json::int(-2019), "binance:reject:-2019:INSUFFICIENT_MARGIN"),
+        (Json::int(-2010), "binance:reject:-2010:ORDER_REJECTED"),
+    ] {
+        let order = NativeOrder::parse(&protocol::approved_venue_order(&approved(Product::Spot), "a"), &scope).unwrap();
+        let mut facts = Vec::new();
+        Tracker::new(order).order_response(&scope, &row.clone().set("code", code), &mut facts).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].kind, Kind::Rejected);
+        assert_eq!(facts[0].provenance, expected);
+    }
+}
+
+#[test]
 fn aggregate_is_never_an_individual_fill_and_duplicate_trade_ids_keep_fees_once() {
     let scope = scope(Product::Spot);
     let order = NativeOrder::parse(
@@ -269,6 +299,8 @@ fn native_client_with_scope(address: SocketAddr, scope: Scope, sink: Sink) -> Ar
             .unwrap(),
     };
     Arc::new(BinanceTransport {
+        staged_symbol:Default::default(),
+        primary_symbol: scope.instruments.first().unwrap().as_str().to_owned(),
         scheduler: crate::reconciliation::Scheduler::new().unwrap(),
         capability: "fixture-session".into(),
         client: Arc::new(Client {
@@ -1495,4 +1527,52 @@ fn terminal_status_with_partial_trade_page_keeps_unknown_until_last_fill() {
     ]);
     assert_eq!(reports[1].qty, Qty::parse("0.4").unwrap());
     assert_eq!(reports[3].qty, Qty::parse("0.6").unwrap());
+}
+
+#[test]
+fn published_symbol_preserves_original_cancel_scope_and_product_specific_terms() {
+    use myrmeon_core::native_order::NativeOrder as Terms;
+    for product in [Product::Spot, Product::Perpetual] {
+        let adapter = native_client_with_scope(
+            "127.0.0.1:1".parse().unwrap(),
+            scope(product),
+            Arc::new(|_| true),
+        );
+        let scope = &adapter.client.scope;
+        let first = approved(product);
+        let mut second = approved(product);
+        second.instrument = InstrumentId::new("ETHUSDT").unwrap();
+        second.client_order_id = ClientOrderId::new("fixture", 2).unwrap();
+        second.qty = Qty::parse("0.25").unwrap();
+        second.side = Side::Sell;
+        if product == Product::Perpetual {
+            second.perp_options = PerpOrderOptions::reduce_only();
+        } else {
+            second.native_order = Some(Terms {
+                order_type: "MARKET".into(),
+                ..Default::default()
+            });
+        }
+        let frame = protocol::approved_venue_order(&second, "attempt-2");
+        assert!(NativeOrder::parse(&frame, scope).is_err());
+        assert!(adapter.publish_symbol(&second.instrument).is_err());
+        // Stand in for checked metadata. No account or market requests.
+        *adapter.staged_symbol.lock().unwrap() =
+            Some((second.instrument.clone(), "ETH".into(), None));
+        adapter.publish_symbol(&second.instrument).unwrap();
+        adapter.publish_symbol(&second.instrument).unwrap();
+        assert_eq!(scope.symbols().unwrap().len(), 2);
+        let order = NativeOrder::parse(&frame, scope).unwrap();
+        let query = RequestSpec::place(product, &order).unwrap().signed_query(b"fixture", 5, 5000);
+        assert!(query.starts_with("symbol=ETHUSDT&side=SELL&quantity=0.25&"));
+        if product == Product::Spot {
+            assert!(query.contains("&type=MARKET&"));
+            assert!(!query.contains("&price=") && !query.contains("&reduceOnly="));
+        } else {
+            assert!(query.contains("&positionSide=BOTH&reduceOnly=true&"));
+        }
+        let original = NativeOrder::parse(&protocol::approved_venue_order(&first, "attempt-1"), scope).unwrap();
+        let cancel = RequestSpec::cancel(product, &original.instrument, &original.client).unwrap();
+        assert!(cancel.signed_query(b"fixture", 6, 5000).starts_with("symbol=BTCUSDT&origClientOrderId="));
+    }
 }

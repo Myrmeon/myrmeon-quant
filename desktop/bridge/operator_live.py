@@ -275,7 +275,7 @@ class Operator:
                     or cli.personal_fingerprint(lane,pin)!=recorded["review"] or action not in ("STATUS","RESUME_OWNER")):
                 raise ValueError("Account activation record unavailable")
             if action=="RESUME_OWNER":
-                cli.resume_owner(lane)
+                cli.resume_personal_account(lane)
             snapshot = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
             domain = cli.document(lane/"service.json")["domain"]
             return dict(id=identity,revision=recorded["review"],account=domain["account"],strategy="personal-account",

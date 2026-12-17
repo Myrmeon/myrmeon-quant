@@ -5,7 +5,7 @@ use myrmeon_core::oms::{OrderEntry, OrderState};
 
 #[derive(Default)]
 pub(super) struct Pending(
-    std::collections::BTreeMap<u64, (String, ApprovedOrderRef, Option<MarketTicket>)>,
+    std::collections::BTreeMap<u64, (String, ApprovedOrderRef, Option<MarketTicket>, i64)>,
 );
 
 fn unavailable() -> EconError {
@@ -43,9 +43,10 @@ pub(super) fn enqueue(
     {
         return Err(unavailable());
     }
+    let queued = rt.authority.now().ticks_ns;
     rt.personal_gateway
         .0
-        .insert(seq, (id.to_owned(), order, ticket));
+        .insert(seq, (id.to_owned(), order, ticket, queued));
     Ok(())
 }
 
@@ -57,7 +58,7 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
         .first_key_value()
         .is_some_and(|(seq, _)| *seq <= durable)
     {
-        let (_, (id, order, ticket)) = rt.personal_gateway.0.pop_first().unwrap();
+        let (_, (id, order, ticket, queued)) = rt.personal_gateway.0.pop_first().unwrap();
         let mono = rt.authority.now();
         if !bound(rt, &id).is_some_and(|o| {
             o.state == OrderState::Installed && !o.writer_started && o.venue_order_id.is_none()
@@ -67,6 +68,11 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
             continue;
         }
         let owner = &order.strategy_instance;
+        rt.diagnostics.append(rt.config.status_file.with_extension("personal-timing.jsonl"),
+            &Json::object().set("stage",Json::str("durable"))
+                .set("logical_order_id",Json::str(order.logical_order_id.hex()))
+                .set("journal_wait_ns",Json::int(mono.ticks_ns.saturating_sub(queued)))
+                .set("remaining_at_gateway_ns",Json::int(order.deadline_mono_ns.saturating_sub(mono.ticks_ns))));
         let reason = if mono.ticks_ns >= order.deadline_mono_ns {
             Some("DEADLINE_EXPIRED")
         } else if !rt.economic_restore_complete
@@ -165,7 +171,7 @@ pub(super) fn status(rt: &Runtime, id: &str) -> Result<Json> {
             .personal_gateway
             .0
             .values()
-            .any(|(_, pending, _)| pending.logical_order_id == a.logical_order_id);
+            .any(|(_, pending, _, _)| pending.logical_order_id == a.logical_order_id);
         let (s, d) = match o.state {
             OrderState::Installed if waiting => ("INSTALLED", "NOT_STARTED"),
             OrderState::Installed | OrderState::Unknown => ("UNKNOWN", "POSSIBLY_SENT"),

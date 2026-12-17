@@ -518,7 +518,7 @@ fn economic_core_with_open_limit(max_open_orders: usize) -> EconomicCore {
                 max_open_orders,
                 max_position_notional: Cash::ZERO,
                 max_account_position_notional: Cash::ZERO,
-                price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+                price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
             },
             capital: CapitalAuthorization::fixed(capital),
             client_namespace: "a02.candle".into(),

@@ -126,14 +126,14 @@ pub fn limits_to_json(limits: &RiskLimits) -> Json {
             "max_position_notional",
             cash_to_json(limits.max_position_notional),
         )
-        .set("price_band_bps", Json::int(limits.price_band_bps.raw()))
+        .set("price_band_bps", limits.price_band_bps.map_or(Json::Null, |b| Json::int(b.raw())))
 }
 
 fn limits_from_json(value: &Json) -> Result<RiskLimits> {
-    let price_band_raw = value.int_field("price_band_bps")?;
-    if !(0..=10_000).contains(&price_band_raw) {
-        return Err(EconError::InvalidJson("price band bps out of range".into()));
-    }
+    let price_band_bps = match value.get("price_band_bps") {
+        Some(Json::Null) => None,
+        _ => Some(Bps::new(value.int_field("price_band_bps")?)?),
+    };
     Ok(RiskLimits {
         max_order_notional: cash_from_json(value, "max_order_notional")?,
         min_order_notional: cash_from_json(value, "min_order_notional")?,
@@ -142,7 +142,7 @@ fn limits_from_json(value: &Json) -> Result<RiskLimits> {
         max_position_notional: cash_from_json(value, "max_position_notional")?,
         max_account_position_notional: value.get("max_account_position_notional")
             .map(|_| cash_from_json(value, "max_account_position_notional")).transpose()?.unwrap_or_default(),
-        price_band_bps: Bps(price_band_raw),
+        price_band_bps,
     })
 }
 

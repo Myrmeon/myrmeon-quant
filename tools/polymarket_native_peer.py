@@ -144,7 +144,8 @@ class Witness:
         sell = cfg["case"] == "roundtrip" and bool(self.orders)
         assert wire["tokenId"] == cfg["asset_id"] and wire["side"] == ("SELL" if sell else "BUY") and wire["maker"] == self.funder
         mixed=cfg.get("mixed_terms") and wire["tokenId"]=="768"
-        assert (wire["makerAmount"],wire["takerAmount"]) == (("20000000","12000000") if sell else ("4000000","8000000") if mixed else ("5000000","10000000"))
+        tiny=cfg.get("small_first") and not self.orders
+        assert (wire["makerAmount"],wire["takerAmount"]) == (("100000","10000000") if tiny else ("20000000","12000000") if sell else ("4000000","8000000") if mixed else ("5000000","10000000"))
         assert int(wire["metadata"], 16) and wire["signatureType"] == self.signature_type
         version, neg = cfg["version"], cfg["negative_risk"]
         route = next(r for r in ROUTES if r[0] == version and (version == "v2" or r[1] == neg))
@@ -175,7 +176,7 @@ class Witness:
         if "fixture_claims" in cfg:
             item.update(asset=token,condition=cfg["condition"],at_ns=int(self.block_time,16)*10**9)
         if tif=="GTC":
-            item.update(resting=True,shares=0,fee=0,principal=0)
+            item.update(resting=True,original_price="0.01" if tiny else "0.5",shares=0,fee=0,principal=0)
         if sell:
             item.update(sale=True,principal=12_000_000)
         with self.lock:
@@ -329,7 +330,11 @@ class Handler(BaseHTTPRequestHandler):
                 q=parse_qs(url.query)
                 token=q.get("token_id",[None])[0]
                 assert token is not None or q["asset_type"]==["COLLATERAL"]
-                self.send({"balance":str(w.units(token)),"allowances":{}})
+                allowances={}
+                if w.cfg.get("slow_allowance") and token is None:
+                    time.sleep(0.35)
+                    allowances={route[4]:"20000000" for route in ROUTES}
+                self.send({"balance":str(w.units(token)),"allowances":allowances})
                 return
             if url.path == "/balance-allowance":
                 assert parse_qs(url.query) == {"asset_type":["COLLATERAL"], "signature_type":[str(w.signature_type)]}
@@ -343,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
                           "asset_id": o.get("asset",w.cfg["asset_id"]), "side": "SELL" if o.get("sale") else "BUY", "order_type": w.cfg.get("tif", "FAK"), "status": "MATCHED",
                           "size_matched": str(o["shares"])}
                 if o.get("resting"):
-                    result.update(status="CANCELED" if o.get("canceled") else "LIVE",original_size="10",price="0.5",expiration="0")
+                    result.update(status="CANCELED" if o.get("canceled") else "LIVE",original_size="10",price=o.get("original_price","0.5"),expiration="0")
             elif url.path == "/data/trades":
                 query = parse_qs(url.query)
                 assert query["maker_address"][0].lower() == w.funder.lower() and query["market"][0] in w.cfg.get("fixture_claims",{"primary":w.cfg["condition"]}).values()

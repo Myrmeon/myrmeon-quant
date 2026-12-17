@@ -95,7 +95,7 @@ fn default_limits() -> RiskLimits {
         max_open_orders: 8,
         max_position_notional: Cash::ZERO,
         max_account_position_notional: Cash::ZERO,
-        price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+        price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
     }
 }
 

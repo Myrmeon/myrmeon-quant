@@ -1741,6 +1741,30 @@ impl EconomicCore {
         Ok(sequence)
     }
 
+    fn validate_maintenance_end(&self, payload: &Json) -> Result<()> {
+        if !self.stopped || self.paper_maintenance_breach.is_some()
+            || self.stop_reason() != Some(payload.str_field("reason")?)
+            || !payload.str_field("reason")?.starts_with("maintenance-upgrade-")
+            || self.stop_sequence() != Some(payload.uint_field("stop_sequence")?)
+            || self.auth_generation != payload.uint_field::<u64>("auth_generation")?
+        { return Err(EconError::Unsupported("MAINTENANCE_STOP_MISMATCH")); }
+        Ok(())
+    }
+
+    pub fn end_personal_maintenance(&mut self, logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
+        let payload = Json::object()
+            .set("reason",Json::str(self.stop_reason().unwrap_or("")))
+            .set("stop_sequence",Json::int(self.stop_sequence().unwrap_or(0) as i64))
+            .set("auth_generation",Json::int(self.auth_generation as i64));
+        self.validate_maintenance_end(&payload)?;
+        self.next_sequence();
+        let event = self.issue_event(DomainEventType::PersonalMaintenanceEnded, payload,
+            None, None, None, None, logical, mono);
+        self.emit(event);
+        self.clear_stop();
+        Ok(())
+    }
+
     pub fn clear_stop(&mut self) {
         if self.paper_maintenance_breach.is_some() { return; }
         self.stopped = false;
@@ -6173,6 +6197,11 @@ impl EconomicCore {
                 }
                 Ok(())
             },
+            DomainEventType::PersonalMaintenanceEnded => {
+                self.validate_maintenance_end(&event.payload)?;
+                self.clear_stop();
+                Ok(())
+            },
             DomainEventType::StopEffective => self.replay_stop(event),
             DomainEventType::RecoveryObserved => {
                 match event.payload.get("disposition").and_then(Json::as_str) {
@@ -7046,7 +7075,7 @@ mod tests {
                 max_open_orders: 8,
                 max_position_notional: Cash::ZERO,
                 max_account_position_notional: Cash::ZERO,
-                price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+                price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
             },
             capital: CapitalAuthorization::fixed(Cash::parse("10000").unwrap()),
             client_namespace: "acct.run".into(),

@@ -173,6 +173,8 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
     management=dict(read(out/'control.json'),scope=sup['scope'],mode=MODE)
     if retirement:
         management['principal']=config['principal']
+    if getattr(args,"personal",False):
+        management["principal"]="private-operator"
     save(out/'control.json',management)
     peer_class=retirement.peer if retirement else NativePeer
     peer=peer_class(product,keys,out,quote_commission=not fee_conflict,full_third=count==3)
@@ -188,7 +190,7 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
                 grant=svc['execution_authorizations'][0]
                 grant['single_execution']=dict(id='first',principal='private-operator')
                 grant['program_digest']=__import__('hashlib').sha256(json.dumps(req['program'],sort_keys=True,separators=(',',':')).encode()).hexdigest()
-            svc['execution_risk']['account_watch']=True
+            svc.setdefault('execution_risk',{})['account_watch']=True
             svc['allocations'][0]['amount']='2000'
             if terminal:
                 assert args.single_first
@@ -214,6 +216,10 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
                     svc['balances'].pop('ETH',None)
         if getattr(args,'personal',False):
             assert terminal and args.pool_fixture and not args.second_spot
+            if getattr(args,"resting",False):
+                peer.expected_tif="GTC"
+                svc['limits']['price_band_bps']=None
+                svc['limits']['max_position_notional']='0'
             svc.update(allocations=[dict(strategy='desk-tickets',asset='USDT',amount='2000')],execution_authorizations=[])
             svc['execution_risk']=dict(manual_operator="personal-order-v1",account_watch=True,refresh_ms=5000,valid_ms=20000)
             components.pop('reader')

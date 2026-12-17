@@ -79,13 +79,13 @@ type Values = Record<string, string>;
 const labels: Record<string, [string,string]> = {
   base:["基础资产","Base asset"], quote:["计价资产","Quote asset"], price:["限价","Limit price"],
   quantity:["数量","Quantity"],cost:["分配库存的总成本","Assigned cost basis"],
-  capital:["账户分配资金","Account allocation"], max_order:["本单上限","Ticket cap"],
+  capital:["本次预算","Ticket budget"], max_order:["本单上限","Ticket cap"],
   max_position_notional:["持仓金额上限","Position cap"], fee_upper_bps:["费率上限 (bps)","Fee cap (bps)"],
   initial_margin_bps:["初始保证金 (bps)","Initial margin (bps)"], maintenance_margin_bps:["维持保证金 (bps)","Maintenance margin (bps)"],
   expires_at:["授权截止（本地时间）","Expiry (local time)"], market:["市场元数据 JSON","Market metadata JSON"],
   asset_id:["结果代币 ID","Outcome token ID"], outcome:["结果方向","Outcome"], tick_size:["最小价格步长","Price tick"],
   min_order_notional:["本机最低金额","Local minimum"],max_open_orders:["活动单上限","Open order limit"],
-  max_in_flight_notional:["在途金额上限","In-flight cap"],price_band_bps:["价格带 (bps)","Price band (bps)"],
+  max_in_flight_notional:["在途金额上限","In-flight cap"],price_band_bps:["价格带（bps，留空默认关闭）","Price band (bps, off by default)"],
   total_pusd:["含费预算 (pUSD)","All-in budget (pUSD)"],
 };
 
@@ -303,7 +303,7 @@ export function ManualLive({ language }: { language: Language }) {
   const info=ticket?[
     [t("标的","Instrument"),asset],[t("方向","Side"),form.side==="BUY"?t("买入","Buy"):t("卖出","Sell")],
     [t("限价","Price"),form.tif==="MARKET"?t("市价","Market"):form.price],[budget?t("含费预算","Budget"):t("数量","Quantity"),budget?form.total_pusd:form.quantity],
-    [t("有效方式","Time in force"),form.tif],[t("资金上限","Capital"),form.capital]
+    [t("有效方式","Time in force"),form.tif],[t("本次预算","Ticket budget"),form.capital]
   ]:[
     [t("类型","Type"),rawOrder?t("单次订单","Single order"):strategy?kind:""],
     [t("标的","Instrument"),binding?.instrument??binding?.outcome??parsed?.outcome],

@@ -26,7 +26,7 @@
       "max_order_notional": "0",
       "max_in_flight_notional": "0",
       "max_open_orders": 0,
-      "price_band_bps": 500
+      "price_band_bps": null
     },
     "risk_contract_version": "risk/1",
     "order_deadline_ns": 5000000000,

@@ -6,6 +6,7 @@ pub(super) struct Queue {
     pending: VecDeque<String>,
     reasons: BTreeMap<String, String>,
     restored: bool,
+    maintenance: Option<(u64, Json)>,
     registration_seq: BTreeMap<InstrumentId, u64>,
 }
 
@@ -49,15 +50,89 @@ fn restore(rt: &mut Runtime) -> Result<()> {
     Ok(())
 }
 
+// Only an explicit operator request can reopen a personal-only owner. No old intent is dispatched.
+fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
+    let reply = |state: &str| Ok(Json::object().set("status",Json::str("OK"))
+        .set("request_id",Json::str(id)).set("state",Json::str(state)));
+    if rt.restore.epoch < 2 || req.int_field("epoch")? != rt.restore.epoch as i64
+        || req.str_field("risk_domain")? != rt.config.risk_domain.as_str()
+        || !rt.stopped || !matches!(rt.send_control,"PARENT_STOP"|"AWAITING_SEND_GRANT")
+        || rt.restore.durable_digest.is_none() || rt.restore.diagnostics.is_none()
+    { return reply("RECOVERY_SCOPE_BLOCKED"); }
+    if rt.gateway_disconnected || rt.backpressure || rt.historical_read_pending
+        || journal_admission_blocked(rt) || rt.journal.durable_prefix()!=rt.core().seq()
+        || !rt.protection.restart_matched(rt)
+    { return reply("WAITING_FOR_ACCOUNT_AND_JOURNAL"); }
+    if !rt.economic_restore_complete {
+        // Absent offline exports cannot hide any executions if every admitted order
+        // is proven unwritten, the account matched, and no responsibility remains.
+        let cfg=rt.config.recovery.as_ref().ok_or_else(denied)?;
+        if rt.restore.reason!="VENUE_TAPE_NOT_CONFIGURED"
+            || rt.restore.durable_prefix!=rt.core().seq()
+            || cfg.get("account_witness_sha256").is_some()
+            || !["venue_tape","account_witness"].iter().all(|k|cfg.str_field(k)
+                .is_ok_and(|p|matches!(Path::new(p).try_exists(),Ok(false))))
+            || rt.core().orders().any(|(_,o)|o.state!=myrmeon_core::oms::OrderState::ProvenNotSent)
+            || rt.core().pending_installations()!=0 || rt.core().pending_fill_count()!=0
+            || rt.core().has_unresolved_settlement()
+        { return reply("VENUE_RECONCILIATION_REQUIRED"); }
+        let view=responsibility::view(rt,None,None);
+        if view.int_field("position_count")?!=0 || view.int_field("order_count")?!=0
+            || !view.get("reserved").and_then(Json::as_array).is_some_and(|v|v.is_empty())
+        {return reply("OPEN_RESPONSIBILITIES");}
+        rt.core_mut().set_stream_epoch(req.uint_field("epoch")?);
+        rt.restore.reconciled_in_memory=true;
+        rt.restore.restore_complete=true;
+        rt.restore.reason="VERIFIED_UNSENT_ACCOUNT_MATCHED".into();
+        rt.economic_restore_complete=true;
+    }
+    if rt.send_control=="PARENT_STOP" {
+        let record=jsonutil::load(&rt.config.stop_file)?;
+        if let Some((seq,original))=&rt.personal.maintenance {
+            if *seq!=rt.core().seq() || original!=&record || rt.core().is_stopped() {
+                return reply("STOP_CHANGED");
+            }
+            let archive=rt.config.stop_file.with_extension(format!("maintenance-{seq}.json"));
+            if archive.try_exists().unwrap_or(true) {return reply("STOP_CHANGED");}
+            std::fs::rename(&rt.config.stop_file,archive).map_err(|_|denied())?;
+            rt.personal.maintenance=None;
+        } else {
+            if record.str_field("schema")?!="myrmeon-stop-revoke/1"
+                || record.str_field("risk_domain")?!=rt.config.risk_domain.as_str()
+                || record.int_field("auth_generation")?!=rt.core().auth_generation() as i64
+                || record.int_field("economic_stop_sequence")?!=rt.core().seq() as i64
+                || Some(record.str_field("reason")?)!=rt.core().stop_reason()
+                || !record.str_field("reason")?.starts_with("maintenance-upgrade-")
+            {return reply("STOP_REMAINS_ACTIVE");}
+            let mono=rt.authority.now();
+            let logical=rt.visible_time(&mono,None);
+            rt.core_mut().end_personal_maintenance(&logical,&mono)?;
+            rt.personal.maintenance=Some((rt.core().seq(),record));
+            flush_core_events(rt);
+            return reply("WAITING_FOR_ACCOUNT_AND_JOURNAL");
+        }
+    }
+    if rt.config.stop_file.try_exists().unwrap_or(true) || rt.core().is_stopped()
+        || !rt.personal.pending.is_empty() || !rt.core().personal_waiting().is_empty()
+    {return reply("STOP_REMAINS_ACTIVE");}
+    rt.gateway.resume();
+    rt.stopped=false;
+    rt.send_control="AUTHORIZED";
+    capital::refresh_risk_fence(rt);
+    write_status(rt);
+    reply("READY")
+}
+
 pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
     if !rt.config.personal_order_owner()
         || msg.str_field("principal")? != "private-operator"
-        || !rt.economic_restore_complete
     {
         return Err(denied());
     }
     let req = msg.get("request").ok_or_else(denied)?;
     let id = req.str_field("request_id")?;
+    if req.str_field("operation")?=="RESUME_ACCOUNT" {return resume(rt,req,id);}
+    if !rt.economic_restore_complete {return Err(denied());}
     restore(rt)?;
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
@@ -186,6 +261,17 @@ fn step(
         .core_mut()
         .admit_personal_request(id, &book, 1, price, &books, logical, mono)?
     {
+        if let Some(cut) = books.get(&symbol) {
+            rt.diagnostics.append(rt.config.status_file.with_extension("personal-timing.jsonl"),
+                &Json::object().set("stage",Json::str("admission"))
+                    .set("logical_order_id",Json::str(order.logical_order_id.hex()))
+                    .set("book_available_at_ns",Json::int(cut.cut_ref.available_at_ns))
+                    .set("book_original_deadline_ns",Json::int(cut.cut_ref.original_deadline_ns))
+                    .set("order_created_ns",Json::int(logical.ticks_ns))
+                    .set("admitted_mono_ns",Json::int(mono.ticks_ns))
+                    .set("order_deadline_mono_ns",Json::int(order.deadline_mono_ns))
+                    .set("remaining_at_admission_ns",Json::int(order.deadline_mono_ns.saturating_sub(mono.ticks_ns))));
+        }
         if let Err(e) = personal_gateway::enqueue(rt, id, order, ticket) {
             rt.gateway_disconnected = true;
             return Err(e);

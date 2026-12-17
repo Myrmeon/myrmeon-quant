@@ -22,6 +22,25 @@ the result is unknown. Opening a new draft does not cancel an existing order.
 
 ### Personal requests and recovery
 
+In Live trading, select **My contracts → View submissions → Restore account**
+on the original personal account. The private operator action reconnects the
+existing service or starts its registered supervisor. It checks the Journal
+and the exchange account before enabling new personal requests. It never
+resubmits a ticket. Verify prior orders in Activity before submitting again.
+
+If offline venue exports are absent, this recovery path requires a verified
+Journal, a fresh matching account check, no outstanding responsibilities
+and only proven-unwritten orders (or no orders). Missing evidence for a
+sent order still blocks recovery. A maintenance stop must match its durable
+record. Its release is journaled before sending can resume. User emergency
+stops and other protection stops remain effective. Earlier binaries cannot
+replay PERSONAL_MAINTENANCE_ENDED. Keep a compatible reader and never
+replace a newer Journal with a backup.
+
+中文操作路径为「实盘交易 → 我的合同 → 查看已提交合同 → 个人交易账户 → 恢复账户」。
+恢复不会重发历史订单。先查交易记录，再确认新订单。紧急停止不会自动解除。
+
+
 For a new personal account, review the account policy and allocation first.
 Account activation sends no order. Review the order separately and confirm
 the instrument, units, price protection and expiry. The service records a
@@ -188,8 +207,15 @@ existing ticket book.
 
 Optional `limits.ticket_settings` on the first confirmation sets
 `min_order_notional`, `max_in_flight_notional` (decimal strings),
-`max_open_orders` and `price_band_bps` (integers). Defaults are one unit
-of quote currency, one order cap in flight, one open order and 500 bps.
+`max_open_orders` and `price_band_bps` (integers). The optional price band defaults to off (JSON null). An explicit numeric
+zero allows no deviation. Personal accounts use the available balance and
+reservations independently of the ticket budget. The initial open order count
+defaults to one. A reviewed account records each policy field as EXPLICIT,
+DEFAULT, or UNKNOWN. On upgrade, the desktop checks the original review and
+durable journal. Only a stopped, economically unused account is eligible for
+automatic preparation of a replacement. Confirm the account migration separately
+before submitting a ticket. Unknown and explicit settings are retained.
+Existing economic history stays with the original owner.
 These are local limits. Venue filters still apply. Subsequent orders inherit
 the reviewed limits. A stale approval cannot silently change them.
 

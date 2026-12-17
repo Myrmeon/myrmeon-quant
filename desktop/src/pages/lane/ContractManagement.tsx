@@ -141,15 +141,15 @@ export function ContractManagement({ language, submitted, draft }: { language: L
           setPending(undefined); clearGroupView(); setError("");
           setGroup(e.target.checked ? [...group, r.id] : group.filter(id => id !== r.id));
         }} />}
-      <button disabled={busy} onClick={() => refresh(r.id)}>{r.strategy} · {r.id.slice(0,10)} · {new Date(r.submitted*1000).toLocaleString()}</button>{" "}
+      <button disabled={busy} onClick={() => refresh(r.id)}>{r.strategy==="personal-account" ? t("个人交易账户","Personal account") : r.strategy} · {r.id.slice(0,10)} · {new Date(r.submitted*1000).toLocaleString()}</button>{" "}
       <small>{t("初始回执", "Initial receipt")} {r.receipt}</small>
-      {error && selected===r.id && <button disabled={busy} onClick={async()=>{
+      {(r.strategy==="personal-account" || (error && selected===r.id)) && <button disabled={busy} onClick={async()=>{
         setBusy(true); setError(""); setState(undefined); setPending(undefined);
         try {
           const row=await operatorContract({id:r.id,operation:"RESUME_OWNER"});
           if(row.id===r.id)setState(row);
         } catch(e){setError(String(e));} finally{setBusy(false);}
-      }}>{t("重新连接并恢复原服务","Reconnect and restore service")}</button>}
+      }}>{r.strategy==="personal-account" ? t("恢复账户","Restore account") : t("重新连接并恢复原服务","Reconnect and restore service")}</button>}
     </div>)}
     {receipts && receipts.length > 1 && <p>
       <button disabled={busy || group.length < 2} onClick={() => inspectGroup(false)}>

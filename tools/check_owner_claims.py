@@ -23,6 +23,11 @@ def exercise(root,bins,reviewed_worker=None):
     assert control('credentials','status')['accounts']==[]
     control('credentials','apply',data=dict(action='put',command_id=uuid.uuid4().hex,account_id=account,expected_revision=0,
         venue='polymarket',product=product,environment=MODE,account_scope=signer,signature_type='EOA',credentials=keys))
+    small='--small-first' in sys.argv
+    slow='--slow-allowance' in sys.argv
+    if slow:
+        assert small
+        env.update(MYRMEON_LOOPBACK_VERIFY_ALLOWANCE='1',MYRMEON_LOOPBACK_DEMAND_TLS='1')
     personal='--personal' in sys.argv
     empty=personal or '--empty-owner' in sys.argv
     resting=personal or '--resting' in sys.argv
@@ -34,7 +39,7 @@ def exercise(root,bins,reviewed_worker=None):
     markets=[dict(id=str(n),conditionId='0x'+format(n,'064x'),version='v2',negRisk=False,outcomes='["Yes","No"]',
         positionIds=[str(n),str(n+1)]) for n in (512,768)]
     assets={'512':markets[0]['conditionId'],'513':markets[0]['conditionId'],'768':markets[1]['conditionId']}
-    save(out/'peer.json',dict(version='v2',negative_risk=False,asset_id='512',fixture_claims=assets,hold_watch='--delay-watch' in sys.argv,slow_success='--slow-success' in sys.argv,mixed_terms='--mixed' in sys.argv,condition=assets['512'],
+    save(out/'peer.json',dict(version='v2',negative_risk=False,asset_id='512',fixture_claims=assets,small_first=small,slow_allowance=slow,hold_watch='--delay-watch' in sys.argv,slow_success='--slow-success' in sys.argv,mixed_terms='--mixed' in sys.argv,condition=assets['512'],
         managed_credentials=True,case='full' if resting or dynamic else 'roundtrip' if terminal else 'full',**({'tif':'GTC'} if resting else {})))
     (out/'allow-finality').touch()
     peer=subprocess.Popen([sys.executable,Path(__file__).with_name('polymarket_native_peer.py'),out],stdin=subprocess.PIPE,env=env)
@@ -137,6 +142,9 @@ def exercise(root,bins,reviewed_worker=None):
             reader=dict(read(out/'reader.json'),**scope,polymarket_market=market,authorized_scope=binding['authorized_scope'],
                 dataset=str(feed),wire_protocol='polymarket',publish_depth=1,interval_ms=200,raw_dir=str(out/(name+'-raw')),
                 report_path=str(out/(name+'-report.json')),ready_file=str(out/(name+'-ready.json')))
+            if slow:
+                reader["market_policy"]=dict(cut_deadline_ns=150000000)
+                reader.pop("cut_deadline_ns",None)
             save(out/(name+'.json'),reader)
             components[name]=dict(config=str(out/(name+'.json')),program=str(binary('reader')),log=str(out/(name+'.log')))
         if empty:
@@ -148,6 +156,11 @@ def exercise(root,bins,reviewed_worker=None):
                 svc.update(capital_management=False,allocations=[dict(strategy="desk-tickets",amount="18",asset="pUSD")])
                 svc["execution_risk"]["manual_operator"]="personal-order-v1"
                 svc["limits"].update(max_order_notional="18",max_in_flight_notional="18")
+                if small:
+                    svc['limits'].update(min_order_notional="0",max_order_notional="0.11",max_in_flight_notional="0.11")
+                    svc['capital']['cap']=svc['allocations'][0]['amount']="0.11"
+                    cli['personal_wallet'](svc)
+                    assert svc['allocations'][0]['amount']=="20"
         elif dynamic:
             # Keep only the first outcome in the actual boot configuration.
             # Supply each subsequent book only once its registration is durable.
@@ -218,9 +231,9 @@ def exercise(root,bins,reviewed_worker=None):
                         return r
                     def review(key,qty='10',duration=30):
                         terms=dict(schema='myrmeon-order-request/1',request_id=key,account_scope=account,book='personal',origin='PERSONAL',
-                            policy_version=1,authorization_generation=1,deadline_ns=str(time.time_ns()+duration*10**9),wait_policy='UNTIL_DEADLINE',
+                            policy_version=1,authorization_generation=1,deadline_ns=str(time.time_ns()+int(duration*10**9)),wait_policy='UNTIL_DEADLINE',
                             order=dict(venue='polymarket',product=product,instrument=instrument,side='BUY',order_type='GTC',
-                            quantity_kind='SHARES',quantity=qty,price='0.5',fee_upper_bps=1000,max_order='18',market_spec=venue['claims'][0]))
+                            quantity_kind='SHARES',quantity=qty,price='0.01' if small and key=='normal' else '0.5',fee_upper_bps=1000,max_order='0.11' if small and key=='normal' else '18',market_spec=venue['claims'][0]))
                         return dict(terms=terms,review_sha256=op('PREVIEW',key,terms=terms)['review_sha256'])
                     op('SUBMIT','withdraw',**review('withdraw'))
                     assert not until('withdraw','WAITING')['funds_reserved']
@@ -228,10 +241,50 @@ def exercise(root,bins,reviewed_worker=None):
                     until('withdraw','WITHDRAWN')
                     op('SUBMIT','expiry',**review('expiry',duration=1))
                     until('expiry','EXPIRED')
+                    maintenance="--maintenance" in sys.argv or "--emergency" in sys.argv
+                    if maintenance:
+                        (out/"watch-release").touch()
+                        wait_for(observed,lambda w:w and w["trusted"],seconds=20)
+                        if slow:
+                            write_feed()
+                            feed=subprocess.Popen([binary("reader"),"--config",out/"reader.json"],env=env)
+                            readers.append(feed)
+                            time.sleep(1)
+                            op("SUBMIT","unwritten",**review("unwritten",duration=.24))
+                            assert until("unwritten","PROVEN_NOT_SENT","REJECTED","EXPIRED")["state"]=="PROVEN_NOT_SENT"
+                            assert not posts()
+                            feed.terminate()
+                            feed.wait(5)
+                        ack=control('--config',str(out/'control.json'),'--action','stop','--command-id',uuid.uuid4().hex,
+                            '--reason','user-emergency' if '--emergency' in sys.argv else 'maintenance-upgrade-test')
+                        assert ack["durable_ack"]
+                        stop_test_supervisor(proc)
+                        with (out/"supervisor.log").open("ab") as log:
+                            proc=subprocess.Popen([binary("supervisor"),"--config",out/"supervisor.json"],env=env,cwd=out,stdout=log,stderr=log)
+                        wait_for(lambda:read(out/"service-ready.json") if (out/"service-ready.json").exists() else {},
+                            lambda r:r.get("restore_epoch")==2,seconds=30)
+                        def resume():
+                            r=op("RESUME_ACCOUNT","restore",epoch=2,risk_domain=svc["domain"]["risk_domain"])
+                            print("resume",r,flush=True)
+                            return r
+                        if slow:
+                            with patch.dict(os.environ,env),patch.dict(cli["native"].__globals__,binary=lambda n:bins/(n+EXE)):
+                                cli["resume_personal_account"](out)
+                            result={"state":control("--config",str(out/"control.json"),"--action","status")["send_control"]}
+                            assert result["state"]=="AUTHORIZED"
+
+                        else:
+                            result=wait_for(resume,lambda r:r.get("state")!="WAITING_FOR_ACCOUNT_AND_JOURNAL",seconds=20)
+                        assert not posts()
+                        if "--emergency" in sys.argv:
+                            assert result["state"]=="STOP_REMAINS_ACTIVE"
+                            print("PASS emergency stop retained")
+                            return
+                        if not slow: assert result["state"]=="READY",result
                     pin=review('normal')
                     assert not posts()
                     for _ in range(2):op('SUBMIT','normal',**pin)
-                    assert not until('normal','WAITING')['funds_reserved'] and not posts()
+                    if not maintenance: assert not until('normal','WAITING')['funds_reserved'] and not posts()
                     (out/'watch-release').touch()
                     wait_for(observed,lambda w:w and w["trusted"],seconds=20)
                     write_feed()
@@ -252,6 +305,30 @@ def exercise(root,bins,reviewed_worker=None):
                     assert not final['funds_reserved'] and len(posts())==1
                     assert [j["cancel"] for j in map(json.loads,(out/'peer.jsonl').read_text().splitlines()) if "cancel" in j]==[posts()[0]["id"]]
                     print('PASS delayed sync, duplicate, withdrawal, expiry, risk, cancellation',flush=True)
+                    if small:
+                        large=review('larger')
+                        op('SUBMIT','larger',**large)
+                        live=wait_for(lambda:op('STATUS','larger'),lambda x:'CANCEL' in x.get('actions',[]) or x.get('state')=='REJECTED',seconds=12)
+                        assert live['funds_reserved'] and len(posts())==2,live
+                        row=live['orders'][0]
+                        op('CANCEL','larger',order=row['id'],order_revision=row['revision'])
+                        second=until('larger','CANCELED','CANCELLED')
+                        assert not second['funds_reserved']
+                        if slow:
+                            timing=[json.loads(x) for x in (out/"service-status.personal-timing.jsonl").read_text().splitlines()]
+                            sent=[json.loads(x) for x in (out/"service-status.latency.jsonl").read_text().splitlines()]
+                            print("details",timing,sent,flush=True)
+                            if maintenance:
+                                assert len(sent)==3 and sent[0]["first_write_mono_ns"] is None
+                                sent=sent[1:]
+                            assert len(sent)==2
+                            assert any(x["connection_path"]=="STANDBY" for x in sent),sent
+                            for item in sent:
+                                a=next(x for x in timing if x["logical_order_id"]==item["logical_order_id"] and x["stage"]=="admission")
+                                assert a["book_original_deadline_ns"]-a["order_created_ns"]<=150000000
+                                assert item["allowance_ns"]>=350000000 and item["first_write_mono_ns"]<item["deadline_mono_ns"]
+                                print("TIMING",item["connection_path"],item["allowance_ns"],item["connection_acquire_ns"],flush=True)
+                        print("PASS first 0.10 then 5.00",flush=True)
                     # Include CLI startup, JSON I/O and authenticated control RPC on both paths.
                     samples={"account_status":[],"order_status":[]}
                     for i in range(32):
@@ -281,14 +358,16 @@ def exercise(root,bins,reviewed_worker=None):
                         assert proc.poll() is None
                         path=out/"service-ready.json"
                         return read(path) if path.exists() else {}
-                    ready=wait_for(restored,lambda r:r.get("restore_epoch")==2 and r.get("reconciled_in_memory"),seconds=30)
+                    ready=wait_for(restored,lambda r:r.get("restore_epoch")== (3 if maintenance else 2) and r.get("reconciled_in_memory"),seconds=30)
                     assert ready["stopped"]
                     recovered=until("normal",final["state"])
                     assert recovered["order_id"]==final["order_id"] and not recovered["funds_reserved"]
                     assert recovered["journal_sequence"]>=final["journal_sequence"]
                     op("SUBMIT","normal",**pin)
                     assert until("normal",final["state"])["order_id"]==final["order_id"]
-                    assert len(posts())==1
+                    if small:
+                        assert until('larger',second['state'])['order_id']==second['order_id']
+                    assert len(posts())==(2 if small else 1)
                     print("PASS killed owner, recovery, original id, no resend")
                     return
                 match=wait_for(observed,lambda w:w and w["trusted"] and w["state"]=="MATCHED",seconds=22)

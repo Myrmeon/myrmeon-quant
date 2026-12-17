@@ -671,7 +671,7 @@ impl ServiceConfig {
                     .map(|v| Cash::parse(&v))
                     .transpose()?
                     .unwrap_or(Cash::ZERO),
-                price_band_bps: Bps::new(jsonutil::int(limits, "price_band_bps")?)?,
+                price_band_bps: match limits.get("price_band_bps") { Some(Json::Null) => None, _ => Some(Bps::new(jsonutil::int(limits, "price_band_bps")?)?) },
             },
             capital: myrmeon_core::state::capital_from_json(capital)?,
             capital_management,
@@ -10969,7 +10969,7 @@ mod i05_merge_tests {
                 max_open_orders: 64,
                 max_position_notional: Cash::ZERO,
                 max_account_position_notional: Cash::ZERO,
-                price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+                price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
             },
             capital: CapitalAuthorization::fixed(Cash::parse("100000").unwrap()),
             client_namespace: format!("{risk_domain}.run"),

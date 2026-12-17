@@ -298,7 +298,7 @@ impl Account {
             min_order_notional: minimum,
             max_in_flight_notional: amount,
             max_open_orders: 16,
-            price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+            price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
             max_position_notional: limit("max_position_notional")?,
             max_account_position_notional: limit("max_account_position_notional")?,
             risk_contract_version: myrmeon_core::core::POSITION_RISK_VERSION.into(),

@@ -771,8 +771,23 @@ impl EconomicCore {
             self.reject_personal(&rec, code, code, logical, mono);
             return Ok(None);
         }
-        // A slow durable ACK cannot extend the lifetime of the reviewed book.
-        let expires = books.get(&instrument).map_or(rec.deadline, |book| {
+        // Only resting, explicitly priced personal requests can outlive their
+        // admission quote. A policy requiring a price still pins that quote.
+        let limits = &self.config.limits;
+        let resting = match o.str_field("order_type")? {
+            "GTC" => true,
+            "LIMIT" => o.config_str("time_in_force")? == Some("GTC"),
+            _ => false,
+        };
+        // Only spot buy exposure marks settled inventory at the current quote.
+        // Prediction limits use FIFO cost; priced perpetuals use their limit.
+        let needs_mark = self.config.descriptor.product == Product::Spot
+            && o.str_field("side")? == "BUY"
+            && (limits.max_position_notional.is_positive()
+                || limits.max_account_position_notional.is_positive());
+        let independent = resting && o.config_str("price")?.is_some()
+            && limits.price_band_bps.is_none() && !needs_mark;
+        let expires = books.get(&instrument).filter(|_| !independent).map_or(rec.deadline, |book| {
             rec.deadline.min(book.cut_ref.original_deadline_ns)
         });
         let remaining = expires.saturating_sub(logical.ticks_ns).min(self.config.order_deadline_ns);

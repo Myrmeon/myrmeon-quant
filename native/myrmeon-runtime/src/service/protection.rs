@@ -501,7 +501,7 @@ impl Protection {
             .set("max_open_orders", Json::int(limits.max_open_orders as i64))
             .set("max_position_notional", Json::str(limits.max_position_notional.to_canonical()))
             .set("max_account_position_notional", Json::str(limits.max_account_position_notional.to_canonical()))
-            .set("price_band_bps", Json::int(limits.price_band_bps.0));
+            .set("price_band_bps", limits.price_band_bps.map_or(Json::Null, |b| Json::int(b.0)));
         let account = Json::object()
             .set("account", Json::str(&rt.config.account))
             .set("risk_domain", Json::str(&rt.config.risk_domain))

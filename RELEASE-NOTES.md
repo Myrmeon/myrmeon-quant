@@ -1,5 +1,12 @@
 # Myrmeon 2.3.0 for Windows x64
 
+## Build 28
+
+- Added a visible Restore account action for personal accounts. Maintenance recovery checks the original ledger, private operator binding and current account evidence. Emergency stops stay active.
+- Separated personal account defaults from order amounts and retained explicitly configured risk limits. Eligible manually priced resting limits no longer inherit a signal deadline. Market-dependent checks still apply.
+- Added personal order timing diagnostics and overlapped connection setup with allowance checks. Validation used local fixtures. See [recovery and compatibility](docs/manual-live.md#personal-requests-and-recovery).
+
+
 - Personal order tickets can wait for the first account check. Expired requests require a new confirmation. The desktop distinguishes account checks from order decisions and shows specific protection reasons when recorded.
 - If a writer fails before it can establish how many bytes reached the venue, the service preserves the pending liability for reconciliation.
 - New personal accounts submit reviewed requests directly to the native order service without a strategy Worker. Repeated confirmations use the original request ID. Existing owners keep their original Journal and approval scope. Validation used local exchange fixtures only.

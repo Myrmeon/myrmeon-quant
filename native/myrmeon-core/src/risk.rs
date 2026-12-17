@@ -66,7 +66,7 @@ pub struct RiskLimits {
     pub max_open_orders: usize,
     pub max_position_notional: Cash,
     pub max_account_position_notional: Cash,
-    pub price_band_bps: Bps,
+    pub price_band_bps: Option<Bps>,
 }
 
 impl Default for RiskLimits {
@@ -78,7 +78,7 @@ impl Default for RiskLimits {
             max_open_orders: 1024,
             max_position_notional: Cash::ZERO,
             max_account_position_notional: Cash::ZERO,
-            price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+            price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
         }
     }
 }
@@ -160,7 +160,7 @@ impl RiskLimits {
     }
 
     pub(crate) fn check_price_band(&self, price: Price, reference_price: Option<Price>) -> Result<()> {
-        if let Some(reference) = reference_price {
+        if let (Some(reference), Some(bps)) = (reference_price, self.price_band_bps) {
             if reference.is_positive() {
                 let delta = if price > reference {
                     price.checked_sub(reference)?
@@ -168,7 +168,7 @@ impl RiskLimits {
                     reference.checked_sub(price)?
                 };
                 let delta_cash = Cash::from(delta);
-                let band = Cash::from(reference).fee_ceil(self.price_band_bps)?;
+                let band = Cash::from(reference).fee_ceil(bps)?;
                 if delta_cash > band {
                     return Err(EconError::LimitExceeded {
                         rule: "price_band",
@@ -312,6 +312,19 @@ mod tests {
     }
 
     #[test]
+    fn optional_band_distinguishes_explicit_zero() {
+        let mut l=RiskLimits::default();
+        let price=Price::parse("0.42").unwrap();
+        let reference=Some(Price::parse("0.10").unwrap());
+        for band in [0,500,10000] {
+            l.price_band_bps=Some(Bps(band));
+            assert!(l.check_price_band(price,reference).is_err());
+        }
+        l.price_band_bps=None;
+        assert!(l.check_price_band(price,reference).is_ok());
+    }
+
+    #[test]
     fn limits_reject_out_of_band_and_oversized_orders() {
         let limits = RiskLimits {
             max_order_notional: Cash::parse("1000").unwrap(),
@@ -320,7 +333,7 @@ mod tests {
             max_open_orders: 2,
             max_position_notional: Cash::ZERO,
             max_account_position_notional: Cash::ZERO,
-            price_band_bps: Bps(100),
+            price_band_bps: Some(Bps(100)),
         };
         let price = Price::parse("100").unwrap();
         let qty = Qty::parse("1").unwrap();

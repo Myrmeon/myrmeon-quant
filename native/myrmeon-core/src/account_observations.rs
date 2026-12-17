@@ -359,7 +359,7 @@ impl EconomicCore {
             PersonalMarketRegistered | IntervalPairRegistered | RiskProtectionChanged | DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
             RecoveryObserved => event.payload.str_field("disposition") != Ok("USD_M_FUNDING_WINDOW"),
             OrderInstalled | ReservationReleased | TransportInstalled | OrderSent | OrderAcknowledged
-            | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective
+            | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective | PersonalMaintenanceEnded
             | CapitalManagementInstalled => true,
         };
         if let Some(records)=self.risk_records.as_mut(){

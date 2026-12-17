@@ -150,7 +150,7 @@ class NativePeer:
             assert "newClientOrderId" not in params
             return 503, {"code": -1007, "msg": "Timeout: execution status unknown"}
         assert method == "POST" and path == prefix + "/order"
-        assert params["type"] == "LIMIT" and params["timeInForce"] == "IOC"
+        assert params["type"] == "LIMIT" and params["timeInForce"] == getattr(self,"expected_tif","IOC")
         assert params["side"] in ("BUY", "SELL")
         assert Decimal(params["quantity"]) > 0 and Decimal(params["price"]) > 0
         client = params["newClientOrderId"]
@@ -173,7 +173,7 @@ class NativePeer:
         executed = self.executed_quantity(ordinal, qty)
         row = dict(symbol=params["symbol"], clientOrderId=client, orderId=order_id, origQty=params["quantity"],
                    executedQty=format(executed, "f"), price=params["price"], side=params["side"], type="LIMIT",
-                   timeInForce="IOC", status="FILLED" if executed == qty else "EXPIRED")
+                   timeInForce=params["timeInForce"], status="FILLED" if executed == qty else "EXPIRED")
         fee_asset = "BTC" if self.product == "SPOT" and not self.quote_commission else "USDT"
         fee = "0.00000001"
         trade = dict(orderId=order_id, id=ordinal * 11, time=ns, symbol=params["symbol"], qty=row["executedQty"],

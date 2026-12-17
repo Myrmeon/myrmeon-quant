@@ -207,6 +207,7 @@ fn public_positions(wallet: Wallet, get: impl Fn(&str) -> io::Result<Json>) -> J
 }
 
 impl Clob {
+    pub(super) fn overlap_order_handshake(&self) { self.http.overlap_order_handshake(); }
     fn connect(&self, path: &str) -> io::Result<Session> {
         let session = if path.starts_with("/auth/") { self.http.connect()? } else { self.http.connect_read()? };
         if let Some(observation) = &self.read_connected {

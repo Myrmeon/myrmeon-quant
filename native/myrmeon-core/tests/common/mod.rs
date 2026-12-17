@@ -60,7 +60,7 @@ pub fn config(product: Product, instrument: &str) -> EconomicCoreConfig {
             max_open_orders: 16,
             max_position_notional: Cash::ZERO,
             max_account_position_notional: Cash::ZERO,
-            price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+            price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
         },
         capital: CapitalAuthorization::fixed(Cash::parse("100000").unwrap()),
         client_namespace: "acct.run".into(),

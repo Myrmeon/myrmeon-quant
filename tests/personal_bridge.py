@@ -18,6 +18,8 @@ def native(name,*a,**kw):
     if a[:2]==('credentials','authorize-live'):
         svc=c.document(Path(kw["request"]["service_config"]))
         assert svc["execution_authorizations"]==[] and not svc["capital_management"]
+        assert svc["limits"]["price_band_bps"] is None
+        assert svc["account_policy"]["sources"]["price_band_bps"]=="DEFAULT"
         assert svc["execution_risk"]["manual_operator"]=="personal-order-v1"
         lane=Path(svc["ready_file"]).parent
         assert "worker" not in c.document(lane/"supervisor.json")["components"]
@@ -136,3 +138,18 @@ with tempfile.TemporaryDirectory() as tmp:
             assert c.personal_connect(SimpleNamespace(start=True),lane.parent.parent.parent,lane,{},registered,1)=="original"
         assert old.call_count==2
     print('PASS preserve existing legacy owner with and without registered path')
+
+from copy import deepcopy
+for product in ("SPOT","PERP","PREDICTION_CLAIM"):
+    old=dict(domain=dict(product=product),capital=dict(cap="77"),limits=dict(
+        price_band_bps=350,max_order_notional="29",max_in_flight_notional="41",max_open_orders=12),
+        execution_risk=dict(manual_operator="personal-order-v1"))
+    for initial,expected,source in [(None,350,"UNKNOWN"),({},None,"DEFAULT"),
+                                     (dict(ticket_settings=dict(price_band_bps=350)),350,"EXPLICIT")]:
+        new=deepcopy(old)
+        new.update(allocations=[dict(strategy="desk-tickets",asset="quote")],balances=dict(quote="120"))
+        c.personal_wallet(new,old,original=initial)
+        assert new["limits"]==dict(old["limits"],price_band_bps=expected)
+        assert new["account_policy"]["sources"]["price_band_bps"]==source
+        assert new["capital"]["cap"]=="77" and new["allocations"][0]["amount"]=="77"
+print("PASS three products, explicit/default/unknown, independent amount caps")

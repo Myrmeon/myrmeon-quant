@@ -165,14 +165,19 @@ fn options(target: Target) -> Options {
 /// One unused TLS connection per execution client. No order, signature,
 /// account, credential or application data enters the handshake worker.
 pub(crate) struct Standby {
+    eager: bool,
     refill: std::sync::mpsc::SyncSender<()>,
     ready: Arc<std::sync::Mutex<Option<Session>>>,
 }
 impl Standby {
     fn start(http: &Http) -> Option<Self> {
-        if !options(http.target).warm {
-            return None;
-        }
+        let eager = options(http.target).warm;
+        let demand = match http.target {
+            Target::Production(ProductionVenue::Polymarket) => std::env::var_os("MYRMEON_EXEC_TLS_PRECONNECT").is_none(),
+            Target::Controlled(addr) if addr.ip().is_loopback() => std::env::var("MYRMEON_LOOPBACK_DEMAND_TLS").as_deref()==Ok("1"),
+            _ => false,
+        };
+        if !eager && !demand { return None; }
         let (refill, rx) = std::sync::mpsc::sync_channel(1);
         let ready = Arc::new(std::sync::Mutex::new(None));
         let slot = ready.clone();
@@ -185,8 +190,8 @@ impl Standby {
                 }
             }
         }).ok()?;
-        let _ = refill.try_send(());
-        Some(Self { refill, ready })
+        if eager { let _ = refill.try_send(()); }
+        Some(Self { eager, refill, ready })
     }
     fn take(&self, timeout: Duration) -> Option<Session> {
         let session = self.ready.lock().ok()?.take();
@@ -195,7 +200,7 @@ impl Standby {
             Some(s) => Some(s.checkout(timeout)?),
             None => None,
         };
-        let _ = self.refill.try_send(());
+        if self.eager { let _ = self.refill.try_send(()); }
         candidate
     }
 }
@@ -260,14 +265,23 @@ pub(crate) struct Session {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Preparation {
     pub path: &'static str,
+    pub allowance_ns: Option<i64>,
+    pub identity_ns: Option<i64>,
     pub connect_ns: i64,
     pub signing_ns: i64,
     pub encode_ns: i64,
 }
 thread_local! {
     static CURRENT: std::cell::Cell<(Preparation, Option<Instant>)> = const {
-        std::cell::Cell::new((Preparation { path: "", connect_ns: 0, signing_ns: 0, encode_ns: 0 }, None))
+        std::cell::Cell::new((Preparation { path: "", allowance_ns: None, identity_ns: None, connect_ns: 0, signing_ns: 0, encode_ns: 0 }, None))
     };
+}
+pub(crate) fn record_preflight(start: Instant, identity: bool) {
+    CURRENT.with(|slot| {
+        let (mut prep, when)=slot.get();
+        if identity { prep.identity_ns=Some(elapsed(start)); } else { prep.allowance_ns=Some(elapsed(start)); }
+        slot.set((prep,when));
+    });
 }
 pub(crate) fn take_preparation() -> Preparation {
     CURRENT.with(|slot| slot.take().0)
@@ -279,6 +293,29 @@ impl Session {
         if self.requests >= 64 || self.born.elapsed() >= Duration::from_secs(30)
             || self.tls.wants_write() { return None; }
         self.socket.stream.set_nonblocking(true).ok()?;
+        // New TLS 1.3 sessions can receive post-handshake tickets while the
+        // independent allowance read runs. Consume only complete control records.
+        // Never drain a reused socket or accept unsolicited application data.
+        if self.requests==0 && self.tls.protocol_version()==Some(rustls::ProtocolVersion::TLSv1_3) {
+            for _ in 0..4 {
+                let mut header=[0u8;5];
+                match self.socket.stream.peek(&mut header) {
+                    Err(e) if e.kind()==io::ErrorKind::WouldBlock => break,
+                    Ok(5) if header[0]==23 => (),
+                    _ => return None,
+                }
+                let n=5+usize::from(u16::from_be_bytes([header[3],header[4]]));
+                if n>16645 {return None;}
+                let mut record=vec![0;n];
+                self.socket.stream.read_exact(&mut record).ok()?;
+                let mut buf=&record[..];
+                while !buf.is_empty() {
+                    if self.tls.read_tls(&mut buf).ok()?==0 {return None;}
+                    let state=self.tls.process_new_packets().ok()?;
+                    if state.peer_has_closed() || state.plaintext_bytes_to_read()!=0 || self.tls.wants_write() {return None;}
+                }
+            }
+        }
         if !matches!(self.socket.stream.peek(&mut [0; 1]), Err(ref e)
             if e.kind() == io::ErrorKind::WouldBlock) { return None; }
         self.socket.stream.set_nonblocking(false).ok()?;
@@ -357,6 +394,15 @@ impl Http {
         if let Some(s) = self.reads().and_then(|slot| checkout(slot, self.timeout)) { return Ok(s); }
         self.connect()
     }
+    // Start TLS only. No request or credential before the final writer fence.
+    pub(crate) fn overlap_order_handshake(&self) {
+        if let Some(w) = self.standby.get_or_init(|| Standby::start(self)) {
+            if let Ok(mut slot) = w.ready.try_lock() {
+                if slot.as_ref().is_some_and(|s|s.born.elapsed() >= Duration::from_secs(25)) { slot.take(); }
+                if slot.is_none() { let _ = w.refill.try_send(()); }
+            }
+        }
+    }
     pub(crate) fn connect_order(&self) -> io::Result<Session> {
         let begin = Instant::now();
         let (session, path) = if let Some(s) = self.writes().and_then(|slot| checkout(slot, self.timeout)) {
@@ -367,7 +413,7 @@ impl Http {
         } else {
             (self.connect()?, "FRESH")
         };
-        CURRENT.with(|slot| slot.set((Preparation { path, connect_ns: elapsed(begin), ..Default::default() }, Some(Instant::now()))));
+        CURRENT.with(|slot| slot.set((Preparation { path, connect_ns: elapsed(begin), ..slot.get().0 }, Some(Instant::now()))));
         Ok(session)
     }
 

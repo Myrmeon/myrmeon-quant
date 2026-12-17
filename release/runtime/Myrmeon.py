@@ -1229,7 +1229,7 @@ def ticket_settings(service,intent,*,reuse=False):
     limits=service["limits"]
     for key,value in options.items():
         if key in ("max_open_orders","price_band_bps"):
-            if type(value)!=int or not 1 <= value <= (10000 if key=="price_band_bps" else 4096):
+            if type(value)!=int or not (0 if key=="price_band_bps" else 1) <= value <= (10000 if key=="price_band_bps" else 4096):
                 raise ValueError(f"Invalid {key}")
         elif decimal_cash(value)<0 or (key!="min_order_notional" and not decimal_cash(value)):
             raise ValueError(f"Invalid {key}")
@@ -1484,6 +1484,97 @@ def owner_review_id(binding, replacement):
     if not replacement:
         return binding
     return sha256(json.dumps(["replace-unused/1", binding, replacement], sort_keys=True).encode()).hexdigest()
+
+
+# Largest amount expressible by the public cash grammar. Zero denies all orders.
+PERSONAL_UNBOUNDED = "999999999999999999.99999999"
+
+
+def reviewed_wallet_input(root, lane):
+    # Only a completed, hash-bound activation can establish a legacy field's source.
+    folder = root/"manual-contracts"
+    try:
+        digest = document(lane/"launch.json")["review"]
+        for path in folder.glob("*.review.json"):
+            try:
+                record = document(path)
+                if record.get("review") != digest or record.get("lane") != lane.relative_to(root).as_posix():
+                    continue
+                stem = path.name.removesuffix(".review.json")
+                if document(folder/(stem+".submitted.json")).get("review_sha256") != digest:
+                    continue
+                receipt = document(folder/(stem+".result.json"))
+                if receipt.get("review_sha256") != digest:
+                    continue
+                intent = document(folder/(stem+".json"))
+                if record["strategy"] == "personal-account":
+                    approval = document(lane/"live-review.json")["lane"]["lane_sha256"]
+                    if personal_fingerprint(lane,["personal-account/1",approval,True,intent]) == digest:
+                        return intent
+                elif record["strategy"] == "single-order" and document(lane/"connection.json")["review"] == connection_id(lane,intent,False):
+                    return intent
+            except (OSError,KeyError,ValueError,TypeError,AttributeError):
+                continue
+    except (OSError,KeyError,ValueError,TypeError):
+        pass
+    return None
+
+
+def personal_wallet(service, prior=None, *, intent=None, original=None):
+    allocation, = service["allocations"]
+    if allocation["strategy"] != "desk-tickets":
+        raise ValueError("Expected a personal account allocation")
+    intent = intent or {}
+    explicit = intent.get("ticket_settings",{})
+    opening = service["balances"].get(allocation["asset"],"0")
+    limits = service["limits"]
+    limits.update(max_order_notional=PERSONAL_UNBOUNDED,
+                  max_in_flight_notional=explicit.get("max_in_flight_notional",PERSONAL_UNBOUNDED),
+                  price_band_bps=explicit.get("price_band_bps"))
+    cap = PERSONAL_UNBOUNDED
+    sources = {key:("EXPLICIT" if key in explicit or key in intent else "DEFAULT") for key in limits}
+    sources["capital.cap"]="DEFAULT"
+    if prior:
+        if prior["domain"]["product"]!=service["domain"]["product"] or prior.get("quote",service.get("quote"))!=service.get("quote"):
+            raise ValueError("Existing policy uses another product or currency")
+        old = prior["limits"]
+        old_settings = (original or {}).get("ticket_settings",{})
+        former = prior.get("account_policy",{}).get("sources",{})
+        legacy = prior.get("execution_risk",{}).get("manual_operator")!="personal-order-v1"
+        for key,value in {**old,"capital.cap":prior["capital"]["cap"]}.items():
+            source = former.get(key,"UNKNOWN")
+            if original is not None and key not in former:
+                if key in old_settings or key in ("max_position_notional","max_account_position_notional"):
+                    source="EXPLICIT"
+                elif key=="price_band_bps":
+                    source="DEFAULT"
+                elif key in ("max_order_notional","max_in_flight_notional","capital.cap"):
+                    if value==PERSONAL_UNBOUNDED:
+                        source="DEFAULT"
+                    elif legacy and value==original.get("capital") and "max_in_flight_notional" not in old_settings:
+                        source="TICKET"
+            if key=="price_band_bps" and source=="DEFAULT" and key in explicit:
+                continue
+            if source in ("DEFAULT","TICKET") and key in ("price_band_bps","max_order_notional","max_in_flight_notional","capital.cap"):
+                continue
+            if key in explicit and explicit[key]!=value:
+                raise ValueError("Existing policy retained: "+key)
+            if key=="capital.cap":
+                cap=value
+            else:
+                limits[key]=value
+            sources[key]=source
+    allocation["amount"]=min((opening,cap),key=decimal_cash)
+    service["capital"]["cap"]=cap
+    service["account_policy"]=dict(schema="personal-policy/1",sources=sources)
+
+
+def wallet_summary(service, keys, zh):
+    def render(value):
+        if isinstance(value,dict):
+            return {k:(("关闭" if zh else "Off") if k=="price_band_bps" and v is None else render(v)) for k,v in value.items()}
+        return ("仅受可用资金与风控约束" if zh else "Available funds and risk controls") if value==PERSONAL_UNBOUNDED else value
+    return json.dumps(render({k:service.get(k) for k in keys}),ensure_ascii=False)
 
 
 def apply_personal_limits(service,intent):
@@ -1849,7 +1940,7 @@ def additional_contract(args, lane, intent, account, expires):
     effective=intent
     if intent["kind"]=="SINGLE_EXECUTION":
         fields=("min_order_notional","max_open_orders","max_in_flight_notional","price_band_bps")
-        fixed={k:svc["limits"][k] for k in fields}
+        fixed={k:svc["limits"][k] for k in fields if svc["limits"][k] is not None}
         floor=ticket_floor_repair(svc,intent)
         if floor is not None:
             if not getattr(args,"personal_desktop",False):
@@ -1969,6 +2060,34 @@ def additional_contract(args, lane, intent, account, expires):
     return {**result,**personal_book(lane,svc,intent,request,expires,binding,submit=preview)}
 
 
+def resume_personal_account(lane):
+    """Explicit private workbench recovery. Never create or repeat an order."""
+    resume_owner(lane)
+    service = document(lane/"service.json")
+    domain = service["domain"]["risk_domain"]
+    deadline = time.monotonic()+30
+    state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
+    if state.get("send_control")=="AUTHORIZED" and not state.get("stopped") and state.get("economic_restore_complete"):
+        return
+    epoch = state.get("restore_epoch",0)
+    key = "resume-" + sha256(f"{domain}:{epoch}".encode()).hexdigest()[:24]
+    while True:
+        result = personal_control(lane,"RESUME_ACCOUNT",key,epoch=epoch,risk_domain=domain)
+        reason = result.get("state")
+        if reason=="READY":
+            return
+        if reason=="WAITING_FOR_ACCOUNT_AND_JOURNAL" and time.monotonic()<deadline:
+            time.sleep(.4)
+            continue
+        message = {
+            "WAITING_FOR_ACCOUNT_AND_JOURNAL":"等待账户与账本同步，稍后重试。 / Sync pending. Retry shortly.",
+            "STOP_REMAINS_ACTIVE":"停止保护仍生效。 / Stop protection remains active.",
+            "VENUE_RECONCILIATION_REQUIRED":"需核对交易所历史成交和余额。 / Venue reconciliation required.",
+            "OPEN_RESPONSIBILITIES":"仍有未决订单或仓位。 / Outstanding orders or positions.",
+        }.get(reason,"账户未恢复，请检查停止状态和账户绑定。 / Check stop state and account binding.")
+        raise ValueError(message)
+
+
 def personal_control(lane, operation, request_id, **fields):
     with TemporaryDirectory(dir=lane) as tmp:
         path = Path(tmp) / "personal.json"
@@ -2018,8 +2137,13 @@ def personal_fingerprint(lane, value):
     return h.hexdigest()
 
 
-def personal_account(args, lane, intent, account, expiry):
+def personal_account(args, lane, intent, account, expiry, replacement=None):
     """Separate account approval. This path never submits an order."""
+    prior=None
+    if replacement:
+        account=dict(account,_unused_binding=replacement)
+        prior=document(Path(replacement["service_config"]))
+    lane=lane.with_name(sha256(("wallet-v3:"+lane.name+":"+(replacement or {}).get("previous_sha256","")).encode()).hexdigest()[:24])
     if not lane.exists():
         if args.confirm:
             raise ValueError("Account preview missing")
@@ -2030,7 +2154,8 @@ def personal_account(args, lane, intent, account, expiry):
         spec["principal"] = "private-operator"
         svc.update(execution_authorizations=[], capital_management=False)
         svc.setdefault("execution_risk", {}).update(manual_operator="personal-order-v1", account_watch=True)
-        apply_personal_limits(svc, intent)
+        original = reviewed_wallet_input(args.config_root,Path(replacement["service_config"]).parent) if replacement else None
+        personal_wallet(svc,prior,intent=intent,original=original)
         if "additional_markets" in intent:
             prepare_desk_routes(spec, intent)
         if svc["domain"]["product"] == "PERP":
@@ -2058,12 +2183,24 @@ def personal_account(args, lane, intent, account, expiry):
     zh = args.language == "zh"
     display = ("仅启用个人账户，不提交订单。启用后请重新预览订单。" if zh else
                "Enable the personal account only. No order submission. Preview the order again after activation.")
-    display += "\n" + json.dumps({k:service.get(k) for k in ("domain","capital","limits","fee_bps","allocations","inventory","perp")}, ensure_ascii=True)
+    display += "\n" + wallet_summary(service,("domain","capital","limits","fee_bps","allocations","inventory","perp"),zh)
+    display += "\n" + ("风控来源 " if zh else "Risk sources ") + json.dumps(service["account_policy"]["sources"],sort_keys=True)
+    if prior:
+        unknown = [k for k,v in service["account_policy"]["sources"].items() if v=="UNKNOWN"]
+        if unknown:
+            display += "\n" + ("来源不明，保留原值 " if zh else "Unknown source, preserved ") + ", ".join(unknown)
+        display += "\n" + ("迁移原账户，原限额 " if zh else "Migrate account, prior limits ") + wallet_summary(prior,("capital","limits"),zh)
     result = dict(lane=str(lane), review_sha256=review, strategy="personal-account", summary=display)
     if not args.confirm and not args.window:
         return dict(result,status="REVIEW_REQUIRED")
     if args.confirm != review and not (args.window and local_live_confirm(display,zh)):
         raise ValueError("Account review digest mismatch")
+    if replacement:
+        product=service["domain"]["product"]
+        fresh={"pUSD":initial_collateral(account)} if product=="PREDICTION_CLAIM" else binance_opening(account,product=="PERP")
+        nonzero=lambda rows:{k:decimal_cash(v) for k,v in rows.items() if decimal_cash(v)}
+        if nonzero(fresh)!=nonzero(service["balances"]):
+            raise ValueError("Opening balances changed. Preview the account again.")
     if account["verification"] != "LIVE_ACCOUNT_READ_VERIFIED":
         if lane_command(argparse.Namespace(command="live-verify",lane=lane)).get("verification") != "LIVE_ACCOUNT_READ_VERIFIED":
             raise ValueError("Account verification incomplete")
@@ -2072,7 +2209,7 @@ def personal_account(args, lane, intent, account, expiry):
     if hasattr(args,"begin_submission"):
         args.begin_submission()
     ack = lane_command(argparse.Namespace(command="live-authorize",lane=lane,
-                       reviewed_sha256=inspection["lane_sha256"],initial_or_same=True))
+                       reviewed_sha256=inspection["lane_sha256"],initial_or_same=True,replace_unused=replacement))
     if ack.get("approved_lane_sha256") != inspection["lane_sha256"]:
         raise ValueError("Account approval not confirmed")
     if not args.start:
@@ -2088,13 +2225,13 @@ def personal_connect(args, root, lane, intent, account, expiry):
         if account.get("service_config") or account.get("approved_lane_sha256"):
             raise ValueError("Review the disabled account registration before activation")
         return personal_account(args,lane,intent,account,expiry)
+    proposal_lane=lane
     config = account.get("service_config")
-    if not config:
-        # Keep the original confirmed owner and its historical journal.
-        bound, replacement = desktop_binding(root, account)
-        if not bound or replacement or not args.start:
-            raise ValueError("Verify the existing personal account before migration")
-        return additional_contract(args, bound, intent, account, expiry)
+    if not config or document(Path(config)).get("execution_risk",{}).get("manual_operator")!="personal-order-v1":
+        bound,replacement=desktop_binding(root,account)
+        if replacement:
+            return personal_account(args,root/"live"/("owner-"+account["account_id"])/lane.name,intent,account,expiry,replacement)
+        config=str(bound/"service.json")
     path = Path(config)
     lane = path.parent
     if (path.name != "service.json" or path.resolve(strict=True) != path
@@ -2102,6 +2239,11 @@ def personal_connect(args, root, lane, intent, account, expiry):
             or not re.fullmatch("[0-9a-f]{24}", lane.name)):
         raise ValueError("Open the registered personal account workspace")
     service = document(path)
+    if "account_policy" not in service and service.get("execution_risk",{}).get("manual_operator")=="personal-order-v1":
+        if not (lane/"launch.json").exists() or (lane/"supervisor-report.json").exists() and document(lane/"supervisor-report.json").get("state")=="EXITED":
+            _, replacement=desktop_binding(root,account)
+            if replacement:
+                return personal_account(args,proposal_lane,intent,account,expiry,replacement)
     if service.get("execution_risk",{}).get("manual_operator") != "personal-order-v1":
         bound, replacement = desktop_binding(root, account)
         if not args.start or replacement or bound != lane:
@@ -2119,7 +2261,10 @@ def personal_connect(args, root, lane, intent, account, expiry):
     try:
         state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise ValueError("账户服务暂不可达，请在账户启用记录中恢复原服务。Account unavailable. Restore the original service from its activation record.") from exc
+        raise ValueError("账户未连接。打开「我的合同 → 查看已提交合同 → 恢复账户」。Account offline. My contracts → View submissions → Restore account.") from exc
+    if state.get("stopped") or not state.get("economic_restore_complete") or state.get("send_control")!="AUTHORIZED":
+        raise ValueError("账户暂停，未提交。请在「我的合同 → 查看已提交合同」点击该账户旁的「恢复账户」。"
+                         " Account paused. My contracts → View submissions → Restore account.")
     terms = personal_terms(intent,scope,expiry,state["auth_generation"])
     token = terms["request_id"]
     response = personal_control(lane,"PREVIEW",token,terms=terms)
@@ -2134,8 +2279,7 @@ def personal_connect(args, root, lane, intent, account, expiry):
     if "asset_id" in intent:
         display += "\n" + json.dumps(dict(market=intent["market"]["id"],asset_id=intent["asset_id"],tick_size=intent["tick_size"]))
     display += "\n" + json.dumps({k:v for k,v in terms["order"].items() if k!="market_spec"},ensure_ascii=True)
-    display += "\n" + ("当前账户政策 " if zh else "Active account policy ") + json.dumps(
-        {k:service.get(k) for k in ("capital","limits","perp")},ensure_ascii=True)
+    display += "\n" + ("当前账户政策 " if zh else "Active account policy ") + wallet_summary(service,("capital","limits","perp"),zh)
     display += "\n" + json.dumps({k:response[k] for k in ("request","reason","budget","reserve","fee","summary") if k in response},ensure_ascii=True)
     result = dict(lane=str(lane),review_sha256=review,strategy="personal-order",summary=display,
                   personal=dict(terms=terms,digest=digest),execution_id=token)

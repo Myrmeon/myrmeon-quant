@@ -182,7 +182,7 @@ pub struct BacktestRiskConfig {
     pub min_order_notional: Cash,
     pub max_in_flight_notional: Cash,
     pub max_open_orders: usize,
-    pub price_band_bps: Bps,
+    pub price_band_bps: Option<Bps>,
     pub order_deadline_ns: i64,
     pub risk_contract_version: String,
 }
@@ -227,7 +227,7 @@ impl BacktestRiskConfig {
                 jsonutil::string(limits, "max_in_flight_notional")?.as_str(),
             )?,
             max_open_orders: usize::try_from(limits.int_field("max_open_orders")?).map_err(|_| EconError::InvalidInput("invalid max_open_orders".into()))?,
-            price_band_bps: Bps::new(jsonutil::int(limits, "price_band_bps")?)?,
+            price_band_bps: match limits.get("price_band_bps") { Some(Json::Null) => None, _ => Some(Bps::new(jsonutil::int(limits, "price_band_bps")?)?) },
             order_deadline_ns: value
                 .config_integer_in("order_deadline_ns", 1, i64::MAX)?
                 .unwrap_or(5_000_000_000),
@@ -1234,7 +1234,7 @@ fn run_once(
                 max_open_orders: 16,
                 max_position_notional: Cash::ZERO,
                 max_account_position_notional: Cash::ZERO,
-                price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+                price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
             }),
         capital: config
             .risk
@@ -2406,7 +2406,7 @@ fn run_plan_inner(
                 max_open_orders: 16,
                 max_position_notional: Cash::ZERO,
                 max_account_position_notional: Cash::ZERO,
-                price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+                price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
             },
             CapitalAuthorization::fixed(Cash::parse("100000").unwrap()),
             5_000_000_000,

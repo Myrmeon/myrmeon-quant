@@ -93,7 +93,7 @@ fn round9_final_pg_order_archive_lookup_rehydrates_only_with_durable_evidence() 
                 max_open_orders: 8,
                 max_position_notional: Cash::ZERO,
                 max_account_position_notional: Cash::ZERO,
-                price_band_bps: Bps::ONE_HUNDRED_PERCENT,
+                price_band_bps: Some(Bps::ONE_HUNDRED_PERCENT),
             },
             capital: CapitalAuthorization::fixed(cash),
             client_namespace: "archive.run".into(),

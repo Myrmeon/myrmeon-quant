@@ -1342,7 +1342,9 @@ impl VenueTransport for Transport {
             let attempt = Digest::parse_hex(m.str_field("attempt_id")?)?;
             let salt =
                 u64::from_be_bytes(attempt.as_bytes()[..8].try_into().expect("eight bytes")) >> 11;
-            if self.client.live {
+            let verify = self.client.live || (cfg!(feature="capital-controlled-fixtures") && std::env::var("MYRMEON_LOOPBACK_VERIFY_ALLOWANCE").as_deref()==Ok("1"));
+            if verify {
+                self.client.clob.overlap_order_handshake();
                 let required = match budget {
                     Some(budget) => u128::try_from(budget.total.raw() / 100).map_err(|_| invalid("invalid collateral budget"))?,
                     None if side == Side::Buy => {
@@ -1358,7 +1360,10 @@ impl VenueTransport for Transport {
                     }
                     None => wire_amounts(order_target(terms, side, quantity, budget)?, price, *tick)?.1,
                 };
-                self.client.verify_order_allowance(claim, side, required)?;
+                let begin=std::time::Instant::now();
+                let verified=self.client.verify_order_allowance(claim, side, required);
+                crate::native_http::record_preflight(begin,false);
+                verified?;
             }
             let when = now_ms()?;
             if terms.kind == OrderKind::Gtd && terms.expiration_s < when / 1000 + 180 {
@@ -1401,7 +1406,12 @@ impl VenueTransport for Transport {
         let client = self.client.clone();
         let reply = self.scheduler.response_slot()?;
         // Explicit native intents must survive restart even if the reply is lost.
-        if explicit_native { client.save_identity(&t).map_err(io::Error::other)?; }
+        if explicit_native {
+            let begin=std::time::Instant::now();
+            let saved=client.save_identity(&t);
+            crate::native_http::record_preflight(begin,true);
+            saved.map_err(io::Error::other)?;
+        }
         let mut wrote = false;
         let outcome = client.clob.submit(&msg, when / 1000, &mut |syscall| {
             let n = first(syscall)?;

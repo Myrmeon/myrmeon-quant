@@ -2409,7 +2409,13 @@ impl FactEmitter {
             let client = order.client_order_id.clone();
             let writer = self.writer_id.clone();
             let prep = crate::native_http::take_preparation();
+            let deadline=order.deadline_mono_ns;
+            let unsent=kind==TransportKind::ProvenNotSent;
             self.log.log_line(path, move || Json::object()
+                .set("allowance_ns",prep.allowance_ns.map_or(Json::Null,Json::int))
+                .set("identity_save_ns",prep.identity_ns.map_or(Json::Null,Json::int))
+                .set("deadline_mono_ns",Json::int(deadline))
+                .set("remaining_at_dequeue_ns",Json::int(deadline.saturating_sub(dequeued)))
                 .set("connection_path", if prep.path.is_empty() { Json::Null } else { Json::str(prep.path) })
                 .set("connection_acquire_ns", if prep.path.is_empty() { Json::Null } else { Json::int(prep.connect_ns) })
                 .set("auth_and_request_ns", if prep.path.is_empty() { Json::Null } else { Json::int(prep.signing_ns) })
@@ -2418,11 +2424,11 @@ impl FactEmitter {
                 .set("client_order_id", Json::str(client.as_str()))
                 .set("queued_mono_ns", Json::int(queued))
                 .set("dequeued_mono_ns", Json::int(dequeued))
-                .set("first_write_mono_ns", Json::int(first))
-                .set("write_done_mono_ns", Json::int(done))
+                .set("first_write_mono_ns", if unsent {Json::Null} else {Json::int(first)})
+                .set("write_done_mono_ns", if unsent {Json::Null} else {Json::int(done)})
                 .set("queue_ns", Json::int(dequeued.saturating_sub(queued)))
                 .set("prepare_ns", Json::int(first.saturating_sub(dequeued)))
-                .set("write_ns", Json::int(done.saturating_sub(first)))
+                .set("write_ns", if unsent {Json::Null} else {Json::int(done.saturating_sub(first))})
                 .set("latency_ns", Json::int(done.saturating_sub(queued)))
                 .set("kind", Json::str(kind.as_str()))
                 .set("attempt_id", Json::str(attempt_id.hex()))
@@ -2476,6 +2482,7 @@ fn writer_loop(
             }
             let now = clock.now();
             let dequeued = now.ticks_ns;
+            let _ = crate::native_http::take_preparation();
             // ---- short lane-gate critical section: decision only, no I/O of any kind ----
             let admission = {
                 let mut gate = match gate.lock() {
@@ -2678,6 +2685,9 @@ fn writer_loop(
                                 };
                                 Digest::of(label)
                             });
+                        if cancel.is_none() {
+                            facts.lock().unwrap().latency(&order,queued_mono_ns,dequeued,write_done.ticks_ns,write_done.ticks_ns,TransportKind::ProvenNotSent,attempt);
+                        }
                         facts.lock().unwrap().emit(
                             &order,
                             cancel.as_ref(),

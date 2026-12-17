@@ -28,10 +28,16 @@ def migration(root, db, tester):
         account='mock',product='PREDICTION_CLAIM',risk_domain='unused'),execution_authorizations=[dict(expires_at_ns=1)],
         venue=dict(credential_ref='mock',credential_revision=1),fee_bps=1000,recovery=dict(pg=pg))
     retired="--refused" in sys.argv
+    wallet="--wallet" in sys.argv
     if retired:
         old["domain"]["domain_id"]="test"
-        old.update(logical_run="demo",inventory=[],capital=dict(cap="0.05"),limits=dict(min_order_notional="1",max_order_notional="0.05",max_in_flight_notional="0.05",price_band_bps=500,max_open_orders=1),
+        old.update(logical_run="demo",inventory=[],capital=dict(cap="0.05"),limits=dict(min_order_notional="0",max_order_notional="0.05",max_in_flight_notional="0.05",price_band_bps=500,max_open_orders=1),
             execution_risk=dict(manual_operator="test"),execution_authorizations=[dict(strategy_id="single-order",single_execution=dict(principal="private-operator"),authorization_ref="test",expires_at_ns=1)])
+        if wallet:
+            old.update(execution_authorizations=[],allocations=[dict(strategy="desk-tickets",amount="20",asset="pUSD")],
+                       capital_management=False,execution_risk=dict(manual_operator="personal-order-v1",account_watch=True))
+            old["limits"].update(price_band_bps=275,max_open_orders=7,max_order_notional="31",max_in_flight_notional="47")
+            old["capital"]["cap"]="51"
         cursor.execute("ALTER TABLE myrmeon_journal.journal_events ADD epoch bigint DEFAULT 1, ADD sequence bigint, ADD event_type text, ADD logical_run text DEFAULT 'demo', ADD payload jsonb")
         cursor.execute("ALTER TABLE myrmeon_journal.journal_streams ADD epoch bigint DEFAULT 1")
     save(root/'expired.json',old)
@@ -79,19 +85,29 @@ def migration(root, db, tester):
     workers=[]
     def capture(lane,result,grant):
         assert read(lane/'service.json')['mode']=='LIVE'
-        workers.append(dict(read(lane/'worker.json'),reviewed_manifest_digest=grant['manifest_digest']))
+        service=read(lane/'service.json')
+        workers.append(service)
+        assert not service["execution_authorizations"]
+        if retired:
+            assert service["limits"]==old["limits"] and service["capital"]["cap"]==old["capital"]["cap"]
+        assert cli.decimal_cash(service["allocations"][0]["amount"])==(20 if wallet or not retired else cli.decimal_cash("0.05"))
         return dict(status='CAPTURED')
     with patch.dict(os.environ,dict(LOCALAPPDATA=str(profile),XDG_DATA_HOME=str(profile))),patch.object(cli,'native',local),patch.object(cli,'launch_reviewed',capture):
         assert cli.live_account(old['domain'],'mock')["live_enabled"]
         if retired:
-            cursor.execute("INSERT INTO myrmeon_journal.journal_streams VALUES ('domain:unused',2)")
+            cursor.execute("INSERT INTO myrmeon_journal.journal_streams VALUES ('domain:unused',5)")
             cursor.execute("""INSERT INTO myrmeon_journal.journal_events(stream_id,sequence,event_type,payload)
-              SELECT 'domain:unused',n,t,jsonb_build_object('domain_id','test','sequence',n,'type',t)
-              FROM (VALUES (1,'DECISION_REJECTED'),(2,'STOP_EFFECTIVE')) x(n,t)""")
+              SELECT 'domain:unused',n,t,jsonb_build_object('domain_id','test','sequence',n,'type',t,'payload',jsonb_build_object('command',jsonb_build_object('action',a)))
+              FROM (VALUES (1,'CAPITAL_MANAGEMENT_INSTALLED','AUTHORIZE'),(2,'CAPITAL_MANAGEMENT_INSTALLED','ALLOCATE'),(3,'CAPITAL_MANAGEMENT_INSTALLED','ACTIVATE_CONTRACT'),(4,'DECISION_REJECTED',NULL),(5,'STOP_EFFECTIVE',NULL)) x(n,t,a)""")
+            if wallet:
+                cursor.execute("""UPDATE myrmeon_journal.journal_events SET event_type='PERSONAL_REQUEST_CHANGED',
+                    payload=payload||jsonb_build_object('type','PERSONAL_REQUEST_CHANGED','payload',
+                    jsonb_build_object('request',CASE WHEN sequence%2=1 THEN 'WAITING' ELSE 'REJECTED' END,
+                    'terms',jsonb_build_object('request_id',((sequence+1)/2)::text))) WHERE sequence<5""")
             r=review()
             cursor.execute("UPDATE myrmeon_journal.journal_events SET event_type='ORDER_SENT' WHERE sequence=1")
             rejected(lambda:confirm(r),'Original owner retained')
-            cursor.execute("UPDATE myrmeon_journal.journal_events SET event_type='DECISION_REJECTED' WHERE sequence=1")
+            cursor.execute("UPDATE myrmeon_journal.journal_events SET event_type=payload->>'type' WHERE sequence=1")
             r=review()
             assert confirm(r)['status']=='CAPTURED'
             assert len(calls)==1 and previous.read_bytes()==before
@@ -111,7 +127,7 @@ def migration(root, db, tester):
         save(failed/'service.json',dict(old,fee_bps=0))
         print('PASS durable history, pending events, altered approval, ambiguous owner',flush=True)
         r=review()
-        assert '旧授权已过期' in r['summary']
+        assert "迁移原账户" in r["summary"]
         data['open_orders']['data']=[dict(id='outside')]
         rejected(lambda:confirm(r),'Reconcile open orders')
         data['open_orders']['data']=[]
@@ -127,7 +143,7 @@ def migration(root, db, tester):
         assert len(workers)==len(calls)==1 and previous.read_bytes()==before
         print('PASS one confirmation, superseded preview, unchanged old evidence, no replay',flush=True)
     cursor.execute('DROP SCHEMA myrmeon_journal CASCADE')
-    return workers[0]
+    return None
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as folder:

@@ -45,15 +45,31 @@ fn check_stream(service: &Json, domain: &Json, rejected: bool) -> Result<()> {
     if rejected {
         let run=pg::quote_literal(string(service,"logical_run")?);
         let domain_id=pg::quote_literal(string(domain,"domain_id")?);
+        let personal = jsonutil::object(service,"execution_risk")?.str_field("manual_operator")==Ok("personal-order-v1");
+        let allowed = if personal {
+            "event_type='PERSONAL_REQUEST_CHANGED'
+             AND payload#>>'{payload,request}' IN ('WAITING','REJECTED','EXPIRED','WITHDRAWN')
+             AND payload#>>'{payload,terms,request_id}' IS NOT NULL
+             AND (payload#>'{payload,approved}') IS NULL"
+        } else {
+            "event_type='DECISION_REJECTED' OR (event_type='CAPITAL_MANAGEMENT_INSTALLED'
+             AND payload#>>'{payload,command,action}' IN ('AUTHORIZE','ALLOCATE','ACTIVATE_CONTRACT'))"
+        };
+        // Only closed streams without any admitted request, fill, external movement or unknown event.
         let rows=conn.simple_query(&format!(
-            "SELECT CASE WHEN
-              (SELECT array_agg(event_type ORDER BY sequence) = ARRAY['DECISION_REJECTED','STOP_EFFECTIVE']
-                 AND bool_and(epoch=1 AND logical_run={run} AND payload->>'domain_id'={domain_id}
-                      AND payload->>'type'=event_type AND payload->>'sequence'=sequence::text)
-                 AND min(sequence)=1 AND max(sequence)=2 FROM myrmeon_journal.journal_events WHERE stream_id={key})
-              AND (SELECT count(*)=1 AND min(epoch)=1 AND min(durable_prefix)=2
-                   FROM myrmeon_journal.journal_streams WHERE stream_id={key})
-              THEN 'clear' ELSE 'blocked' END"
+            "WITH events AS (SELECT * FROM myrmeon_journal.journal_events WHERE stream_id={key}),
+              latest AS (SELECT DISTINCT ON (payload#>>'{{payload,terms,request_id}}') payload#>>'{{payload,request}}' AS state
+                FROM events WHERE event_type='PERSONAL_REQUEST_CHANGED'
+                ORDER BY payload#>>'{{payload,terms,request_id}}',sequence DESC)
+             SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM latest WHERE state='WAITING')
+               AND (SELECT count(*)=1 AND min(epoch)=1 AND min(durable_prefix)=(SELECT count(*) FROM events)
+                    FROM myrmeon_journal.journal_streams WHERE stream_id={key})
+               AND (SELECT min(sequence)=1 AND max(sequence)=count(*) AND count(DISTINCT sequence)=count(*)
+                    AND bool_and((epoch=1 AND logical_run={run} AND payload->>'domain_id'={domain_id}
+                       AND payload->>'type'=event_type AND payload->>'sequence'=sequence::text
+                       AND CASE WHEN sequence=(SELECT max(sequence) FROM events) THEN event_type='STOP_EFFECTIVE'
+                                ELSE ({allowed}) END) IS TRUE) FROM events)
+               THEN 'clear' ELSE 'blocked' END"
         )).map_err(unavailable)?;
         return if rows==vec![vec![Some("clear".to_string())]] {Ok(())}
                else {Err(error("LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED"))};
@@ -74,26 +90,25 @@ fn check_stream(service: &Json, domain: &Json, rejected: bool) -> Result<()> {
 pub(super) fn rejected_only(row:&Json, expected:i64, prior:&str, service:&Json)->Result<()> {
     let fail=||error("LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED");
     let domain=jsonutil::object(service,"domain")?;
-    let limits=jsonutil::object(service,"limits")?;
+    let personal=jsonutil::object(service,"execution_risk")?.str_field("manual_operator")==Ok("personal-order-v1");
     let risk=jsonutil::object(service,"execution_risk")?;
     let grants=service.get("execution_authorizations").and_then(Json::as_array).ok_or_else(fail)?;
     let slots=slot_list(row)?;
     if Digest::of_json(service).hex()!=prior || slots.len()!=1 || slots[0].bool_field("used")!=Ok(true)
         || slots[0].int_field("revision")!=Ok(expected) || slots[0].str_field("approved_lane_sha256")!=Ok(prior)
-        || domain.str_field("product")!=Ok("PREDICTION_CLAIM") || domain.get("spot_instruments").is_some()
-        || service.get("series_authority").is_some() || service.get("capital_management").is_some()
-        || service.get("inventory").and_then(Json::as_array).is_none_or(|a|!a.is_empty())
-        || grants.len()!=1 || grants[0].str_field("strategy_id")!=Ok("single-order")
-        || grants[0].get("single_execution").and_then(|v|v.str_field("principal").ok())!=Some("private-operator")
-        || !(1..=jsonutil::now_ns()).contains(&grants[0].int_field("expires_at_ns")?)
-        || risk.str_field("manual_operator")?!=grants[0].str_field("authorization_ref")?
+        || service.get("series_authority").is_some()
+        || !matches!(service.get("capital_management"),None|Some(Json::Bool(false)))
+        || service.get("inventory").is_some_and(|v|v.as_array().is_none_or(|a|!a.is_empty()))
+        || service.get("account_policy").is_some()
+        || if personal {
+            !grants.is_empty() || service.get("allocations").and_then(Json::as_array).is_none_or(|a|
+                a.len()!=1 || a[0].str_field("strategy")!=Ok("desk-tickets"))
+        } else {
+            grants.len()!=1 || grants[0].str_field("strategy_id")!=Ok("single-order")
+            || grants[0].get("single_execution").and_then(|v|v.str_field("principal").ok())!=Some("private-operator")
+            || risk.str_field("manual_operator")?!=grants[0].str_field("authorization_ref")?
+        }
         || risk.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"manual_operator"|"account_watch")))
-        || limits.as_object().is_none_or(|o|o.len()!=5)
-        || limits.str_field("min_order_notional")!=Ok("1") || limits.int_field("max_open_orders")!=Ok(1)
-        || limits.int_field("price_band_bps")!=Ok(500)
-        || limits.str_field("max_order_notional")?!=limits.str_field("max_in_flight_notional")?
-        || limits.str_field("max_order_notional")?!=jsonutil::object(service,"capital")?.str_field("cap")?
-        || myrmeon_core::Cash::parse(limits.str_field("max_order_notional")?)? >= myrmeon_core::Cash::parse("1")?
     {return Err(fail());}
     check_stream(service,domain,true)
 }
@@ -147,6 +162,12 @@ pub(super) fn inspect(store: &Store, account: &str, expected: i64, path: &str) -
         .get("execution_authorizations")
         .and_then(Json::as_array)
         .ok_or_else(|| error("LIVE_GRANT_REQUIRED"))?;
+    if grants.is_empty() && service.get("account_policy").is_none()
+        && jsonutil::object(service,"execution_risk")?.str_field("manual_operator")==Ok("personal-order-v1") {
+        let _lease=store.account_lock(account)?;
+        check_stream(service,domain,false)?;
+        return Ok(state("EXPIRED_UNUSED").set("previous_sha256",Json::str(previous)));
+    }
     if grants.len() != 1
         || service.get("series_authority").is_some()
         || service.get("capital_management").is_some()
@@ -172,6 +193,7 @@ pub(super) fn replace(
         request,
         &["service_config", "previous_sha256", "replacement_sha256"],
     )?;
+    if !lane.personal_order_owner() {
     let [grant] = lane.execution_authorizations.as_slice() else {
         return Err(error("PERSONAL_LANE_REQUIRED"));
     };
@@ -190,8 +212,13 @@ pub(super) fn replace(
     {
         return Err(error("PERSONAL_LANE_REQUIRED"));
     }
+    }
+    if string(request,"replacement_sha256")? != digest.hex() { return Err(error("LIVE_OWNER_CHANGED_OR_RECOVERY_REQUIRED")); }
     let proof = inspect(store, account, expected, string(request, "service_config")?)?;
     let previous = string(request, "previous_sha256")?;
+    let source=SecretJson(jsonutil::load(std::path::Path::new(string(request,"service_config")?))?);
+    if !lane.personal_order_owner() && source.0.get("execution_authorizations").and_then(Json::as_array).is_none_or(|g|g.len()!=1 || g[0].int_field("expires_at_ns").ok().is_none_or(|t|t>jsonutil::now_ns()))
+        && proof.str_field("state")==Ok("EXPIRED_REJECTED") { return Err(error("PERSONAL_LANE_REQUIRED")); }
     if !matches!(proof.str_field("state"),Ok("EXPIRED_UNUSED"|"EXPIRED_REJECTED"))
         || proof.str_field("previous_sha256") != Ok(previous)
     {

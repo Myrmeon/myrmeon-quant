@@ -86,6 +86,8 @@ Use a fresh ConfigRoot for this edition and a fresh dedicated database for conne
 
 **Research should build up knowledge, not just a collection of backtest results.**
 
+In an ant colony, complex patterns of cooperation emerge as individual ants follow a few simple, strict rules and exchange signals locally. For Myrmeon, that raises a practical question: what should one agent leave behind so another can pick up the work? A failed experiment, the evidence behind it, and a note about what remains uncertain can give the next agent a place to start.
+
 <p align="center">
   <img src="assets/02-continuous-improvement.svg" alt="The Parent sets research questions and evaluates findings. After the first round of ongoing research, an independent Meta-Researcher follows the evidence and can flag concerns. Agents reuse shared tools and test changes to their methods." width="100%">
 </p>

@@ -13,8 +13,9 @@ import { MarkdownView } from "../components/Markdown";
 import { TradingRecords } from "./lane/TradingRecords";
 import { ManualLive } from "./lane/ManualLive";
 import { t, type Language } from "../i18n";
+import type { ManualLivePage, StrategyTab } from "../workbenchRoute";
 
-type Tab = "strategies" | "experiments" | "reports" | "paper" | "live";
+type Tab = StrategyTab;
 
 function utc(ns: number | string | null | undefined): string {
   if (!ns) return "—";
@@ -29,8 +30,12 @@ function strategyVersions(rows: StrategyRow[], strategyId: string): StrategyRow[
     .sort((a, b) => String(b.strategy_version ?? "").localeCompare(String(a.strategy_version ?? "")));
 }
 
-export function StrategyCenterPage({ language }: { language: Language }) {
-  const [tab, setTab] = useState<Tab>("strategies");
+export function StrategyCenterPage({ language, initialTab = "strategies", initialLivePage }: {
+  language: Language;
+  initialTab?: StrategyTab;
+  initialLivePage?: ManualLivePage;
+}) {
+  const [tab, setTab] = useState<Tab>(initialTab);
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
   const [reportId, setReportId] = useState<string | null>(null);
@@ -247,7 +252,7 @@ export function StrategyCenterPage({ language }: { language: Language }) {
       ) : null}
 
       {tab === "paper" ? <TradingRecords language={language} mode="PAPER" /> : null}
-      {tab === "live" ? <ManualLive language={language} /> : null}
+      {tab === "live" ? <ManualLive language={language} initialPage={initialLivePage} /> : null}
 
       {tab === "reports" ? (
         <div className="split">

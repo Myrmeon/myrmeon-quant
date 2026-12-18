@@ -7,6 +7,7 @@ import { importStrategyFile, manualLiveReview, manualLiveConfirm, operatorContra
 import type { Language } from "../../i18n";
 import { accountStatusLabel, accountStatusTone, faultMessage, missingEvidenceLabel, usePersonalAccountSelection, usePersonalAccounts } from "../../personalAccounts";
 import { ContractManagement, type OperationDraft } from "./ContractManagement";
+import type { ManualLivePage } from "../../workbenchRoute";
 
 // Parsing pasted data never contacts an account or starts a service.
 const fields = ["market", "asset_id", "outcome", "tick_size", "fee_upper_bps", "capital", "max_order", "expires_at"] as const;
@@ -185,10 +186,10 @@ function ProposalInbox({zh,load}:{zh:boolean;load:(text:string,source:string)=>v
   </section>;
 }
 
-export function ManualLive({ language }: { language: Language }) {
+export function ManualLive({ language, initialPage }: { language: Language; initialPage?: ManualLivePage }) {
   const zh=language==="zh";
   const t=(a:string,b:string)=>zh?a:b;
-  const [page, setPage]=useState("order");
+  const [page, setPage]=useState<string>(initialPage ?? "order");
   const [text,setText]=useState("");
   const [source,setSource]=useState("");
   const [change,setChange]=useState<OperationDraft>();

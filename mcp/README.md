@@ -191,6 +191,13 @@ Use `update_research_objective {"action":"activate","objective_id":"study-1","ti
 With research access use `read_research_method` with `{"method":"workspace-map"}` or `{"method":"tool-index"}`. For independent observation read the selected revision, for example `{"method":"myrmeon-reviewer","revision":"meta-continuity-3"}`. Use the actual catalogue revision. When no Meta-Researcher has been adopted, explicitly select `{"source":"program","method":"myrmeon-reviewer"}`. Pass the method to the delegated observer. None of these reads is required for idle startup. The host supplies collaboration and permitted file access. See [adoption and rollback](../RSI-WORKSPACE.md#independent-observation-and-reuse).
 
 With research access, read_research_method accepts `{"method":"meta-index"}` for navigation. Use authorized file access to follow selected notes.
+
+### Show the desktop workbench
+
+Use `open_workbench {"page":"proposals","focus":true}` when the user asks to see a local workbench page. Supported pages are `home`, `strategies`, `backtest`, `paper`, `live`, `proposals`, `orders` and `settings`; `page` defaults to `home` and `focus` defaults to true. It needs only an active grant for the fixed principal. The tool resolves the active installation through `current.json`, writes one versioned navigation request into the shared desktop state directory and starts that installation's `desktop/Myrmeon.exe`. A running window consumes the request in place. The desktop uses Tauri's official `tauri-plugin-single-instance` guard, registered first among its plugins; a second launch is handed to the existing instance before another window, WebView or bridge can be created, and that instance restores and focuses its window.
+
+Typical flow: `propose_contract` returns `DELIVERED`, then `open_workbench {"page":"proposals"}` brings the user's own Agent proposals view forward. Opening the window is not confirmation or execution: it does not add a contract, place an order, change a grant or start any service. A source checkout without an installation layout sets `MYRMEON_INSTALL_PREFIX` to the installation prefix containing `current.json`. The desktop must be the build that understands `myrmeon-workbench-open/1`; an older already-open window must be closed once after upgrading.
+
 ## Custom sources and external strategy programs
 
 Discover the CUSTOM declaration with list_market_sources or get_strategy_language.

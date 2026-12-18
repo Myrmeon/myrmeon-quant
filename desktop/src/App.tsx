@@ -5,11 +5,20 @@ import { t, type Language } from "./i18n";
 import antMark from "./assets/brand/ant-64.png";
 import wordmark from "./assets/brand/myrmeon-quant-wordmark.svg";
 import wordmarkDark from "./assets/brand/myrmeon-quant-wordmark-dark.svg";
-import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { useEffect, useRef, useState } from "react";
+import {
+  isWorkbenchPage,
+  routeForPage,
+  routeFromHash,
+  WORKBENCH_OPEN_EVENT,
+  type TopPage,
+  type WorkbenchOpenRequest,
+  type WorkbenchRoute,
+} from "./workbenchRoute";
 
-type Page = "capture" | "strategies" | "settings";
-
-const NAV: Page[] = ["capture", "strategies", "settings"];
+const NAV: TopPage[] = ["capture", "strategies", "settings"];
 const LANGUAGE_KEY = "myrmeon.v1.language";
 const THEME_KEY = "myrmeon.v1.theme";
 
@@ -18,13 +27,6 @@ function applyTheme(value: string) {
     ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
     : value;
   document.documentElement.dataset.theme = resolved === "light" ? "light" : "dark";
-}
-
-function readHash(): Page {
-  const value = window.location.hash.replace(/^#\/?/, "");
-  // The former #/research entry merges into the strategy center.
-  if (value === "research") return "strategies";
-  return (NAV as string[]).includes(value) ? (value as Page) : "capture";
 }
 
 function initialLanguage(): Language {
@@ -36,14 +38,52 @@ function initialLanguage(): Language {
 }
 
 export default function App() {
-  const [page, setPage] = useState<Page>(readHash);
+  const [route, setRoute] = useState<WorkbenchRoute>(() => routeFromHash(window.location.hash));
   const [language, setLanguage] = useState<Language>(initialLanguage);
   const [theme, setTheme] = useState<string>(() => { try { return localStorage.getItem(THEME_KEY) ?? "dark"; } catch { return "dark"; } });
+  const handledOpen = useRef(new Set<string>());
 
   useEffect(() => {
-    const onHash = () => setPage(readHash());
+    const onHash = () => setRoute(routeFromHash(window.location.hash));
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  // MCP open_workbench requests arrive through the private Tauri event bridge. The
+  // command peek keeps a request until the renderer acknowledges it, so an event
+  // emitted just before this listener is registered is still picked up on mount.
+  // Only a fixed page name moves from Rust to the renderer here, never a URL.
+  useEffect(() => {
+    let stopped = false;
+    let unlisten: UnlistenFn | undefined;
+    const applyOpenRequest = (request: WorkbenchOpenRequest | null | undefined) => {
+      if (!request || typeof request.request_id !== "string" || !isWorkbenchPage(request.page)) return;
+      if (handledOpen.current.has(request.request_id)) return;
+      handledOpen.current.add(request.request_id);
+      setRoute(routeForPage(request.page, request.request_id));
+      void invoke("ack_workbench_open", { requestId: request.request_id }).catch(() => undefined);
+    };
+    const connect = async () => {
+      let registered: UnlistenFn | undefined;
+      try {
+        registered = await listen<WorkbenchOpenRequest>(WORKBENCH_OPEN_EVENT, (event) => applyOpenRequest(event.payload));
+        if (stopped) {
+          registered();
+          return;
+        }
+        unlisten = registered;
+        const pending = await invoke<WorkbenchOpenRequest | null>("pending_workbench_open");
+        if (!stopped) applyOpenRequest(pending);
+      } catch {
+        // A plain browser preview has no Tauri event bridge; hash navigation still works.
+        registered?.();
+      }
+    };
+    void connect();
+    return () => {
+      stopped = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -59,10 +99,11 @@ export default function App() {
     document.documentElement.lang = language === "zh" ? "zh" : "en";
   }, [language]);
 
-  const go = (next: Page) => {
+  const go = (next: TopPage) => {
     window.location.hash = `#/${next}`;
-    setPage(next);
+    setRoute(routeForPage(next === "capture" ? "home" : next));
   };
+  const viewKey = route.navigation ?? `${route.page}:${route.tab ?? ""}:${route.livePage ?? ""}`;
 
   return (
     <div className="shell">
@@ -76,8 +117,8 @@ export default function App() {
           {NAV.map((name) => (
             <button
               key={name}
-              className={page === name ? "nav on" : "nav"}
-              aria-current={page === name ? "page" : undefined}
+              className={route.page === name ? "nav on" : "nav"}
+              aria-current={route.page === name ? "page" : undefined}
               onClick={() => go(name)}
             >
               {t(language, name)}
@@ -94,9 +135,11 @@ export default function App() {
         </div>
       </header>
       <main>
-        {page === "capture" ? <CapturePage language={language} /> : null}
-        {page === "strategies" ? <StrategyCenterPage language={language} /> : null}
-        {page === "settings" ? <SettingsPage language={language} onTheme={(value) => { setTheme(value); try { localStorage.setItem(THEME_KEY, value); } catch { /* display-only preference */ } }} /> : null}
+        {route.page === "capture" ? <CapturePage language={language} /> : null}
+        {route.page === "strategies" ? (
+          <StrategyCenterPage key={viewKey} language={language} initialTab={route.tab} initialLivePage={route.livePage} />
+        ) : null}
+        {route.page === "settings" ? <SettingsPage language={language} onTheme={(value) => { setTheme(value); try { localStorage.setItem(THEME_KEY, value); } catch { /* display-only preference */ } }} /> : null}
       </main>
       <footer className="muted small">{t(language, "generatedBy")}</footer>
     </div>

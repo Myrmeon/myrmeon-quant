@@ -447,6 +447,7 @@ DESCRIPTIONS: dict[str, str] = {
 }
 
 import myrmeon_storage
+import myrmeon_mcp_workbench_open as workbench_open
 SCHEMAS["get_storage_usage"] = myrmeon_storage.SCHEMA
 DESCRIPTIONS["get_storage_usage"] = "Read local storage usage by data type, sampled net growth, free space and configured retention."
 TOOL_SCOPES["get_storage_usage"] = ("data",)
@@ -496,6 +497,12 @@ DESCRIPTIONS["read_research_method"] = (
 TOOL_SCOPES["read_research_method"] = ("research",)
 TOOL_ORDER = (*TOOL_ORDER, "read_research_method")
 TOOL_ORDER = (*TOOL_ORDER, *product.SCHEMAS)
+SCHEMAS["open_workbench"] = workbench_open.SCHEMA
+DESCRIPTIONS["open_workbench"] = workbench_open.DESCRIPTION
+# Opening a local view is not trading authority. Any unexpired grant for the fixed
+# principal is enough; the desktop still keeps its own review and confirmation.
+TOOL_SCOPES["open_workbench"] = ()
+TOOL_ORDER = (*TOOL_ORDER, "open_workbench")
 SCHEMAS["submit_backtest"]["properties"].update({
     "strategy_ref": product.DIGEST,
     "initial_capital": {"type":"string","pattern":"^[0-9]{1,18}(?:\\.[0-9]{1,8})?$"},
@@ -2663,7 +2670,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     instance=facade()
     if instance.local_workbench and name not in WORKBENCH_TOOLS:
         return _tool_error(name, "PERMISSION_DENIED", "Tool is unavailable in the local workbench")
-    if name not in ("get_session_context", "read_research_method", "update_research_objective", "propose_contract"):
+    if name not in ("get_session_context", "read_research_method", "update_research_objective", "propose_contract", "open_workbench"):
         instance.ensure_recovered()
     # No blanket writer transaction here: pure reads (get_task/read_backtest_result/
     # list pages/status) must never wait for a writer, and long external effects
@@ -2746,6 +2753,26 @@ def _capital_tool(instance, name, arguments):
 
 
 def _dispatch(instance, name, arguments):
+    if name == "open_workbench":
+        instance._authorize(name)
+        environ = os.environ
+        config_root = Path(setting("MYRMEON_DESKTOP_CONFIG_ROOT").strip() or GRANT_FILE.parent)
+        state_dir = workbench_open.state_directory(config_root, environ)
+        try:
+            program = workbench_open.resolve_program(root=ROOT, data_root=DATA_ROOT, environ=environ)
+            receipt = workbench_open.open_workbench(
+                page=arguments.get("page", "home"),
+                focus=arguments.get("focus", True),
+                state_dir=state_dir,
+                program=program,
+                config_root=config_root,
+                data_root=DATA_ROOT,
+                principal=PRINCIPAL,
+                environ=environ,
+            )
+        except BridgeError as error:
+            return _tool_error(name, error.code, error.detail)
+        return _result(name, {"ok": True, **receipt}, is_error=False)
     if name == "propose_contract":
         from myrmeon_proposals import push
         instance._authorize(name)
@@ -3000,7 +3027,7 @@ async def on_call_tool(
         if (name in ("get_session_context", "update_research_objective") or name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
                 or name in product.CAPITAL_ACTIONS or name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
                     "list_market_captures", "read_market_capture", "read_recent_market",
-                    "submit_single_contract",
+                    "submit_single_contract", "open_workbench",
                     "prepare_backtest_data", "submit_backtest", "submit_strategy_plan")):
             return await asyncio.to_thread(dispatch_tool, name, raw_arguments)
         return dispatch_tool(name, raw_arguments)

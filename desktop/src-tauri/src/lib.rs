@@ -4,12 +4,12 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -1033,9 +1033,177 @@ async fn personal_activity(account: String, cursor: Option<String>, limit: Optio
     }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
 }
 
+const WORKBENCH_OPEN_SCHEMA: &str = "myrmeon-workbench-open/1";
+const WORKBENCH_OPEN_FILE: &str = "open-request.json";
+const WORKBENCH_OPEN_EVENT: &str = "myrmeon:open-workbench";
+const WORKBENCH_PAGES: [&str; 8] = [
+    "home", "strategies", "backtest", "paper", "live", "proposals", "orders", "settings",
+];
+
+#[derive(Default)]
+struct WorkbenchOpenState {
+    pending: Mutex<Option<Value>>,
+    last_request_id: Mutex<Option<String>>,
+}
+
+// The official launcher sets MYRMEON_DESKTOP_STATE.  When the user opens the EXE
+// directly, reuse the profile saved by that launcher, just as desktop_bridge does.
+fn desktop_state_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("MYRMEON_DESKTOP_STATE") {
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    if let Some(value) = std::env::var_os("MYRMEON_DESKTOP_CONFIG_ROOT") {
+        if !value.is_empty() {
+            return Some(PathBuf::from(value).join("desktop"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let home = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Myrmeon");
+        if let Ok(text) = std::fs::read_to_string(home.join("desktop-entry-v1.json")) {
+            if let Ok(profile) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+                if let Some(config) = profile.get("ConfigRoot").and_then(Value::as_str) {
+                    return Some(PathBuf::from(config).join("desktop"));
+                }
+            }
+        }
+        return Some(home.join("desktop"));
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+fn read_workbench_open(state_dir: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(state_dir.join(WORKBENCH_OPEN_FILE)).ok()?;
+    let document: Value = serde_json::from_str(&raw).ok()?;
+    if document.get("schema")?.as_str()? != WORKBENCH_OPEN_SCHEMA {
+        return None;
+    }
+    let page = document.get("page")?.as_str()?;
+    if !WORKBENCH_PAGES.contains(&page) {
+        return None;
+    }
+    let focus = document.get("focus")?.as_bool()?;
+    let request_id = document.get("request_id")?.as_str()?;
+    if request_id.is_empty()
+        || request_id.len() > 128
+        || !request_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return None;
+    }
+    Some(json!({"request_id": request_id, "page": page, "focus": focus}))
+}
+
+fn accept_workbench_open(app: &tauri::AppHandle, request: Value) {
+    let Some(request_id) = request.get("request_id").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    {
+        let state = app.state::<WorkbenchOpenState>();
+        let mut last = match state.last_request_id.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if last.as_deref() == Some(request_id.as_str()) {
+            return;
+        }
+        *last = Some(request_id);
+        let mut pending = match state.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *pending = Some(request.clone());
+    }
+    let focus = request.get("focus").and_then(Value::as_bool).unwrap_or(false);
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_handle.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            if focus {
+                let _ = window.set_focus();
+            }
+        }
+        // Kept pending until the renderer acknowledges it, so a start-up event that
+        // arrives before listen() is registered cannot be lost.
+        let _ = app_handle.emit(WORKBENCH_OPEN_EVENT, request);
+    });
+}
+
+#[tauri::command]
+fn pending_workbench_open(state: tauri::State<'_, WorkbenchOpenState>) -> Option<Value> {
+    state.pending.lock().ok().and_then(|pending| pending.clone())
+}
+
+#[tauri::command]
+fn ack_workbench_open(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, WorkbenchOpenState>,
+    request_id: String,
+) {
+    let mut focus_requested = None;
+    {
+        let mut pending = match state.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if pending.as_ref().and_then(|value| value.get("request_id")).and_then(Value::as_str)
+            == Some(request_id.as_str())
+        {
+            focus_requested = pending.as_ref().and_then(|value| value.get("focus")).and_then(Value::as_bool);
+            *pending = None;
+        }
+    }
+    if let Some(state_dir) = desktop_state_dir() {
+        let path = state_dir.join(WORKBENCH_OPEN_FILE);
+        let document = std::fs::read_to_string(&path).ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let same_request = document.as_ref()
+            .and_then(|value| value.get("request_id")).and_then(Value::as_str)
+            == Some(request_id.as_str());
+        if same_request {
+            if focus_requested.is_none() {
+                focus_requested = document.as_ref().and_then(|value| value.get("focus")).and_then(Value::as_bool);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    // This runs after the WebView has loaded and applied the route. A first
+    // show/unminimize from setup can race the initial paint on a background launch,
+    // so the acknowledgement is the reliable point to reveal the window. Only an
+    // explicit focus request asks Windows for foreground activation.
+    if let Some(focus) = focus_requested {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            if focus {
+                let _ = window.set_focus();
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Official OS-level single-instance guard. It must be the first plugin: a
+        // second launch is handed to this process before another window, WebView or
+        // bridge can be created. A plain icon click also brings the existing window
+        // forward; if MCP queued an open request, consume it immediately here.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(state_dir) = desktop_state_dir() {
+                if let Some(request) = read_workbench_open(&state_dir) {
+                    accept_workbench_open(app, request);
+                }
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1074,6 +1242,19 @@ pub fn run() {
             }
             app.manage(BridgeState(Mutex::new(None)));
             app.manage(ExportState(Mutex::new(None)));
+            app.manage(WorkbenchOpenState::default());
+            if let Some(state_dir) = desktop_state_dir() {
+                if let Some(request) = read_workbench_open(&state_dir) {
+                    accept_workbench_open(app.handle(), request);
+                }
+                let watcher = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(request) = read_workbench_open(&state_dir) {
+                        accept_workbench_open(&watcher, request);
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1129,7 +1310,9 @@ pub fn run() {
             personal_activity,
             manual_strategy_import,
             manual_live_review,
-            manual_live_confirm
+            manual_live_confirm,
+            pending_workbench_open,
+            ack_workbench_open
         ])
         .run(tauri::generate_context!())
         .expect("error while running Myrmeon desktop");

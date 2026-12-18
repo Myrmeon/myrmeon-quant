@@ -1,0 +1,9 @@
+Component: tauri-plugin-single-instance 2.5.5
+Ecosystem: cargo-tauri-desktop
+License: Apache-2.0 OR MIT
+Authors: Tauri Programme within The Commons Conservancy
+Source: https://github.com/tauri-apps/plugins-workspace
+Package: https://crates.io/crates/tauri-plugin-single-instance/2.5.5
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+Its license text is provided in this directory; the Myrmeon project itself is MIT.

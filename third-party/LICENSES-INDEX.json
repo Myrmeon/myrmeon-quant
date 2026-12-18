@@ -1,14 +1,14 @@
 {
  "schema": "myrmeon-third-party-licenses/1",
- "manifest_sha256": "3080731889e5ba291a083a3f1c8d4ef705a6341a7916a65d30a21501ab9f35ce",
+ "manifest_sha256": "e5fea98be4d4348849142bf00566052799211e67bbd81a1a1ca4db8d51feea77",
  "counts": {
-  "components": 512,
+  "components": 513,
   "rust_native_linked": 293,
-  "rust_tauri_linked": 212,
+  "rust_tauri_linked": 213,
   "javascript_bundled": 6,
   "embedded_binaries": 1,
   "python_user_installed": 54,
-  "license_files": 1478
+  "license_files": 1480
  },
  "special_components": {
   "apache_notice_retention": "rust-native/parquet-60.2.0/NOTICE.txt",
@@ -14668,6 +14668,35 @@
      "path": "rust-tauri/tauri-plugin-opener-2.7.3/ATTRIBUTION.txt",
      "sha256": "42afc2a088faffd2bc07733aa48b7126850553bafc0692a5506384cf57af872a",
      "bytes": 438
+    }
+   ]
+  },
+  {
+   "name": "tauri-plugin-single-instance",
+   "version": "2.5.5",
+   "ecosystem": "cargo-tauri-desktop",
+   "license": "Apache-2.0 OR MIT",
+   "license_ids": [
+    "Apache-2.0",
+    "MIT"
+   ],
+   "obligations": [
+    "include-license-text",
+    "reproduce-copyright-notice",
+    "retain-upstream-NOTICE-file-if-present"
+   ],
+   "package_path": "third-party/rust-tauri/tauri-plugin-single-instance-2.5.5",
+   "license_text_status": "upstream-license-file",
+   "files": [
+    {
+     "path": "rust-tauri/tauri-plugin-single-instance-2.5.5/LICENSE.spdx",
+     "sha256": "eb8a6c84630461b352badcab1dbe5d0168c56d377358b2b8c86b51003272d5ef",
+     "bytes": 888
+    },
+    {
+     "path": "rust-tauri/tauri-plugin-single-instance-2.5.5/ATTRIBUTION.txt",
+     "sha256": "c04dd94d9a99b035dbfcbc7c26629bb98bf217ecb283f9dca557050be262ddc8",
+     "bytes": 456
     }
    ]
   },

@@ -274,6 +274,7 @@ Write-Host ("binaries: {0} (all match current native/target/release)" -f $binary
 # Local stdio product and its version-bound Rust helpers.
 $productFiles = @(
     'mcp/myrmeon_mcp_server.py', 'mcp/myrmeon_mcp_product.py', 'mcp/myrmeon_mcp_polymarket.py', 'mcp/myrmeon_mcp_ledger.py',
+    'mcp/myrmeon_mcp_workbench_open.py',
     'mcp/myrmeon_mcp_lifecycle.py', 'mcp/myrmeon_mcp_policy.py', 'mcp/myrmeon_mcp_proc.py',
     'mcp/myrmeon_mcp_env.py', 'src/myrmeon/runtime/mcp_server.py',
     'mcp/myrmeon_raw_io.py', 'mcp/myrmeon_storage.py', 'mcp/myrmeon_mcp_reports.py', 'mcp/myrmeon_mcp_rustbridge.py', 'mcp/myrmeon_mcp_schema.py', 'mcp/research-catalog.json',

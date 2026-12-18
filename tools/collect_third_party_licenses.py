@@ -71,10 +71,10 @@ def verify_manifest_coverage(root: Path, manifest: dict, out: Path | None = None
     pnpm_text = frontend_lock.read_text(encoding="utf-8", errors="replace") if frontend_lock.is_file() else ""
     baseline = {
         "rust_native_linked": 293,
-        "rust_tauri_linked": 212,
+        "rust_tauri_linked": 213,
         "javascript_bundled": 6,
         "embedded_binaries": 1,
-        "components": 512,
+        "components": 513,
     }
     actual = {
         "rust_native_linked": sum(1 for e in entries if e.get("ecosystem") == "cargo-native"),

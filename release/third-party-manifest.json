@@ -20,7 +20,7 @@
   ],
   "counts": {
     "rust_native_linked": 293,
-    "rust_tauri_linked": 212,
+    "rust_tauri_linked": 213,
     "javascript_bundled": 6,
     "embedded_binaries": 1,
     "python_user_installed": 54
@@ -14919,6 +14919,37 @@
       "package_path": "third-party/rust-tauri/tauri-plugin-opener-2.7.3",
       "license": "Apache-2.0 OR MIT",
       "name": "tauri-plugin-opener"
+    },
+    {
+      "distributed": true,
+      "tier": "linked-runtime",
+      "obligations": [
+        "include-license-text",
+        "reproduce-copyright-notice",
+        "retain-upstream-NOTICE-file-if-present"
+      ],
+      "authors": [
+        "Tauri Programme within The Commons Conservancy"
+      ],
+      "license_text_status": "upstream-license-file",
+      "ecosystem": "cargo-tauri-desktop",
+      "license_category": "permissive",
+      "source": "https://crates.io/crates/tauri-plugin-single-instance/2.5.5",
+      "version": "2.5.5",
+      "repository": "https://github.com/tauri-apps/plugins-workspace",
+      "license_files": [
+        {
+          "file": "LICENSE.spdx",
+          "sha256": "eb8a6c84630461b352badcab1dbe5d0168c56d377358b2b8c86b51003272d5ef"
+        }
+      ],
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "package_path": "third-party/rust-tauri/tauri-plugin-single-instance-2.5.5",
+      "license": "Apache-2.0 OR MIT",
+      "name": "tauri-plugin-single-instance"
     },
     {
       "distributed": true,

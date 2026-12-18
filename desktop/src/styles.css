@@ -2619,3 +2619,9 @@ button.danger { border-color: var(--danger, #c0392b); color: var(--danger, #e05a
 .order-detail {padding:8px 16px 18px;line-height:1.85;overflow-wrap:anywhere}
 .order-detail time {font-variant-numeric:tabular-nums;color:var(--paper-500)}
 @container(max-width:680px){.order-activity .order-line {grid-template-columns:1fr 1fr;overflow-wrap:anywhere}}
+.ai-switch-list { display:grid; gap:12px; margin:18px 0; }
+.ai-switch-row { display:flex; gap:12px; align-items:flex-start; padding:14px; border:1px solid var(--ink-600); border-radius:10px; cursor:pointer; }
+.ai-switch-row input { width:18px; height:18px; margin-top:3px; accent-color:var(--amber-400); }
+.ai-switch-row strong { display:block; }
+.ai-switch-row small { display:block; color:var(--paper-500); margin-top:4px; line-height:1.5; }
+.ai-switch-row input:disabled { cursor:default; }

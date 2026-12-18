@@ -6,6 +6,20 @@ Begin with [installation](../INSTALL.md), the [capability manual](../CAPABILITIE
 
 An MCP host can discover markets, compose a strategy, run historical research, manage approved Paper strategies and use a scoped capital grant through the local stdio server. It uses the official MCP Python SDK and the same Rust manifest validator, component registry, replay engine and Worker as the native product.
 
+## AI access model (current)
+
+The user-facing permission surface is **Desktop → Settings → AI 权限**: three global switches in `grants.json` managed only by the desktop bridge. Do not ask users to edit raw scopes, approvals or deadlines.
+
+| Switch | Allows | Does not allow |
+| --- | --- | --- |
+| 行情与回测 (`research`) | Public markets/data, dataset operations, strategy composition and validation, Backtests and research experiments | `propose_contract`, Paper management, trading accounts or capital |
+| Paper 策略管理 (`paper`) | Compose/install/activate/view/stop PAPER strategies, relevant task/status reads. It automatically enables `research` | Live strategies, accounts, capital, risk selection or recovery |
+| 提交实盘提案 (`live_proposal`) | Only `propose_contract` to the existing Agent proposals inbox | Confirmation, live-authorize, sending orders, accounts, credentials, control, capital or risk |
+
+`get_session_context`, `get_local_activity` and `open_workbench` are base tools. Grant state is re-read for every call; turning a switch off rejects new calls immediately, while an already running Paper strategy is stopped only by the operator or its native STOP gate. Research and Paper are on by default; live proposals are off by default. The ordinary legacy research/data profile migrates to the same defaults; other old scopes never upgrade to Paper or live_proposal and should be re-selected in the switch panel (the old file is backed up).
+
+The old `deploy`, `control`, `execute_once`, `capital_use`, `capital_manage`, `risk_select` and capital-tool sections below are retired from ordinary MCP `tools/list` and are not part of the user path. They remain only as operator/internal compatibility references. Native validation, ledger idempotency, limits, STOP gates, account isolation, desktop confirmation and staging are unchanged.
+
 For fees, cost sensitivity, virtual order arrival, account valuation and data-window conventions, see the [research parameter reference](../docs/research-parameters.md).
 
 ## Connect a client

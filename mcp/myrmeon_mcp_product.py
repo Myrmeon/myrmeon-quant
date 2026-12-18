@@ -144,7 +144,7 @@ SCHEMAS = {
     "get_paper_strategy": schema({"strategy_id": ID, "strategy_version": ID, "section": {"type":"string","enum": VIEWS}, "offset": INT, "limit": LIMIT}, ("strategy_id", "section")),
     "request_paper_activation": schema({"task_id":{"type":"string","pattern":"^task-[0-9a-f]{24}$"},
         "command_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{7,63}$"},
-        "approval_ref":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:/-]{7,127}$"}},("task_id","command_id","approval_ref")),
+        "approval_ref":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:/-]{7,127}$"}},("task_id","command_id")),
     "get_strategy_versions": schema({"strategy_id": ID}, ("strategy_id",)),
     "list_backtest_versions": schema({"strategy_id": ID, "strategy_version": ID, "manifest_digest": DIGEST}),
     "list_backtest_runs": schema({"before": schema({"created_at_ns": INT, "task_id": ID}, ("created_at_ns", "task_id")), "strategy_id": ID, "strategy_version": ID, "manifest_digest": DIGEST, "limit": LIMIT}),
@@ -201,7 +201,7 @@ DESCRIPTIONS = {
     "compose_strategy": "For read-only interval plans pass only interval (see get_strategy_language). Otherwise build and validate a versioned native strategy from typed bindings, rules, optional order deadline and an inline or saved plan. An empty instance array runs zero indicators. Valid plans are saved by digest for reuse.",
     "get_component_plan": "Retrieve your validated, immutable reusable calculation plan by its SHA-256 identifier.",
     "get_paper_strategy": "Read native strategy assets, positions, orders, fills, fees, risk, performance, exceptions or decision traces. Performance reports gross_realized_pnl, realized_fees, funding_cashflow and net_realized_pnl in quote_asset. fees_paid_by_asset includes open inventory. Read unavailable_reasons when a net amount is null. Orders and fills page by row. Decisions accept a byte cursor.",
-    "request_paper_activation": "Activate a previously installed Paper task after the actual Worker is ready. The existing external install approval, exact artifact, expected generation and command identity are checked by the native service.",
+    "request_paper_activation": "Activate a previously installed Paper task after the actual Worker is ready. With the paper AI capability approval_ref may be omitted: the approval issued for its own installation is reused. The native service still checks the exact artifact, expected generation and command identity.",
     "get_strategy_versions": "Query current and superseded strategy installations and live session state from the authenticated Rust service.",
     "list_backtest_versions": "List locally validated or operator-registered strategy artifacts eligible for Backtest, with exact market and input bindings.",
     "list_backtest_runs": "List recent durable Backtest task IDs for the authenticated research principal.",
@@ -541,10 +541,14 @@ class Product:
         command_id = args["command_id"]
         task = ledger.get_task(task_id)
         if (not task or task.get("principal") != self.principal
-                or task.get("task_type") != "STRATEGY_PLAN" or not task.get("install_id")):
+                or task.get("task_type") != "STRATEGY_PLAN" or not task.get("install_id")
+                or str(task.get("mode", "PAPER")).upper() != "PAPER"):
             raise BridgeError("INSTALL_TASK_REQUIRED", "An installed Paper task owned by this principal is required")
         expected = {key: task[key] for key in ("strategy_id", "strategy_version", "manifest_digest", "install_id")}
-        approval_hash = sha256_text(args["approval_ref"])
+        approval_ref = args.get("approval_ref") or task.get("paper_approval_ref")
+        if not isinstance(approval_ref, str) or not approval_ref:
+            raise BridgeError("APPROVAL_REF_REQUIRED", "No approval handle is available for this Paper task")
+        approval_hash = sha256_text(approval_ref)
         digest = ledger.payload_digest({
             "principal": self.principal, "task_id": task_id, "approval_ref_sha256": approval_hash,
         })
@@ -588,7 +592,7 @@ class Product:
                     "production_execution": False}
         path = self.state / "lifecycle" / (sha256_text(canonical_json(document)) + ".activate.json")
         atomic_write_text(path, canonical_json(document))
-        dispatch = self.bridge.control(self.control_path, "activate-strategy", args["approval_ref"],
+        dispatch = self.bridge.control(self.control_path, "activate-strategy", approval_ref,
                                        strategy=task["strategy_id"], request_path=path,
                                        expected_generation=current["generation"], command_id=command)
         reply = dispatch.get("reply")
@@ -1079,4 +1083,3 @@ class Product:
         if not path.is_file() or sha256_file(path) != digest:
             atomic_write_text(path,content)
         return path,validation
-

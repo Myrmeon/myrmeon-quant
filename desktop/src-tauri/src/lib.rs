@@ -564,6 +564,25 @@ fn settings_probe(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeE
 }
 
 #[tauri::command]
+fn ai_permissions_get(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
+    with_bridge(&state, "settings.ai_permissions", json!({}), Ok)
+}
+
+#[tauri::command]
+fn ai_permissions_set(
+    state: tauri::State<'_, BridgeState>,
+    values: Value,
+    expected_revision: Option<String>,
+) -> Result<Value, BridgeError> {
+    with_bridge(
+        &state,
+        "settings.ai_permissions_set",
+        json!({ "values": values, "expected_revision": expected_revision }),
+        Ok,
+    )
+}
+
+#[tauri::command]
 fn accounts_status(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
     with_bridge(&state, "accounts.status", json!({}), Ok)
 }
@@ -1300,6 +1319,8 @@ pub fn run() {
             settings_update,
             settings_preferences,
             settings_probe,
+            ai_permissions_get,
+            ai_permissions_set,
             accounts_status,
             accounts_observations,
             accounts_refresh,

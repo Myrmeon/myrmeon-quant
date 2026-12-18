@@ -1,1 +1,1 @@
-{"schema":"myrmeon-mcp-grants/1","principal":"local-research","grants":[]}
+{"schema":"myrmeon-mcp-grants/1","principal":"local-research","grants":[{"grant_id":"ai-access","scopes":["research","paper"],"expires_at_ns":9223372036854775807,"source":"desktop-ai-access"}]}

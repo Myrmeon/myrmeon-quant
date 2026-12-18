@@ -30,8 +30,12 @@ class SessionEntryTests(TestCase):
         self.api = server.facade()
 
     def grant(self, *scopes):
+        selected = [capability for capability in ("research", "paper", "live_proposal") if capability in scopes]
+        if "paper" in selected and "research" not in selected:
+            selected.insert(0, "research")
         server.GRANT_FILE.write_text(json.dumps(dict(schema="myrmeon-mcp-grants/1",
-            principal="test", grants=[dict(grant_id="test", scopes=scopes, expires_at_ns=2**63-1)])))
+            principal="test", grants=[dict(grant_id="ai-access", source="desktop-ai-access",
+                                            scopes=selected, expires_at_ns=2**63-1)])))
 
     def session(self, **args):
         validate(server.SCHEMAS["get_session_context"], args)
@@ -214,7 +218,7 @@ class SessionEntryTests(TestCase):
         with patch.object(ledger,"page_task_summaries",side_effect=AssertionError), \
              patch.object(ledger,"iter_tasks",side_effect=AssertionError):
             self.assertEqual(self.session()["active_tasks_count"],1)
-            self.grant("deploy","research","data")
+            self.grant("paper")
             self.assertEqual(self.session()["active_tasks_count"],2)
             ledger.update_task("t1", state="INSTALL_REQUESTED")
             self.assertIn("INSTALL_RECEIPT_PENDING",self.session()["critical_alerts"])
@@ -239,7 +243,7 @@ class SessionEntryTests(TestCase):
             update("activate",2,title="ignored")
 
     def test_risk_rechecked_no_lifecycle(self):
-        self.grant("control","research")
+        self.grant("paper")
         server.CONTROL_CONFIG.touch()
         facts = dict(stopped=True,open_orders=2,unknown_orders=1,unresolved_liabilities=1)
         with patch.object(self.api,"_trusted_status",side_effect=[(facts,""),(None,"offline")]), \
@@ -251,7 +255,7 @@ class SessionEntryTests(TestCase):
                 known_context=first["known_context"])["critical_alerts"])
 
     def test_unresolved_control_and_recovery_barrier(self):
-        self.grant("control","research","data")
+        self.grant("paper")
         ledger = self.api.ledger
         ledger.begin("request_stop","cmd","b"*64,EFFECT_CONTROL)
         with patch.object(server,"FACADE",None):
@@ -288,4 +292,3 @@ class SessionEntryTests(TestCase):
         with patch.object(self.api.product,"call",return_value={"datasets":[]}) as call:
             server.dispatch_tool("list_datasets",{})
             call.assert_called_once()
-

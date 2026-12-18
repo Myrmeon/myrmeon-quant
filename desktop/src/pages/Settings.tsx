@@ -8,14 +8,16 @@ import { accountMarket, accountStatusLabel, accountStatusTone, faultMessage, mis
 import antLogo from "../assets/brand/ant-256.png";
 import wordmark from "../assets/brand/myrmeon-quant-wordmark.svg";
 import wordmarkDark from "../assets/brand/myrmeon-quant-wordmark-dark.svg";
+import { AiPermissionsPanel } from "./AiPermissions";
 
-type Section = "general" | "accounts" | "network" | "storage" | "compute" | "about";
+type Section = "general" | "access" | "accounts" | "network" | "storage" | "compute" | "about";
 
 const GITHUB_URL = "https://github.com/linz1900/myrmeon-quant";
 const RELEASES_URL = "https://github.com/linz1900/myrmeon-quant/releases";
 
-const SECTIONS: { id: Section; zh: string; en: string }[] = [
+const SECTIONS: { id: Section; zh?: string; en?: string; i18n?: string }[] = [
   { id: "general", zh: "常规", en: "General" },
+  { id: "access", i18n: "aiAccessTab" },
   { id: "accounts", zh: "交易账户", en: "Accounts" },
   { id: "network", zh: "网络连接", en: "Network" },
   { id: "storage", zh: "数据与存储", en: "Data & Storage" },
@@ -234,7 +236,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
             <button key={item.id} aria-current={section === item.id ? "page" : undefined}
                     className={section === item.id ? "settings-tab on" : "settings-tab"}
                     onClick={() => { setSection(item.id); setNotice(null); }}>
-              {language === "zh" ? item.zh : item.en}
+              {item.i18n ? t(language, item.i18n) : language === "zh" ? item.zh : item.en}
             </button>
           ))}
         </nav>
@@ -276,6 +278,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
               ])}
             </article>
           ) : null}
+
+          {section === "access" ? <AiPermissionsPanel language={language} /> : null}
 
           {section === "accounts" ? (
             <article>

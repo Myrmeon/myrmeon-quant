@@ -128,6 +128,12 @@ from myrmeon_mcp_lifecycle import (
 )
 from myrmeon_mcp_policy import (
     APPROVAL_REQUIRED,
+    BASE_TOOLS,
+    CAPABILITIES,
+    PAPER_TOOLS,
+    PUBLIC_TOOLS,
+    RETIRED_TOOLS,
+    TOOL_CAPABILITIES,
     TOOL_SCOPES,
     WORKBENCH_RESEARCH_READS,
     WORKBENCH_TOOLS,
@@ -517,11 +523,14 @@ SCHEMAS["submit_backtest"]["properties"].update({
     "spot_fees": product.schema({"basis":{"type":"string","enum":["QUOTE","BASE"]}}, ("basis",)),
 })
 DESCRIPTIONS["submit_backtest"] += " Submit a preset or a strategy and target_id. Use datasets to choose between multiple registered inputs for an alias or pin a checksum."
-DESCRIPTIONS["submit_strategy_plan"] = "Install a Paper strategy in the trusted Service. A valid operator delegation supplies first-install approval automatically. Supply approval_ref for individual approval or to replace a stopped version. Required grant: deploy. Allocations retain their existing capital authority."
+DESCRIPTIONS["submit_strategy_plan"] = "Install a Paper strategy in the trusted Service. Requires the AI capability paper (which includes research); no approval_ref is needed from the caller. The native Service still validates the exact manifest and all PAPER-only execution, risk, STOP and idempotency checks."
 TOOL_OBJECTS = [
     Tool(name=name, description=DESCRIPTIONS[name], input_schema=SCHEMAS[name])
     for name in TOOL_ORDER
 ]
+# Ordinary AI clients only ever see the three-capability surface and base helpers.
+# The local workbench still uses the older read-only projections from TOOL_OBJECTS.
+PUBLIC_TOOL_OBJECTS = tuple(tool for tool in TOOL_OBJECTS if tool.name in PUBLIC_TOOLS)
 
 WRITE_TOOLS = frozenset(
     ("submit_strategy_plan", "submit_backtest", "cancel_backtest", "request_stop", "request_recovery")
@@ -688,11 +697,41 @@ class ManagementFacade:
     # -- authorization -------------------------------------------------------
 
     def _authorize(self, tool: str, required: tuple[str, ...] | None = None):
+        scopes = required if required is not None else TOOL_CAPABILITIES.get(tool, ())
+        if required is None and tool not in TOOL_CAPABILITIES and tool not in BASE_TOOLS:
+            raise PolicyError("CAPABILITY_RETIRED", f"{tool} is not part of the AI capability model")
+        # New AI-facing checks are high-level capabilities.  A few legacy internal
+        # call sites still pass old names; those only operate on legacy data and are
+        # not reachable through the ordinary tools/list after this module loads.
+        if all(scope in CAPABILITIES for scope in scopes):
+            return self.grants.require_capabilities(tuple(scopes))
         scopes = required if required is not None else TOOL_SCOPES[tool]
         try:
             return self.grants.authorize(tuple(scopes))
         except PolicyError:
             raise
+
+    def _paper_lane(self) -> tuple[bool, str]:
+        """Confirm the selected control lane is PAPER before exposing paper tools."""
+        path = CONTROL_CONFIG.resolve()
+        try:
+            control = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            # Let the normal trusted-control error path report the missing lane;
+            # there is no live lane here to operate on.
+            return True, ""
+        except (OSError, ValueError):
+            return False, "The selected control configuration is unreadable; Paper tools are disabled."
+        mode = str(control.get("mode", "")).upper()
+        if not mode:
+            try:
+                service = json.loads((path.parent / "service.json").read_text(encoding="utf-8-sig"))
+                mode = str(service.get("mode", "")).upper()
+            except (OSError, ValueError):
+                mode = ""
+        if mode == "PAPER":
+            return True, ""
+        return False, "The AI paper capability only manages a PAPER lane; this control configuration is not Paper."
 
     # -- shared helpers ------------------------------------------------------
 
@@ -934,6 +973,7 @@ class ManagementFacade:
                 "install_id": registry_record.get("install_id"),
                 "stage_history": registry_record.get("stage_history", []),
                 "rejection": registry_record.get("rejection"),
+                "approval_used_sha256": registry_record.get("approval_used_sha256"),
                 "detail": detail,
             }
         )
@@ -1325,12 +1365,46 @@ class ManagementFacade:
     def _delegated_paper_approval(self, request: dict[str, Any]) -> tuple[str, ApprovalStore]:
         lane = CONTROL_CONFIG.resolve().parent
         store = lane / "approvals.json"
-        if (CONTROL_CONFIG.resolve().name != "control.json"
-                or (APPROVAL_FILE is not None and APPROVAL_FILE.resolve() != store)):
-            raise PolicyError("PAPER_DELEGATION_UNAVAILABLE", "Connect to the prepared Paper lane's control and approval files")
+        if CONTROL_CONFIG.resolve().name != "control.json":
+            raise PolicyError("PAPER_DELEGATION_UNAVAILABLE", "Connect to the prepared Paper lane's control file")
         operator_cli = ROOT / "scripts" / "Myrmeon.py"
         if not operator_cli.is_file():
             raise PolicyError("PAPER_DELEGATION_UNAVAILABLE", "Use the installed Myrmeon Paper operator entry point")
+        # The operator's current ``paper`` capability is the durable authorization
+        # for PAPER-only first installs.  The existing native delegation binding is
+        # still checked byte-for-byte by approve_paper and by the Rust service; it is
+        # derived here from the exact current service/control/venue files and
+        # generation.  No --delegate-paper-hours or manual approval_ref is required.
+        delegation_path = lane / "paper-delegation.json"
+        try:
+            service = json.loads((lane / "service.json").read_text(encoding="utf-8-sig"))
+            control = json.loads((lane / "control.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            raise PolicyError("PAPER_DELEGATION_UNAVAILABLE", "Paper service configuration is unreadable") from error
+        if (service.get("mode") != "PAPER" or control.get("mode") != "PAPER"
+                or not isinstance(service.get("venue"), dict) or "adapter" in service["venue"]):
+            raise PolicyError("PAPER_ONLY", "The AI paper capability only manages a prepared PAPER lane")
+        status, detail = self._trusted_status(timeout_s=10)
+        if not isinstance(status, dict) or type(status.get("auth_generation")) is not int:
+            raise PolicyError("PAPER_DELEGATION_UNAVAILABLE", "Trusted Paper service status is unavailable: " + detail)
+        generation = status["auth_generation"]
+        expires_at_ns = time.time_ns() + 300_000_000_000
+        try:
+            import hashlib
+            configuration = {}
+            for name in ("service.json", "control.json", "venue.json"):
+                with (lane / name).open("rb") as stream:
+                    configuration[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            delegation = {
+                "schema": "myrmeon-paper-install-delegation/1",
+                "configuration": configuration,
+                "auth_generation": generation,
+                "expires_at_ns": expires_at_ns,
+            }
+            prior = delegation_path.read_bytes() if delegation_path.exists() else None
+            atomic_write_text(delegation_path, canonical_json(delegation))
+        except (OSError, ValueError) as error:
+            raise PolicyError("PAPER_DELEGATION_UNAVAILABLE", "Cannot prepare the Paper capability delegation") from error
         try:
             reply = subprocess.run(
                 [sys.executable, operator_cli, "approve-paper", "--lane", lane, "--input", "-",
@@ -1344,6 +1418,16 @@ class ManagementFacade:
             return result["approval_ref"], ApprovalStore(store)
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             raise PolicyError("PAPER_DELEGATION_UNAVAILABLE", str(error)[:400]) from error
+        finally:
+            # Reuse the operator's original delegation bytes (if any); the temporary
+            # derivation lives only for this approval call.
+            try:
+                if prior is None:
+                    delegation_path.unlink(missing_ok=True)
+                else:
+                    delegation_path.write_bytes(prior)
+            except (OSError, UnboundLocalError):
+                pass
 
     def tool_submit_strategy_plan(self, arguments: dict[str, Any]) -> CallToolResult:
         tool = "submit_strategy_plan"
@@ -1533,8 +1617,6 @@ class ManagementFacade:
         try:
             store = self.approvals
             if approval_ref is None:
-                if arguments.get("prepare_only"):
-                    raise PolicyError("APPROVAL_REQUIRED", "Prepare-only uses an explicit approval for later activation")
                 approval_ref, store = self._delegated_paper_approval(request)
                 approval_sha = sha256_text(approval_ref)
             approval = store.verify(
@@ -1543,6 +1625,10 @@ class ManagementFacade:
                 digest=validation_digest,
                 required_scope=APPROVAL_REQUIRED[tool],
             )
+            # Keep the exact issued handle privately on the task so a later
+            # request_paper_activation can reuse it without asking the caller for
+            # approval_ref.  _task_public never includes this field.
+            self.ledger.update_task(task_id, paper_approval_ref=approval_ref)
         except PolicyError as error:
             receipt = self.ledger.commit(
                 tool,
@@ -2285,11 +2371,10 @@ class ManagementFacade:
                 "get_task", "TASK_NOT_FOUND", f"no task {arguments['task_id']}"
             )
         backtest = task.get("task_type") == "BACKTEST"
+        if not backtest and str(task.get("mode", "PAPER")).upper() != "PAPER":
+            return _tool_error("get_task", "PAPER_ONLY", "get_task only exposes BACKTEST or PAPER tasks to AI capabilities")
         if not (self.local_workbench and backtest):
-            try:
-                self._authorize("get_task")
-            except PolicyError:
-                self._authorize("get_task", ("research", "data") if backtest else ("deploy",))
+            self._authorize("get_task", ("research",) if backtest else ("paper",))
         # Reconcile the queried task only. Current Backtests are finalized by their Supervisor.
         task = self.ledger.refresh_backtest(task)
         task = self._reconcile_strategy_task(task) or task
@@ -2501,7 +2586,8 @@ class ManagementFacade:
 
     def _granted_scopes(self) -> list[str]:
         try:
-            return self.grants.granted_scopes()
+            state = self.grants.capability_state()
+            return [capability for capability in CAPABILITIES if state.get(capability) is True]
         except PolicyError:
             return []
 
@@ -2670,6 +2756,9 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     instance=facade()
     if instance.local_workbench and name not in WORKBENCH_TOOLS:
         return _tool_error(name, "PERMISSION_DENIED", "Tool is unavailable in the local workbench")
+    if name in RETIRED_TOOLS or (not instance.local_workbench and name not in PUBLIC_TOOLS):
+        return _tool_error(name, "CAPABILITY_RETIRED",
+                           "This tool is not part of the AI capability model. Use research, paper or live_proposal.")
     if name not in ("get_session_context", "read_research_method", "update_research_objective", "propose_contract", "open_workbench"):
         instance.ensure_recovered()
     # No blanket writer transaction here: pure reads (get_task/read_backtest_result/
@@ -2753,6 +2842,10 @@ def _capital_tool(instance, name, arguments):
 
 
 def _dispatch(instance, name, arguments):
+    if not instance.local_workbench and name in PAPER_TOOLS and name != "get_task":
+        paper_lane, reason = instance._paper_lane()
+        if not paper_lane:
+            return _tool_error(name, "PAPER_ONLY", reason)
     if name == "open_workbench":
         instance._authorize(name)
         environ = os.environ
@@ -2853,7 +2946,7 @@ def _dispatch(instance, name, arguments):
                 raise
             grant = {"granted_scopes": [], "expires_at_ns": None}
         allowed = set()
-        for required, kind in ((("research", "data"), "BACKTEST"), (("deploy",), "STRATEGY_PLAN")):
+        for required, kind in ((("research",), "BACKTEST"), (("paper",), "STRATEGY_PLAN")):
             try:
                 instance._authorize(name, required)
             except PolicyError:
@@ -2990,9 +3083,10 @@ _FORBIDDEN_NAME = re.compile(
 async def on_list_tools(
     ctx: ServerRequestContext, params: PaginatedRequestParams | None
 ) -> ListToolsResult:
-    tools = TOOL_OBJECTS
     if facade().local_workbench:
-        tools = [tool for tool in tools if tool.name in WORKBENCH_TOOLS]
+        tools = [tool for tool in TOOL_OBJECTS if tool.name in WORKBENCH_TOOLS]
+    else:
+        tools = list(PUBLIC_TOOL_OBJECTS)
     return ListToolsResult(tools=tools)
 
 
@@ -3000,6 +3094,9 @@ async def on_call_tool(
     ctx: ServerRequestContext, params: CallToolRequestParams
 ) -> CallToolResult:
     name = params.name
+    if name in RETIRED_TOOLS:
+        return _tool_error(name, "CAPABILITY_RETIRED",
+                           "This tool is not part of the AI capability model. Use research, paper or live_proposal.")
     if name not in SCHEMAS:
         if _FORBIDDEN_NAME.search(name):
             raise MCPError(

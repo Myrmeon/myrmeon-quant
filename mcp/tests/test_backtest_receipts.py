@@ -16,7 +16,7 @@ class BacktestReceiptTests(TestCase):
     def instance(self, receipt, *, local=True, research=True):
         obj = Mock(local_workbench=local)
         def authorize(name, required=None):
-            if required == ("deploy",) or required == ("research", "data") and not research:
+            if required == ("paper",) or required == ("research",) and not research:
                 raise PolicyError("PERMISSION_DENIED")
             return {"granted_scopes": ["research", "data"] if research else [], "expires_at_ns": 123}
         obj._authorize.side_effect = authorize

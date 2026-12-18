@@ -760,6 +760,7 @@ def lifecycle_flags(record: dict[str, Any] | None) -> dict[str, Any]:
         "production_execution": False,
         "no_inherited_positions": bool(record.get("no_inherited_positions", True)),
         "controllable": bool(record.get("strategy_id")),
+        "approval_used_sha256": record.get("approval_used_sha256"),
         "protocol": CONTROL_PROTOCOL_VERSION,
     }
 

@@ -1073,7 +1073,10 @@ def _require_lane_reader():
     if not principal or not (grant_path or config_root):
         raise BridgeFault("LANE_ACCESS_DENIED")
     try:
-        GrantStore(Path(grant_path) if grant_path else config_root / "grants.json", principal).authorize(("control",))
+        # The desktop's own local lane projections belong to the operator, not to
+        # the three AI capability switches. Only validate the shared grant document;
+        # turning AI Paper off must not hide the operator's lane views.
+        GrantStore(Path(grant_path) if grant_path else config_root / "grants.json", principal).capability_state()
     except PolicyError as error:
         raise BridgeFault(error.code) from error
     return principal
@@ -1836,6 +1839,47 @@ def _control(*arguments, timeout=20):
         raise BridgeFault("ACCOUNT_REPLY_INVALID", str(error)) from error
 
 
+def _ai_permission_binding():
+    principal = _env("MYRMEON_MCP_PRINCIPAL")
+    config_root = _install_config_root()
+    if not principal or config_root is None:
+        raise BridgeFault("AI_PERMISSIONS_UNAVAILABLE", "Launch Myrmeon through its installed launcher so ConfigRoot and the principal are available.")
+    grant_path = _env("MYRMEON_MCP_GRANT_FILE")
+    return Path(grant_path) if grant_path else Path(config_root) / "grants.json", principal
+
+
+def ai_permissions_get(_params):
+    """Read the three AI capability booleans; never exposes raw scope lists."""
+    from myrmeon_mcp_policy import PolicyError, read_capability_state
+
+    path, principal = _ai_permission_binding()
+    try:
+        return read_capability_state(path, principal)
+    except PolicyError as error:
+        raise BridgeFault(error.code, error.detail) from error
+
+
+def ai_permissions_set(params):
+    """Atomically write research/paper/live_proposal to the one shared grants.json."""
+    from myrmeon_mcp_policy import PolicyError, set_capability_state
+
+    if not isinstance(params, dict):
+        raise BridgeFault("AI_PERMISSIONS_INVALID", "Expected capability values")
+    values = {name: params.get(name) for name in ("research", "paper", "live_proposal")}
+    if set(params) - {"research", "paper", "live_proposal", "expected_revision"}:
+        raise BridgeFault("AI_PERMISSIONS_INVALID", "Only the three AI capability booleans are accepted")
+    if any(type(value) is not bool for value in values.values()):
+        raise BridgeFault("AI_PERMISSIONS_INVALID", "research, paper and live_proposal must be booleans")
+    expected = params.get("expected_revision")
+    if expected is not None and not isinstance(expected, str):
+        raise BridgeFault("AI_PERMISSIONS_INVALID", "expected_revision must be a string")
+    path, principal = _ai_permission_binding()
+    try:
+        return set_capability_state(path, principal, values, expected_revision=expected)
+    except PolicyError as error:
+        raise BridgeFault(error.code, error.detail) from error
+
+
 def accounts_status(_params):
     document = _control("credentials", "status")
     rows = [{
@@ -2159,6 +2203,8 @@ METHODS = {
     "settings.update": settings_update,
     "settings.preferences": settings_preferences,
     "settings.probe": settings_probe,
+    "settings.ai_permissions": ai_permissions_get,
+    "settings.ai_permissions_set": ai_permissions_set,
     "accounts.status": accounts_status,
     "accounts.observations": accounts_observations,
     "accounts.refresh": accounts_refresh,

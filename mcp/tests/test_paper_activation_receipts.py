@@ -174,6 +174,12 @@ class PaperActivationReceiptTests(unittest.TestCase):
         self.assert_error(facade, ledger, "UNSAFE_RETRY_REFUSED")
         self.assert_attempts(1)
 
+    def test_paper_capability_activation_reuses_install_approval_without_approval_ref(self):
+        self.ledger.update_task(TASK["task_id"], paper_approval_ref=APPROVAL)
+        result = self.product.call(TOOL, {"task_id": TASK["task_id"], "command_id": "resume-fixture"}, self.ledger)
+        self.assertEqual(result["current"]["status"], "ACTIVE")
+        self.assert_attempts(1)
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--crash-activation":

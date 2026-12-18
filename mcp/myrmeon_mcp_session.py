@@ -198,7 +198,7 @@ def allowed(instance, *scopes):
 
 
 def risk_summary(instance, control_path, alerts):
-    if not allowed(instance, "control"):
+    if not allowed(instance, "paper"):
         return {"state": "UNAUTHORIZED"}
     if not control_path.is_file():
         return {"state": "NOT_CONFIGURED"}
@@ -265,14 +265,14 @@ def session(instance, args, data_root, config, control_path, principal):
         info["research"] = "UNAUTHORIZED"
     types = set()
     info["backtest_service"] = "UNAUTHORIZED"
-    if allowed(instance, "research", "data"):
+    if allowed(instance, "research"):
         types.add("BACKTEST")
         try:
             info["backtest_service"] = "ONLINE" if instance.ledger.backtest_service_online() else "OFFLINE"
         except OSError:
             info["backtest_service"] = "UNKNOWN"
             alerts.add("BACKTEST_STATUS_UNAVAILABLE")
-    if allowed(instance, "deploy"):
+    if allowed(instance, "paper"):
         types.add("STRATEGY_PLAN")
     info["control"] = risk_summary(instance, control_path, alerts)
     try:
@@ -283,4 +283,3 @@ def session(instance, args, data_root, config, control_path, principal):
         info["active_tasks_count"] = None
     info["critical_alerts"] = sorted(alerts)
     return info
-

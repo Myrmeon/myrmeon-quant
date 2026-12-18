@@ -30,8 +30,12 @@ class WorkspaceTests(TestCase):
         self.api = server.facade()
 
     def grant(self, *scopes):
+        selected = [capability for capability in ("research", "paper", "live_proposal") if capability in scopes]
+        if "paper" in selected and "research" not in selected:
+            selected.insert(0, "research")
         server.GRANT_FILE.write_text(json.dumps(dict(schema="myrmeon-mcp-grants/1",
-            principal="test", grants=[dict(grant_id="test", scopes=scopes, expires_at_ns=2**63-1)])))
+            principal="test", grants=[dict(grant_id="ai-access", source="desktop-ai-access",
+                                            scopes=selected, expires_at_ns=2**63-1)])))
 
     def session(self, **args):
         validate(server.SCHEMAS["get_session_context"], args)

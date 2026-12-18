@@ -26,12 +26,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
-SCOPES = ("research", "data", "deploy", "capital", "control", "execute_once", "capital_use", "capital_manage", "risk_select")
+SCOPES = ("research", "data", "deploy", "capital", "control", "execute_once", "capital_use", "capital_manage", "risk_select", "paper", "live_proposal")
 CAPITAL_SCOPES = frozenset({"capital_use", "capital_manage", "risk_select"})
+
+#: The only AI capabilities exposed to users.  The older names remain readable
+#: for migration/audit only and never grant a new capability by themselves.
+CAPABILITIES = ("research", "paper", "live_proposal")
+DEFAULT_CAPABILITIES = {"research": True, "paper": True, "live_proposal": False}
+CAPABILITY_GRANT_ID = "ai-access"
+CAPABILITY_SOURCE = "desktop-ai-access"
+LEGACY_SCOPES = frozenset(set(SCOPES) - set(CAPABILITIES))
 
 GRANT_SCHEMA = "myrmeon-mcp-grants/1"
 APPROVAL_SCHEMA = "myrmeon-mcp-approvals/1"
@@ -185,6 +194,70 @@ class GrantStore:
             detail = f"principal {self.principal!r} lacks required scopes {list(required_scopes)!r}; granted {granted!r}"
         raise PolicyError("PERMISSION_DENIED", detail)
 
+    def capability_state(self) -> dict[str, Any]:
+        """Read the three user capabilities from the current file, without caching.
+
+        A managed ``ai-access`` grant is authoritative when present; this keeps an
+        explicit all-off selection off even if a legacy grant remains in the file.
+        Before migration, legacy research/data maps to research only.  Other legacy
+        scopes (deploy/control/capital/etc.) grant nothing.  A valid but empty grant
+        document is a fresh install and has the documented defaults; a missing,
+        malformed or expired document fails closed.
+        """
+        document = self._load()
+        now = self._now_ns if self._now_ns is not None else time.time_ns()
+        grants = document["grants"]
+        managed = [grant for grant in grants
+                   if grant.get("grant_id") == CAPABILITY_GRANT_ID or grant.get("source") == CAPABILITY_SOURCE]
+        active = [grant for grant in grants if int(grant["expires_at_ns"]) > now]
+        if managed:
+            active_managed = [grant for grant in managed if int(grant["expires_at_ns"]) > now]
+            enabled = {capability: any(capability in grant["scopes"] for grant in active_managed)
+                       for capability in CAPABILITIES}
+            other_active = [grant for grant in active if grant not in managed]
+            migration = any(set(grant["scopes"]) & (LEGACY_SCOPES | {"research"}) for grant in other_active)
+            return {**enabled, "configured": True, "migration_required": migration}
+        if active:
+            scopes = set().union(*(set(grant["scopes"]) for grant in active))
+            # The normal pre-capability grant was exactly research+data.  Migrate
+            # that ordinary profile to the fresh-install defaults (research and
+            # Paper on, live proposals off).  A grant carrying any additional
+            # legacy operator scope is not silently upgraded.
+            if scopes <= {"research", "data"}:
+                return {**DEFAULT_CAPABILITIES, "configured": False, "migration_required": True}
+            return {
+                "research": bool(scopes & {"research", "data"}),
+                "paper": False,
+                "live_proposal": False,
+                "configured": False,
+                "migration_required": True,
+            }
+        if not grants:
+            return {**DEFAULT_CAPABILITIES, "configured": False, "migration_required": False}
+        # Expired or otherwise unusable legacy entries never revive defaults.
+        return {**{capability: False for capability in CAPABILITIES}, "configured": False, "migration_required": bool(grants)}
+
+    def require_capabilities(self, required: tuple[str, ...] | list[str] = ()) -> dict[str, Any]:
+        """Authorize high-level AI capabilities for this call (current file every time)."""
+        for capability in required:
+            if capability not in CAPABILITIES:
+                raise PolicyError("INVALID_CAPABILITY", f"unknown AI capability {capability!r}")
+        state = self.capability_state()
+        missing = [capability for capability in required if state[capability] is not True]
+        if missing:
+            raise PolicyError("PERMISSION_DENIED", "AI capability is off: " + ", ".join(missing))
+        document = self._load()
+        granted = [capability for capability in CAPABILITIES if state[capability]]
+        managed = [grant for grant in document["grants"]
+                   if grant.get("grant_id") == CAPABILITY_GRANT_ID or grant.get("source") == CAPABILITY_SOURCE]
+        chosen = managed[0] if managed else (document["grants"][0] if document["grants"] else None)
+        return {
+            "grant_id": (chosen or {}).get("grant_id") or "ai-default",
+            "scopes": granted,
+            "granted_scopes": granted,
+            "expires_at_ns": (chosen or {}).get("expires_at_ns", 9223372036854775807),
+        }
+
 
 class ApprovalStore:
     """Read-only view of external Parent/operator approvals."""
@@ -297,3 +370,177 @@ TASK_OWNER_SCOPE = {
     "STRATEGY_PLAN": "deploy",
     "BACKTEST": "research",
 }
+
+# ---------------------------------------------------------------------------
+# User-facing AI capabilities (the only permission model MCP exposes).
+# ---------------------------------------------------------------------------
+
+#: Tools that need no capability beyond a readable grant document.
+BASE_TOOLS = frozenset({"get_session_context", "get_local_activity", "open_workbench"})
+
+RESEARCH_TOOLS = frozenset({
+    "update_research_objective", "list_components", "list_market_sources",
+    "validate_strategy_manifest", "submit_backtest", "cancel_backtest",
+    "get_storage_usage", "set_storage_retention", "read_research_method",
+    "run_interval_series", "read_interval_series", "run_interval_portfolio",
+    "run_interval_backtest", "read_interval_result",
+    "discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
+    "list_datasets", "get_dataset_quality", "read_market_history", "get_market_snapshot",
+    "list_market_captures", "read_market_capture", "read_recent_market",
+    "get_strategy_language", "compose_strategy", "get_component_plan",
+    "list_backtest_versions", "list_backtest_runs", "prepare_backtest_data",
+    "read_backtest_result", "register_research_experiment", "list_research_experiments",
+    "read_research_experiment", "record_prediction_books", "list_prediction_segments",
+    "select_prediction_segment", "read_event_study", "freeze_prediction_study",
+    "run_prediction_study", "read_prediction_study", "prepare_backtest_example",
+    "register_backtest_dataset", "register_backtest_target", "get_task",
+})
+
+#: Paper management is PAPER-only.  get_task is handled dynamically by task type.
+PAPER_TOOLS = frozenset({
+    "submit_strategy_plan", "request_paper_activation", "get_paper_strategy",
+    "get_strategy_versions", "get_task", "status", "system_status", "request_stop",
+})
+
+LIVE_PROPOSAL_TOOLS = frozenset({"propose_contract"})
+
+CAPABILITY_TOOLS = {
+    "research": RESEARCH_TOOLS,
+    "paper": PAPER_TOOLS,
+    "live_proposal": LIVE_PROPOSAL_TOOLS,
+}
+
+#: Tool -> acceptable capabilities (any one).  ``get_task`` is narrowed per task type
+#: by the server so a research grant cannot read a Paper task and vice versa.
+TOOL_CAPABILITIES: dict[str, tuple[str, ...]] = {}
+for _capability, _tools in CAPABILITY_TOOLS.items():
+    for _tool in _tools:
+        TOOL_CAPABILITIES[_tool] = (*TOOL_CAPABILITIES.get(_tool, ()), _capability)
+
+#: Ordinary AI MCP never lists these old operator/scoped capabilities.
+RETIRED_TOOLS = frozenset({
+    "submit_single_contract", "risk_select", "risk_status", "capital_status",
+    "capital_allocate", "capital_split", "capital_top_up", "capital_set_profit_policy",
+    "capital_settle_profit", "capital_preflight_contract", "capital_activate_contract",
+    "request_recovery",
+})
+
+PUBLIC_TOOLS = BASE_TOOLS | frozenset(TOOL_CAPABILITIES)
+
+
+MAX_GRANT_EXPIRES_AT_NS = 9223372036854775807
+
+
+def read_capability_state(path: Path, principal: str) -> dict[str, Any]:
+    """Read the bridge-visible AI permission state and its optimistic revision."""
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise PolicyError("GRANTS_STORE_MISSING", str(path)) from exc
+    except OSError as exc:
+        raise PolicyError("GRANTS_STORE_UNREADABLE", f"{path}: {exc}") from exc
+    state = GrantStore(path, principal).capability_state()
+    result = {capability: bool(state[capability]) for capability in CAPABILITIES}
+    result.update(configured=bool(state.get("configured")), migration_required=bool(state.get("migration_required")),
+                  revision=hashlib.sha256(raw).hexdigest())
+    return result
+
+
+def set_capability_state(path: Path, principal: str, values: dict[str, bool], *,
+                         expected_revision: str | None = None, now_ns: int | None = None,
+                         audit_path: Path | None = None) -> dict[str, Any]:
+    """Atomically replace the user-selected capabilities in grants.json.
+
+    This is the single writer used by the desktop bridge.  Legacy grants are backed up
+    before being removed from the active list; unrelated grants and unknown fields are
+    preserved.  Paper automatically enables research, never the inverse.
+    """
+    from myrmeon_mcp_ledger import atomic_write_text, file_lock
+
+    if not isinstance(values, dict) or set(values) != set(CAPABILITIES) or any(
+            type(values.get(capability)) is not bool for capability in CAPABILITIES):
+        raise PolicyError("INVALID_CAPABILITIES", "Provide boolean research, paper and live_proposal values")
+    normalized = {capability: values[capability] for capability in CAPABILITIES}
+    if normalized["paper"] and not normalized["research"]:
+        normalized["research"] = True
+    path = Path(path)
+    now = time.time_ns() if now_ns is None else now_ns
+    audit_path = Path(audit_path) if audit_path is not None else path.parent / "ai-permissions-audit.jsonl"
+    lock_path = path.with_name(path.name + ".lock")
+    with file_lock(lock_path):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError as exc:
+            raise PolicyError("GRANTS_STORE_MISSING", str(path)) from exc
+        except OSError as exc:
+            raise PolicyError("GRANTS_STORE_UNREADABLE", f"{path}: {exc}") from exc
+        revision = hashlib.sha256(raw).hexdigest()
+        if expected_revision is not None and expected_revision != revision:
+            raise PolicyError("GRANT_CONFLICT", "AI permissions changed elsewhere; refresh and try again")
+        store = GrantStore(path, principal, now_ns=now)
+        # _load validates the schema, principal, scopes and expiry fields.
+        try:
+            previous = store.capability_state()
+        except (ValueError, TypeError, KeyError) as exc:
+            raise PolicyError("GRANTS_STORE_INVALID", str(exc)) from exc
+        old_values = {capability: bool(previous[capability]) for capability in CAPABILITIES}
+        if old_values == normalized and previous.get("configured") and not previous.get("migration_required"):
+            return {**normalized, "configured": True, "migration_required": False,
+                    "revision": revision, "changed": False}
+        try:
+            document = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise PolicyError("GRANTS_STORE_INVALID", f"{path}: {exc}") from exc
+        grants = document["grants"]
+        managed = [grant for grant in grants
+                   if grant.get("grant_id") == CAPABILITY_GRANT_ID or grant.get("source") == CAPABILITY_SOURCE]
+        expires_at = MAX_GRANT_EXPIRES_AT_NS
+        if managed and isinstance(managed[0].get("expires_at_ns"), int) and managed[0]["expires_at_ns"] > now:
+            expires_at = min(expires_at, managed[0]["expires_at_ns"])
+        entry = dict(managed[0]) if managed else {}
+        entry.update({
+            "grant_id": entry.get("grant_id") if isinstance(entry.get("grant_id"), str) else CAPABILITY_GRANT_ID,
+            "scopes": [capability for capability in CAPABILITIES if normalized[capability]],
+            "expires_at_ns": expires_at,
+            "source": CAPABILITY_SOURCE,
+            "updated_at_ns": now,
+        })
+        # Unknown fields on unrelated grants are retained verbatim.  Every grant that
+        # carried a recognized old/capability scope was part of the legacy selection
+        # and is archived in the backup rather than left as an alternate authority.
+        unrelated = [grant for grant in grants
+                     if not (set(grant.get("scopes", [])) & set(SCOPES))]
+        document["grants"] = [entry, *unrelated]
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now / 1_000_000_000))
+        backup = path.with_name(f"{path.name}.bak-{stamp}")
+        suffix = 1
+        while backup.exists():
+            backup = path.with_name(f"{path.name}.bak-{stamp}-{suffix}")
+            suffix += 1
+        backup.write_bytes(raw)
+        atomic_write_text(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+        updated = GrantStore(path, principal, now_ns=now).capability_state()
+        result = {capability: bool(updated[capability]) for capability in CAPABILITIES}
+        result.update(configured=bool(updated.get("configured")),
+                      migration_required=bool(updated.get("migration_required")),
+                      revision=hashlib.sha256(path.read_bytes()).hexdigest(), changed=True,
+                      backup=backup.name)
+        # Local, non-secret audit trail.  A failure to append the audit does not undo
+        # the already durable grants write, but is reported to the caller.
+        record = {
+            "schema": "myrmeon-ai-permissions-audit/1",
+            "at_ns": now, "principal": principal, "source": "desktop", "operator": os.environ.get("USERNAME") or "local-operator",
+            "old": old_values, "new": normalized, "migration": bool(previous.get("migration_required")),
+            "backup": backup.name,
+        }
+        try:
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with audit_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as error:
+            result["audit_error"] = f"{type(error).__name__}: {error}"
+        result["audit_path"] = str(audit_path)
+        return result

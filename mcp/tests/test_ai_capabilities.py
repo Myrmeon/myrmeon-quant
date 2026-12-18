@@ -1,0 +1,314 @@
+"""The three-capability AI permission model and the single grants.json writer."""
+import json
+import os
+import asyncio
+from pathlib import Path
+import tempfile
+from unittest import TestCase
+from unittest.mock import patch
+import hashlib
+
+import myrmeon_mcp_policy as policy
+import myrmeon_mcp_server as server
+from myrmeon_mcp_policy import (
+    CAPABILITIES, CAPABILITY_GRANT_ID, DEFAULT_CAPABILITIES, GrantStore, PolicyError,
+    CAPABILITY_TOOLS, PUBLIC_TOOLS, RETIRED_TOOLS, TOOL_CAPABILITIES,
+    read_capability_state, set_capability_state,
+)
+
+
+MAX = 9223372036854775807
+
+
+def document(scopes, grant_id="legacy-grant", extra=None):
+    grant = {"grant_id": grant_id, "scopes": list(scopes), "expires_at_ns": MAX}
+    if extra:
+        grant.update(extra)
+    return {"schema": "myrmeon-mcp-grants/1", "principal": "local-research", "grants": [grant]}
+
+
+class CapabilityTests(TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="myrmeon-ai-cap-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "grants.json"
+
+    def write(self, value):
+        self.path.write_text(json.dumps(value), encoding="utf-8")
+        return self.path
+
+    def state(self):
+        return read_capability_state(self.path, "local-research")
+
+    def test_fresh_install_defaults_enable_research_and_paper_only(self):
+        self.write({"schema": "myrmeon-mcp-grants/1", "principal": "local-research", "grants": []})
+        state = self.state()
+        self.assertEqual({key: state[key] for key in CAPABILITIES}, DEFAULT_CAPABILITIES)
+        self.assertEqual(DEFAULT_CAPABILITIES, {"research": True, "paper": True, "live_proposal": False})
+        self.assertFalse(state["migration_required"])
+        self.assertEqual(GrantStore(self.path, "local-research").require_capabilities(("research",))["granted_scopes"],
+                         ["research", "paper"])
+        with self.assertRaises(PolicyError):
+            GrantStore(self.path, "local-research").require_capabilities(("live_proposal",))
+
+    def test_only_research_only_live_and_paper_combinations(self):
+        # Explicit managed selections: any subset is representable.
+        for scopes in (["research"], ["live_proposal"], ["paper"], ["research", "live_proposal"],
+                       ["paper", "live_proposal"], []):
+            value = {cap: cap in scopes for cap in CAPABILITIES}
+            self.write(document(scopes, CAPABILITY_GRANT_ID, {"source": "desktop-ai-access"}))
+            state = self.state()
+            self.assertEqual({cap: state[cap] for cap in CAPABILITIES}, value)
+        self.write(document([], CAPABILITY_GRANT_ID, {"source": "desktop-ai-access"}))
+        with self.assertRaises(PolicyError) as denied:
+            GrantStore(self.path, "local-research").require_capabilities(("research",))
+        self.assertEqual(denied.exception.code, "PERMISSION_DENIED")
+        # Base tools remain available while every AI capability is off.
+        self.assertEqual(GrantStore(self.path, "local-research").require_capabilities(())["granted_scopes"], [])
+
+    def test_legacy_research_data_profile_migrates_to_defaults_without_live(self):
+        self.write(document(["research", "data"]))
+        state = self.state()
+        self.assertEqual((state["research"], state["paper"], state["live_proposal"], state["migration_required"]),
+                         (True, True, False, True))
+        for old in (["deploy"], ["control"], ["execute_once"]):
+            self.write(document(old))
+            state = self.state()
+            self.assertFalse(any(state[cap] for cap in CAPABILITIES), old)
+            self.assertTrue(state["migration_required"])
+            with self.assertRaises(PolicyError):
+                GrantStore(self.path, "local-research").require_capabilities(("paper",))
+
+    def test_missing_corrupt_expired_are_fail_closed(self):
+        with self.assertRaises(PolicyError):
+            self.state()
+        self.path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(PolicyError):
+            self.state()
+        self.write({"schema": "wrong", "principal": "local-research", "grants": []})
+        with self.assertRaises(PolicyError):
+            self.state()
+        self.write({"schema": "myrmeon-mcp-grants/1", "principal": "local-research",
+                    "grants": [{"grant_id": "x", "scopes": ["research"], "expires_at_ns": 1}]})
+        state = self.state()
+        self.assertFalse(any(state[cap] for cap in CAPABILITIES))
+
+    def test_switch_off_takes_effect_without_restart(self):
+        self.write({"schema": "myrmeon-mcp-grants/1", "principal": "local-research", "grants": []})
+        store = GrantStore(self.path, "local-research")
+        self.assertTrue(store.require_capabilities(("research",)))
+        set_capability_state(self.path, "local-research",
+                             {"research": False, "paper": False, "live_proposal": True})
+        # Same GrantStore object, fresh read: no cached authorization.
+        self.assertTrue(store.require_capabilities(("live_proposal",)))
+        with self.assertRaises(PolicyError):
+            store.require_capabilities(("research",))
+        set_capability_state(self.path, "local-research",
+                             {"research": False, "paper": False, "live_proposal": False})
+        with self.assertRaises(PolicyError):
+            store.require_capabilities(("live_proposal",))
+
+    def test_writer_normalizes_dependency_and_audits_atomically(self):
+        self.write({"schema": "myrmeon-mcp-grants/1", "principal": "local-research", "grants": [],
+                    "operator_note": "keep me"})
+        result = set_capability_state(self.path, "local-research",
+                                      {"research": False, "paper": True, "live_proposal": False},
+                                      now_ns=1_800_000_000_000_000_000)
+        self.assertTrue(result["research"] and result["paper"] and not result["live_proposal"])
+        self.assertTrue(result["changed"])
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["operator_note"], "keep me")
+        self.assertEqual(saved["principal"], "local-research")
+        managed = [g for g in saved["grants"] if g["grant_id"] == CAPABILITY_GRANT_ID][0]
+        self.assertEqual(managed["scopes"], ["research", "paper"])
+        self.assertEqual(managed["expires_at_ns"], MAX)
+        self.assertEqual(Path(result["audit_path"]).read_text(encoding="utf-8").count("\n"), 1)
+        audit = json.loads(Path(result["audit_path"]).read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(audit["new"], {"research": True, "paper": True, "live_proposal": False})
+        self.assertTrue((self.root / result["backup"]).is_file())
+        # An explicit all-off state is preserved (not mistaken for a fresh default).
+        off = set_capability_state(self.path, "local-research",
+                                   {"research": False, "paper": False, "live_proposal": False},
+                                   expected_revision=result["revision"],
+                                   now_ns=1_800_000_000_000_000_001)
+        self.assertFalse(any(off[cap] for cap in CAPABILITIES))
+        self.assertFalse(read_capability_state(self.path, "local-research")["migration_required"])
+
+    def test_writer_preserves_unrelated_grant_and_unknown_fields(self):
+        data = document(["deploy", "control"], "old")
+        data["grants"].append({"grant_id": "unrelated", "scopes": [], "expires_at_ns": MAX,
+                               "vendor_field": {"keep": True}})
+        self.write(data)
+        result = set_capability_state(self.path, "local-research",
+                                      {"research": True, "paper": False, "live_proposal": False})
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertTrue(any(g["grant_id"] == "unrelated" and g["vendor_field"] == {"keep": True} for g in saved["grants"]))
+        self.assertFalse(any(g["grant_id"] == "old" for g in saved["grants"]))
+        self.assertTrue((self.root / result["backup"]).read_text(encoding="utf-8").startswith("{"))
+
+    def test_revision_conflict_does_not_overwrite(self):
+        self.write({"schema": "myrmeon-mcp-grants/1", "principal": "local-research", "grants": []})
+        first = set_capability_state(self.path, "local-research",
+                                     {"research": True, "paper": False, "live_proposal": False})
+        before = self.path.read_bytes()
+        with self.assertRaises(PolicyError) as conflict:
+            set_capability_state(self.path, "local-research",
+                                 {"research": True, "paper": False, "live_proposal": True},
+                                 expected_revision="0" * 64)
+        self.assertEqual(conflict.exception.code, "GRANT_CONFLICT")
+        self.assertEqual(self.path.read_bytes(), before)
+        # Later expiry on an existing managed grant is never extended.
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        data["grants"][0]["expires_at_ns"] = 1_800_000_000_000_000_999
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        limited = set_capability_state(self.path, "local-research",
+                                       {"research": True, "paper": True, "live_proposal": False},
+                                       now_ns=1_800_000_000_000_000_000)
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["grants"][0]["expires_at_ns"], 1_800_000_000_000_000_999)
+        self.assertTrue(limited["paper"])
+
+    def test_public_catalog_is_three_capabilities_and_retired_are_hidden(self):
+        public = {tool.name for tool in server.PUBLIC_TOOL_OBJECTS}
+        self.assertEqual(public, set(PUBLIC_TOOLS))
+        self.assertFalse(public & set(RETIRED_TOOLS))
+        self.assertEqual({name for name, caps in TOOL_CAPABILITIES.items() if "live_proposal" in caps},
+                         {"propose_contract"})
+        for retired in ("capital_allocate", "capital_status", "risk_select", "request_recovery",
+                        "submit_single_contract", "capital_activate_contract"):
+            self.assertNotIn(retired, public)
+        self.assertIn("submit_strategy_plan", CAPABILITY_TOOLS["paper"])
+        self.assertIn("request_paper_activation", CAPABILITY_TOOLS["paper"])
+        self.assertIn("compose_strategy", CAPABILITY_TOOLS["research"])
+        self.assertIn("research", TOOL_CAPABILITIES["get_task"])
+        self.assertIn("paper", TOOL_CAPABILITIES["get_task"])
+
+
+class ServerCapabilityAuthorizationTests(TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="myrmeon-ai-server-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "grants.json"
+        self.facade = object.__new__(server.ManagementFacade)
+        self.facade.local_workbench = False
+        self.facade.grants = GrantStore(self.path, "local-research")
+
+    def write(self, scopes, managed=True):
+        grant = {"grant_id": CAPABILITY_GRANT_ID if managed else "old", "scopes": scopes,
+                 "expires_at_ns": MAX}
+        if managed:
+            grant["source"] = "desktop-ai-access"
+        self.path.write_text(json.dumps({"schema": "myrmeon-mcp-grants/1",
+                                         "principal": "local-research", "grants": [grant]}), encoding="utf-8")
+
+    def test_authorize_uses_capabilities_not_old_scope_names(self):
+        self.write(["research", "paper"])
+        self.assertTrue(self.facade._authorize("compose_strategy"))
+        self.assertTrue(self.facade._authorize("submit_strategy_plan"))
+        with self.assertRaises(PolicyError):
+            self.facade._authorize("propose_contract")
+        with self.assertRaises(PolicyError):
+            self.facade._authorize("request_recovery")
+        self.write(["live_proposal"])
+        self.assertTrue(self.facade._authorize("propose_contract"))
+        with self.assertRaises(PolicyError):
+            self.facade._authorize("compose_strategy")
+        with self.assertRaises(PolicyError):
+            self.facade._authorize("submit_strategy_plan")
+        self.write([])
+        self.assertTrue(self.facade._authorize("get_session_context"))
+        self.assertTrue(self.facade._authorize("get_local_activity"))
+        self.assertTrue(self.facade._authorize("open_workbench"))
+        for tool in ("compose_strategy", "submit_strategy_plan", "propose_contract"):
+            with self.assertRaises(PolicyError):
+                self.facade._authorize(tool)
+
+    def test_legacy_old_scopes_do_not_authorize_any_capability_tool(self):
+        self.write(["deploy", "control", "capital_use", "capital_manage", "risk_select", "execute_once"], managed=False)
+        for tool in ("compose_strategy", "submit_strategy_plan", "propose_contract"):
+            with self.assertRaises(PolicyError):
+                self.facade._authorize(tool)
+
+    def test_dispatch_rejects_retired_tool_before_any_effect(self):
+        with patch.object(server, "FACADE", self.facade):
+            result = server.dispatch_tool("request_recovery", {})
+        self.assertTrue(result.is_error)
+        self.assertEqual(result.structured_content["error"], "CAPABILITY_RETIRED")
+        for name in RETIRED_TOOLS:
+            self.assertNotIn(name, {tool.name for tool in server.PUBLIC_TOOL_OBJECTS})
+
+    def test_on_list_tools_only_advertises_capability_surface(self):
+        with patch.object(server, "FACADE", self.facade):
+            listed = asyncio.run(server.on_list_tools(None, None))
+        names = {tool.name for tool in listed.tools}
+        self.assertEqual(names, set(PUBLIC_TOOLS))
+        self.assertNotIn("capital_allocate", names)
+        self.assertNotIn("request_recovery", names)
+
+
+class PaperCapabilityDelegationTests(TestCase):
+    def test_paper_capability_derives_and_restores_short_lived_native_delegation(self):
+        temp = tempfile.TemporaryDirectory(prefix="myrmeon-ai-paper-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        lane = root / "paper-lane"
+        lane.mkdir()
+        for name, body in {
+            "control.json": {"mode": "PAPER"},
+            "service.json": {"mode": "PAPER", "venue": {"kind": "sim"}},
+            "venue.json": {"fixture": True},
+        }.items():
+            (lane / name).write_text(json.dumps(body), encoding="utf-8")
+        (root / "scripts").mkdir()
+        (root / "scripts" / "Myrmeon.py").write_text("# synthetic operator entry\n", encoding="utf-8")
+        facade = object.__new__(server.ManagementFacade)
+        facade._trusted_status = lambda timeout_s=None: ({"auth_generation": 3}, "")
+        seen = {}
+
+        class Reply:
+            returncode = 0
+            stderr = b""
+            stdout = json.dumps({"status": "APPROVED", "approval_ref": "paper-0123456789abcdef"}).encode()
+
+        def fake_run(arguments, **kwargs):
+            seen["arguments"] = arguments
+            delegation_path = lane / "paper-delegation.json"
+            seen["delegation"] = json.loads(delegation_path.read_text(encoding="utf-8"))
+            return Reply()
+
+        with patch.object(server, "CONTROL_CONFIG", lane / "control.json"), \
+                patch.object(server, "ROOT", root), \
+                patch.object(server, "PRINCIPAL", "local-research"), \
+                patch.object(server.subprocess, "run", side_effect=fake_run):
+            approval_ref, store = facade._delegated_paper_approval({"manifest": {"strategy_id": "s"}})
+        self.assertEqual(approval_ref, "paper-0123456789abcdef")
+        self.assertIn("--delegated-only", seen["arguments"])
+        self.assertIn("--principal", seen["arguments"])
+        self.assertIn("local-research", seen["arguments"])
+        delegation = seen["delegation"]
+        self.assertEqual(delegation["schema"], "myrmeon-paper-install-delegation/1")
+        self.assertEqual(delegation["auth_generation"], 3)
+        self.assertEqual(delegation["configuration"], {
+            name: hashlib.sha256((lane / name).read_bytes()).hexdigest()
+            for name in ("service.json", "control.json", "venue.json")
+        })
+        self.assertGreater(delegation["expires_at_ns"], 0)
+        # The temporary derivation is not left behind as a second authority.
+        self.assertFalse((lane / "paper-delegation.json").exists())
+
+    def test_paper_capability_refuses_live_lane(self):
+        temp = tempfile.TemporaryDirectory(prefix="myrmeon-ai-paper-live-")
+        self.addCleanup(temp.cleanup)
+        lane = Path(temp.name) / "live-lane"
+        lane.mkdir()
+        (lane / "control.json").write_text(json.dumps({"mode": "LIVE"}), encoding="utf-8")
+        (lane / "service.json").write_text(json.dumps({"mode": "LIVE"}), encoding="utf-8")
+        (Path(temp.name) / "scripts").mkdir()
+        (Path(temp.name) / "scripts" / "Myrmeon.py").write_text("# synthetic\n", encoding="utf-8")
+        facade = object.__new__(server.ManagementFacade)
+        with patch.object(server, "CONTROL_CONFIG", lane / "control.json"), patch.object(server, "ROOT", Path(temp.name)):
+            with self.assertRaises(PolicyError) as denied:
+                facade._delegated_paper_approval({"manifest": {"strategy_id": "s"}})
+        self.assertEqual(denied.exception.code, "PAPER_ONLY")

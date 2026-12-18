@@ -151,7 +151,7 @@ if ($EnableLocalResearch) {
     }
     $myrmeonGrantNow = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000000L
     $myrmeonResearchGrant = $myrmeonGrantDoc.grants | Where-Object {
-        $_.expires_at_ns -gt $myrmeonGrantNow -and 'research' -cin $_.scopes -and 'data' -cin $_.scopes
+        $_.expires_at_ns -gt $myrmeonGrantNow -and 'research' -cin $_.scopes
     } | Select-Object -First 1
     if (-not $myrmeonResearchGrant) {
         $myrmeonResearchGrantId = 'local-research-setup'

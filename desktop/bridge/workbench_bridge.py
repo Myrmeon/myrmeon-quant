@@ -1865,12 +1865,25 @@ def ai_permissions_set(params):
 
     if not isinstance(params, dict):
         raise BridgeFault("AI_PERMISSIONS_INVALID", "Expected capability values")
-    values = {name: params.get(name) for name in ("research", "paper", "live_proposal")}
-    if set(params) - {"research", "paper", "live_proposal", "expected_revision"}:
+    capability_names = {"research", "paper", "live_proposal"}
+    # The Tauri command transports the JS argument object as
+    # {"values": {...}, "expected_revision": "..."}; direct bridge callers may use
+    # the flat shape.  Both are the same validated capability payload.
+    if "values" in params:
+        if set(params) - {"values", "expected_revision"}:
+            raise BridgeFault("AI_PERMISSIONS_INVALID", "Only the three AI capability booleans are accepted")
+        supplied = params.get("values")
+        expected = params.get("expected_revision")
+    else:
+        if set(params) - capability_names - {"expected_revision"}:
+            raise BridgeFault("AI_PERMISSIONS_INVALID", "Only the three AI capability booleans are accepted")
+        supplied = {name: params.get(name) for name in capability_names}
+        expected = params.get("expected_revision")
+    if not isinstance(supplied, dict) or set(supplied) - capability_names:
         raise BridgeFault("AI_PERMISSIONS_INVALID", "Only the three AI capability booleans are accepted")
+    values = {name: supplied.get(name) for name in capability_names}
     if any(type(value) is not bool for value in values.values()):
         raise BridgeFault("AI_PERMISSIONS_INVALID", "research, paper and live_proposal must be booleans")
-    expected = params.get("expected_revision")
     if expected is not None and not isinstance(expected, str):
         raise BridgeFault("AI_PERMISSIONS_INVALID", "expected_revision must be a string")
     path, principal = _ai_permission_binding()

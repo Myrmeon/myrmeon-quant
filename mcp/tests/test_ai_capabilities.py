@@ -7,6 +7,7 @@ import tempfile
 from unittest import TestCase
 from unittest.mock import patch
 import hashlib
+import sys
 
 import myrmeon_mcp_policy as policy
 import myrmeon_mcp_server as server
@@ -312,3 +313,37 @@ class PaperCapabilityDelegationTests(TestCase):
             with self.assertRaises(PolicyError) as denied:
                 facade._delegated_paper_approval({"manifest": {"strategy_id": "s"}})
         self.assertEqual(denied.exception.code, "PAPER_ONLY")
+
+
+class BridgeAiPermissionsPayloadTests(TestCase):
+    def test_tauri_nested_payload_and_flat_bridge_payload_both_save(self):
+        temp = tempfile.TemporaryDirectory(prefix="myrmeon-ai-bridge-shape-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        grant_path = root / "grants.json"
+        grant_path.write_text(json.dumps({"schema": "myrmeon-mcp-grants/1",
+                                           "principal": "local-research", "grants": []}), encoding="utf-8")
+        bridge_dir = str(Path(__file__).resolve().parents[2] / "desktop" / "bridge")
+        if bridge_dir not in sys.path:
+            sys.path.insert(0, bridge_dir)
+        environment = {
+            "MYRMEON_DESKTOP_CONFIG_ROOT": str(root),
+            "MYRMEON_MCP_GRANT_FILE": str(grant_path),
+            "MYRMEON_MCP_PRINCIPAL": "local-research",
+        }
+        with patch.dict(os.environ, environment):
+            import workbench_bridge
+            before = workbench_bridge.ai_permissions_get({})
+            # This is exactly what the Tauri command sends to the bridge.
+            nested = workbench_bridge.ai_permissions_set({
+                "values": {"research": True, "paper": True, "live_proposal": False},
+                "expected_revision": before["revision"],
+            })
+            self.assertTrue(nested["research"] and nested["paper"])
+            self.assertFalse(nested["live_proposal"])
+            # Existing flat callers remain supported.
+            off = workbench_bridge.ai_permissions_set({
+                "research": False, "paper": False, "live_proposal": False,
+                "expected_revision": nested["revision"],
+            })
+            self.assertFalse(any(off[name] for name in CAPABILITIES))

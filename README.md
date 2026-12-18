@@ -181,6 +181,8 @@ See [runtime options and defaults](docs/runtime-options.md) for optional recover
 
 ## Local execution benchmarks
 
+<img src="assets/05-local-performance.svg" width="100%" alt="Historical local simulation latency by market and feed interval. The table below lists all percentiles and sample sizes.">
+
 | Market | Feed interval | Scored orders | p50 | p95 | p99 | Max |
 |---|---|---:|---:|---:|---:|---:|
 | Binance Spot | 12 ms | 10,032 | 1.445 | 1.645 | 1.971 | 3.832 |

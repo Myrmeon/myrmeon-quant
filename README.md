@@ -181,7 +181,7 @@ See [runtime options and defaults](docs/runtime-options.md) for optional recover
 
 ## Local execution benchmarks
 
-<img src="assets/05-local-performance.svg" width="100%" alt="Historical local simulation latency by market and feed interval. The table below lists all percentiles and sample sizes.">
+<img src="assets/05-local-performance.svg" width="100%" alt="Local simulation latency for the 2.1.1 candidate by market and feed interval. The table below lists all percentiles and sample sizes.">
 
 | Market | Feed interval | Scored orders | p50 | p95 | p99 | Max |
 |---|---|---:|---:|---:|---:|---:|

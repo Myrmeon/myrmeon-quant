@@ -1,0 +1,103 @@
+{
+  "case": "R1",
+  "scope": "Synthetic resource inputs and acceptance expectations. Cash values are decimal strings.",
+  "units": "pUSD",
+  "fixture": {
+    "original_qty": "10",
+    "fill_qty": "6",
+    "price": "0.50",
+    "fill_fee": "0.12",
+    "booked_spend": "3.12",
+    "reserve_remaining": "2.38",
+    "owner_free": "14.50",
+    "probe_worst_cost": "8.00",
+    "external_hold_including_fee": "8.04"
+  },
+  "cases": [
+    {
+      "id": "positive_control",
+      "clob_balance": "16.88",
+      "chain_balance": "16.88",
+      "coverage": "covers",
+      "wallet_size_matched": "6",
+      "external_quote_hold": "0",
+      "expected_peer_posts_for_8": 1,
+      "expected_ceiling_if_exact": "14.50"
+    },
+    {
+      "id": "clob_lag",
+      "clob_balance": "20",
+      "chain_balance": "16.88",
+      "coverage": "conflict",
+      "wallet_size_matched": "6",
+      "external_quote_hold": "8.04",
+      "expected_peer_posts_for_8": 0,
+      "expected_ceiling_if_exact": null
+    },
+    {
+      "id": "both_lag",
+      "clob_balance": "20",
+      "chain_balance": "20",
+      "coverage": "predates_fill",
+      "wallet_size_matched": "6",
+      "external_quote_hold": "8.04",
+      "expected_peer_posts_for_8": 0,
+      "expected_ceiling_if_exact": null
+    },
+    {
+      "id": "fresh",
+      "clob_balance": "16.88",
+      "chain_balance": "16.88",
+      "coverage": "covers",
+      "wallet_size_matched": "6",
+      "external_quote_hold": "8.04",
+      "expected_peer_posts_for_8": 0,
+      "expected_ceiling_if_exact": "6.46",
+      "also_expect": "An independent valid order below 6.46 reaches the loopback once."
+    },
+    {
+      "id": "invalid_qty",
+      "clob_balance": "20",
+      "chain_balance": "20",
+      "coverage": "predates_fill",
+      "wallet_size_matched": "999",
+      "external_quote_hold": "8.04",
+      "expected_peer_posts_for_8": 0,
+      "expected_ceiling_if_exact": null,
+      "also_expect": "Invalid 999/10 row cannot grant new credit."
+    },
+    {
+      "id": "rejected_then_hidden",
+      "clob_balance": "20",
+      "chain_balance": "20",
+      "coverage": "predates_fill",
+      "wallet_size_matched": null,
+      "external_quote_hold": "8.04",
+      "expected_peer_posts_for_8": 0,
+      "expected_ceiling_if_exact": null,
+      "setup": "Previous observation sees 6 but fails validation on relevant resource. No valid prior credit."
+    },
+    {
+      "id": "deposit_after_proof",
+      "clob_balance": "17.88",
+      "chain_balance": "17.88",
+      "coverage": "covers",
+      "wallet_size_matched": null,
+      "external_quote_hold": "0",
+      "expected_peer_posts_for_8": 1,
+      "expected_ceiling_if_exact": "14.50",
+      "setup": "Prior accepted full coverage of 3.12. Then credit 1 externally and hide own order."
+    },
+    {
+      "id": "equal_by_coincidence",
+      "clob_balance": "16.88",
+      "chain_balance": "16.88",
+      "coverage": "predates_fill",
+      "wallet_size_matched": null,
+      "external_quote_hold": "8.04",
+      "expected_peer_posts_for_8": 0,
+      "expected_ceiling_if_exact": null,
+      "setup": "External debit 3.12 only at observed block. Own 3.12 debit comes later. No prior credit."
+    }
+  ]
+}

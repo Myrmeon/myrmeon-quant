@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { accountSetupStart, accountsObservations, accountsRefresh, accountsStatus, type AccountObservation, type AccountStatus } from "../api";
+import { accountSetupStart, accountsObservations, accountsRefresh, accountsStatus, operatorContract, type AccountObservation, type AccountStatus } from "../api";
 import { REFRESH_OPTIONS, useAutoQuery, useRefreshSettings, useRefreshVisible } from "../refresh";
 import { t, type Language } from "../i18n";
+import { accountMarket, accountStatusLabel, accountStatusTone, faultMessage, missingEvidenceLabel, usePersonalAccountSelection, usePersonalAccounts } from "../personalAccounts";
 import antLogo from "../assets/brand/ant-256.png";
 import wordmark from "../assets/brand/myrmeon-quant-wordmark.svg";
 import wordmarkDark from "../assets/brand/myrmeon-quant-wordmark-dark.svg";
@@ -104,9 +105,9 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
   const [section, setSection] = useState<Section>("general");
   const [proxyDraft, setProxyDraft] = useState("");
   const [adding, setAdding] = useState(false);
-  const [selectedAccount, setSelectedAccount] = useState<string | null>(null);
   const [addForm, setAddForm] = useState({ venue: "binance", product: "SPOT", account: "" });
   const [notice, setNotice] = useState<string | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState("");
   const [emailCopied, setEmailCopied] = useState(false);
   const queryClient = useQueryClient();
   const refreshSettings = useRefreshSettings();
@@ -125,6 +126,9 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     queryKey: ["accounts", "observations"], queryFn: accountsObservations, enabled: section === "accounts",
     retry: false, ...accountsAuto,
   });
+  const personal = usePersonalAccounts(section === "accounts");
+  const personalByAccount = new Map((personal.data?.accounts ?? []).map((row) => [row.account_id, row]));
+  const [selectedAccount, chooseAccount] = usePersonalAccountSelection(section === "accounts" ? accountStatus.data?.accounts : undefined);
   const preferences = useQuery({ queryKey: ["settings", "prefs"], queryFn: () => call<{ preferences: { theme?: string } }>("settings_preferences") });
   const resourcesAuto = useAutoQuery(section === "compute");
   const resources = useQuery({ queryKey: ["settings", "resources"], queryFn: () => call<Resources>("settings_resources"), enabled: section === "compute", ...resourcesAuto });
@@ -142,12 +146,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     if (snapshot.data) setProxyDraft(snapshot.data.proxy.value);
   }, [snapshot.data]);
 
-  useEffect(() => {
-    const rows = accountStatus.data?.accounts ?? [];
-    if (rows.length && !rows.some((row) => row.account_id === selectedAccount)) {
-      setSelectedAccount(rows[0].account_id);
-    }
-  }, [accountStatus.data, selectedAccount]);
+  useEffect(() => { setRecoveryNotice(""); }, [selectedAccount]);
 
   const theme = preferences.data?.preferences.theme ?? "dark";
   const savePreference = useMutation({
@@ -161,6 +160,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     mutationFn: (values: { venue: string; product: string; account?: string }) =>
       accountSetupStart(values.venue, values.product, values.account),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["accounts"] });
+      queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
       setNotice(t(language, "setupOpened"));
     },
   });
@@ -168,8 +169,18 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     mutationFn: (account: string) => accountsRefresh(account),
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ["accounts"] });
+      queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
       setNotice(result.ok ? t(language, "saved") : `${result.error ?? ""} ${result.detail ?? ""}`.trim());
     },
+  });
+  const resume = useMutation({
+    mutationFn: (account: string) => operatorContract({ id: account, operation: "RESUME_OWNER" }),
+    onSuccess: () => {
+      setRecoveryNotice(language === "zh" ? "已确认原账户服务状态。" : "Original account service state confirmed.");
+      queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
+      queryClient.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: (error) => setRecoveryNotice(faultMessage(error)),
   });
   const saveProxy = useMutation({
     mutationFn: (value: string) => call("settings_proxy_set", { value }),
@@ -375,7 +386,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             <th scope="col">{t(language, "accountColumn")}</th>
                             <th scope="col">{t(language, "marketColumn")}</th>
                             <th scope="col">{t(language, "connectionColumn")}</th>
-                            <th scope="col">{t(language, "liveColumn")}</th>
+                            <th scope="col">{language === "zh" ? "交易服务" : "Trading service"}</th>
                             <th scope="col" />
                           </tr>
                         </thead>
@@ -387,12 +398,12 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                               : ["muted", t(language, "neverRead")];
                             return (
                               <tr key={account.account_id} className={selectedAccount === account.account_id ? "selected" : ""}
-                                  onClick={() => setSelectedAccount(account.account_id)}>
+                                  onClick={() => chooseAccount(account.account_id)}>
                                 <td><strong>{account.account_id}</strong></td>
                                 <td>{account.venue === "binance" ? "Binance" : "Polymarket"} · {marketLabel(account.product)}</td>
                                 <td><span className={`dot ${state[0]}`} /> {state[1]}</td>
-                                <td>{account.live_enabled ? t(language, "authorized") : t(language, "notAuthorized")}</td>
-                                <td><button className="ghost" onClick={(event) => { event.stopPropagation(); setSelectedAccount(account.account_id); }}>›</button></td>
+                                <td><span className={`dot ${accountStatusTone(personalByAccount.get(account.account_id))}`} /> {accountStatusLabel(personalByAccount.get(account.account_id), language)}</td>
+                                <td><button className="ghost" onClick={(event) => { event.stopPropagation(); chooseAccount(account.account_id); }}>›</button></td>
                               </tr>
                             );
                           })}
@@ -404,6 +415,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     const account = (accountStatus.data?.accounts ?? []).find((row) => row.account_id === selectedAccount);
                     if (!account) return null;
                     const observation = accountObs.data?.accounts[account.account_id] as AccountObservation | undefined;
+                    const live = personalByAccount.get(account.account_id);
                     return (
                       <section className="account-detail">
                         <div className="page-head">
@@ -423,6 +435,50 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             })}>
                               ⚿ {t(language, "updateCredential")}
                             </button>
+                          </div>
+                        </div>
+                        <div className="secure-note" role="status">
+                          <span className="secure-icon" aria-hidden>●</span>
+                          <div>
+                            <strong>{accountStatusLabel(live, language)}</strong>
+                            <p className="muted small">
+                              {accountMarket(live ?? { venue: account.venue, product: account.product })}
+                              {live?.last_sync_at_ns ? ` · ${language === "zh" ? "最近同步 " : "Last sync "}${utcText(live.last_sync_at_ns)}` : ""}
+                            </p>
+                            {live?.service_status === "needs_repair" && (
+                              <p className="muted small">{language === "zh"
+                                ? "检测到历史绑定，但不能唯一核对当前账户；未重建账户、未重置余额，请联系维护者核对原记录。"
+                                : "An earlier binding exists, but the current account cannot be uniquely verified. No account was rebuilt and balances were not reset."}</p>
+                            )}
+                            {live?.service_status === "needs_review" && (
+                              <p className="muted small">{language === "zh"
+                                ? "账户尚未完成成交或库存核对，不能视为可用。请在交易记录中核对原请求，勿重发旧单。"
+                                : "Trading is unavailable until venue history is reconciled. Check the original request; do not resend it."}
+                                {live.missing_evidence?.length ? ` ${missingEvidenceLabel(live.missing_evidence, language)}` : ""}</p>
+                            )}
+                            {live?.service_status === "emergency_stopped" && (
+                              <p role="alert" className="muted small">{language === "zh"
+                                ? "用户紧急停止仍然生效。普通恢复不会解除该停止。"
+                                : "Your emergency stop remains active. Ordinary recovery does not clear it."}</p>
+                            )}
+                            {live?.service_status === "control_unavailable" && (
+                              <p role="alert" className="muted small">{language === "zh"
+                                ? "无法确认原账户服务状态，未据此启动任何写入者或恢复。"
+                                : "The original account service state could not be confirmed. No writer or recovery was started from that result."}
+                                {" "}<button className="ghost" disabled={personal.isFetching}
+                                  onClick={() => void queryClient.invalidateQueries({ queryKey: ["personal-accounts"] })}>
+                                  {language === "zh" ? "重试查询" : "Retry query"}
+                                </button></p>
+                            )}
+                            {live?.allowed_actions.includes("resume") && (
+                              <button className="primary" disabled={resume.isPending}
+                                      onClick={() => { setRecoveryNotice(""); resume.mutate(live.account_id); }}>
+                                {resume.isPending
+                                  ? (language === "zh" ? "正在恢复…" : "Connecting…")
+                                  : (language === "zh" ? "连接 / 恢复账户" : "Connect / restore account")}
+                              </button>
+                            )}
+                            {recoveryNotice && <p role={resume.isError ? "alert" : "status"} className={resume.isError ? "error" : "ok-text"}>{recoveryNotice}</p>}
                           </div>
                         </div>
                         {observation?.last_error ? (

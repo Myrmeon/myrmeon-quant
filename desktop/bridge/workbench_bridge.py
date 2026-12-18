@@ -2101,7 +2101,19 @@ def manual_live_confirm(params):
     return handle(ROOT, "confirm", params)
 
 
+def personal_accounts(_params):
+    from operator_live import handle
+    return handle(ROOT, "accounts", {})
+
+
+def personal_activity(params):
+    from operator_live import handle
+    return handle(ROOT, "activity", params)
+
+
 METHODS = {
+    "personal.accounts": personal_accounts,
+    "personal.activity": personal_activity,
     "manual_live.import": manual_strategy_import,
     "manual_live.inbox": contract_inbox,
     "manual_live.submitted": manual_live_submitted,
@@ -2190,8 +2202,12 @@ def handle(line):
         code = getattr(error, "code", None) or type(error).__name__.upper()[:64]
         detail = getattr(error, "detail", "") or str(error)
         print(traceback.format_exc(), file=sys.stderr, flush=True)
+        failure = {"code": str(code)[:64], "detail": str(detail)[:300]}
+        context = getattr(error, "context", None)
+        if isinstance(context, dict):
+            failure["context"] = safe(context)
         return {"id": request_id if isinstance(request, dict) else None, "ok": False,
-                "error": {"code": str(code)[:64], "detail": str(detail)[:300]}}
+                "error": failure}
 
 
 def main():

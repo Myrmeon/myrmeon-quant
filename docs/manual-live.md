@@ -14,19 +14,27 @@ and the local Journal in `<ConfigRoot>/pg.json`. Personal receipts, pinned callb
 and owner lanes live under `<ConfigRoot>/personal/`. Use the original workspace for
 existing owners. The first-owner flow refuses a second owner on an active account.
 
-Open Strategy center → Live trading. Choose Order
-for a market or limit ticket, Import contract for a strategy or single order, My contracts
-for controls, or Activity for records. Review shows a summary. Only Confirm
-and submit initiates the existing operator handoff. Inspect the receipt when
-the result is unknown. Opening a new draft does not cancel an existing order.
+Open Strategy center → Live trading. Its account strip uses the same current-account
+result as Settings → Accounts. One verified account is selected automatically;
+with several accounts choose the alias explicitly. Accounts that have never been
+enabled are marked view-only. Choose Order for a market or limit ticket, Import
+contract for a strategy or single order, My contracts for strategy controls, or
+Activity for the selected account's original orders. Review shows a summary.
+Only Confirm and submit initiates an existing operator handoff. A ticket's
+initial receipt is in its details. Opening a new draft does not cancel an order.
 
 ### Personal requests and recovery
 
-In Live trading, select **My contracts → View submissions → Restore account**
-on the original personal account. The private operator action reconnects the
-existing service or starts its registered supervisor. It checks the Journal
-and the exchange account before enabling new personal requests. It never
-resubmits a ticket. Verify prior orders in Activity before submitting again.
+Manage an account from **Settings → Accounts**; the Live account strip shows the
+same status and action. When the original service is offline or waiting after a
+normal maintenance stop, the card offers **Connect / restore account** using the
+one current activation receipt verified against the original binding. Historical
+activation receipts remain available as records but are not selectable for
+recovery. Opening or refreshing the page only reads status; it never reconnects
+or resumes sending. The explicit action reconnects the existing owner or starts
+its registered supervisor. It checks the Journal and the exchange account before
+enabling new personal requests and never resubmits a ticket. Verify prior orders
+in Activity before submitting again.
 
 If offline venue exports are absent, this recovery path requires a verified
 Journal, a fresh matching account check, no outstanding responsibilities
@@ -37,16 +45,44 @@ stops and other protection stops remain effective. Earlier binaries cannot
 replay PERSONAL_MAINTENANCE_ENDED. Keep a compatible reader and never
 replace a newer Journal with a backup.
 
-中文操作路径为「实盘交易 → 我的合同 → 查看已提交合同 → 个人交易账户 → 恢复账户」。
-恢复不会重发历史订单。先查交易记录，再确认新订单。紧急停止不会自动解除。
+If the configured trading database is unreachable, the account action says that
+no new order was submitted by that recovery and asks you to start the configured
+database and retry. It must not be read as proof that there are no old orders.
+This source version does not launch a database script: a loopback address in
+`pg.json` is a connection setting, not a trusted record that Myrmeon owns the
+cluster. Authentication, missing database, permission and ledger/schema errors
+are reported separately without exposing the password or connection string.
+When venue evidence is missing, the blocked-recovery message names the missing
+venue tape/terminal or account snapshot; a successful balance comparison does
+not replace that evidence.
+
+A normal maintenance STOP is separate from a user emergency stop. A supervisor
+may exit a maintenance-stopped writer with incomplete recovery only after the
+same maintenance reason is durable in the ledger, the auth generation matches,
+both send gates are stopped, no events are pending, and the produced Journal
+prefix equals the durable prefix with nothing retained. The replacement
+supervisor starts stopped from the same Journal; it does not inherit send
+authority. If the maintenance-end event is durable but the old stop file was not
+archived before a crash (or was archived just before the crash), explicit
+recovery validates that exact unstopped/sequence state before continuing.
+
+中文入口为「设置 → 交易账户」或实盘页顶部账户行。只有当前账户的「连接 / 恢复账户」可用，
+旧启用记录只读。查询不会自动恢复或恢复发送；恢复动作不会重发历史订单。已紧急停止时
+不显示普通解锁动作。普通下单沿用账户已保存的限额和真实费率，不再要求逐单重填资金限额；
+价格带留空就是未启用，不会猜测默认值。
 
 
 For a new personal account, review the account policy and allocation first.
-Account activation sends no order. Review the order separately and confirm
-the instrument, units, price protection and expiry. The service records a
-request ID before admission. During account or book synchronization you
-can withdraw a waiting request. After admission, use Cancel on the exact
-working order. Check the final status and any remaining quantity.
+Account activation sends no order. After it succeeds, the kept draft is reviewed
+again automatically against the enabled account; confirm that one economic order
+with its instrument, units, price protection and expiry. The service records a
+request ID before admission. During account or book synchronization use
+**Withdraw request** while it is not yet admitted. After admission, use Cancel on
+the exact working order in Activity. Check the final status and remaining quantity.
+For an already bound account, saved policy values come from the account service
+and are shown read-only with their source. Explicit limits are preserved; a
+missing policy value is not replaced with zero, infinity, a previous ticket or a
+guessed fee.
 
 If the desktop loses its connection, look up the original request before
 taking further action. An unconfirmed write may still have reached the venue.
@@ -137,8 +173,9 @@ approved window.
 Stopping one strategy leaves the other books in place. Emergency stop
 applies to the account. Neither operation implies a fill or cancellation.
 
-If the service exits, open the original contract in My contracts and use
-**Reconnect and restore service**. Keep the original directory and Journal.
+If a strategy service exits, open its original contract in My contracts and use
+**Reconnect and restore service**. For a personal account use the account card
+described above. Keep the original directory and Journal.
 For new desktop owners the review reserves paths for independent venue
 evidence (`venue-trades.jsonl` and `venue-account.json` beside service.json).
 The launcher does not generate these files or assume an empty account.
@@ -165,6 +202,8 @@ It never resumes a service. ARMED confirms local activation only. An unavailable
 status is not evidence of rejection. Do not resubmit an unknown order.
 
 ### Optional Agent proposals
+
+Before pushing any order, Agents must read the [order format and synthetic examples](../examples/manual-live/README.md) for the active installation and verify the requested order type and units.
 
 1. Connect a client to the same DataRoot. With research access it can write a
    versioned order or strategy using `propose_contract`. Delivery stores a draft
@@ -209,8 +248,23 @@ Optional `limits.ticket_settings` on the first confirmation sets
 `min_order_notional`, `max_in_flight_notional` (decimal strings),
 `max_open_orders` and `price_band_bps` (integers). The optional price band defaults to off (JSON null). An explicit numeric
 zero allows no deviation. Personal accounts use the available balance and
-reservations independently of the ticket budget. The initial open order count
-defaults to one. A reviewed account records each policy field as EXPLICIT,
+reservations independently of the ticket budget. There is no extra default personal order-count cap. An explicit
+order-count limit still applies. The service interprets the previous generated
+count as unset only when the bound policy records its source as DEFAULT.
+
+In a managed Polymarket personal account with no user capital cap, two
+independent, verified wallet cuts can update free quote cash. A transfer
+does not create trading profit. Reservations, external holds, unresolved
+orders, incomplete evidence and existing inventory incidents still constrain
+trading. Strategy allocations and accounts with explicit or unknown limits
+retain their own policies. An initial wallet reading is not a perpetual budget.
+
+A proposal delivered by MCP and a pasted contract both need your review in
+Live trading. Without MCP, copy the complete JSON, choose Import contract,
+paste it, review the terms and confirm. Check Trading records before retrying
+a request whose outcome is unknown.
+
+A reviewed account records each policy field as EXPLICIT,
 DEFAULT, or UNKNOWN. On upgrade, the desktop checks the original review and
 durable journal. Only a stopped, economically unused account is eligible for
 automatic preparation of a replacement. Confirm the account migration separately

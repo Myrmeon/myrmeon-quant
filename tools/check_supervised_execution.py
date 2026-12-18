@@ -42,7 +42,10 @@ def database(root, pg_bin):
             try:
                 yield db
             finally:
-                db.close()
+                try:
+                    db.close()
+                except Exception:
+                    pass  # An intentional isolated-database outage invalidates this probe handle.
         finally:
             subprocess.run([ctl, "-D", data, "-m", "fast", "-w", "stop"],check=True, **opts)
 TLS=ROOT/'native/myrmeon-runtime/tests/binance_fixture'

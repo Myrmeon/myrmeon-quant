@@ -19,6 +19,9 @@ pub(crate) struct Clob {
     address: String,
     owner: Zeroizing<String>,
     secret: Zeroizing<Vec<u8>>,
+    /// The exact API secret text from the credential lease. The user-channel
+    /// subscription frame takes the original text, not the decoded HMAC key.
+    user_secret: super::private_stream::SubscriptionSecret,
     passphrase: Zeroizing<String>,
 }
 
@@ -42,7 +45,8 @@ fn live_reader(material: &Json, address: String, read_connected: Option<Arc<Atom
     let http = Http::account_read(crate::native_http::ProductionVenue::Polymarket, Duration::from_secs(5))
         .map_err(|_| super::invalid("cannot initialize account TLS"))?;
     Ok(Clob { http, read_connected, address, owner: Zeroizing::new(material.str_field("api_key")?.to_owned()),
-        secret, passphrase: Zeroizing::new(material.str_field("passphrase")?.to_owned()) })
+        secret, user_secret: super::private_stream::SubscriptionSecret::ReadOnly,
+        passphrase: Zeroizing::new(material.str_field("passphrase")?.to_owned()) })
 }
 
 fn account_time() -> myrmeon_core::error::Result<u64> {
@@ -216,9 +220,10 @@ impl Clob {
         Ok(session)
     }
 
-    pub(super) fn official(address: String, owner: String, secret: Zeroizing<Vec<u8>>, passphrase: String, timeout: Duration) -> io::Result<Self> {
+    pub(super) fn official(address: String, owner: String, secret: Zeroizing<Vec<u8>>, user_secret: String, passphrase: String, timeout: Duration) -> io::Result<Self> {
         Ok(Self { http: Http::production(crate::native_http::ProductionVenue::Polymarket, timeout)?, read_connected: None, address,
-            owner: Zeroizing::new(owner), secret, passphrase: Zeroizing::new(passphrase) })
+            owner: Zeroizing::new(owner), secret, user_secret: super::private_stream::SubscriptionSecret::Official(Zeroizing::new(user_secret)),
+            passphrase: Zeroizing::new(passphrase) })
     }
 
     pub(crate) fn controlled(
@@ -263,6 +268,7 @@ impl Clob {
             address: signer_address,
             owner: Zeroizing::new(api_owner),
             secret: Zeroizing::new(secret),
+            user_secret: super::private_stream::SubscriptionSecret::Controlled,
             passphrase: Zeroizing::new(passphrase),
         })
     }
@@ -309,6 +315,29 @@ impl Clob {
         &self.owner
     }
 
+    /// The raw authenticated `user` subscription frame. The caller owns the
+    /// returned secret-bearing string and must never log or persist it. Only
+    /// the private stream client's first WebSocket text frame consumes it.
+    pub(crate) fn user_subscription(&self, live: bool) -> io::Result<Zeroizing<String>> {
+        // Keep the controlled HMAC key opaque until H1 is explicitly enabled.
+        let secret = self.user_secret.for_mode(live, self.secret.as_slice())?;
+        if secret.is_empty() || self.owner.is_empty() || self.passphrase.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty H1 credentials"));
+        }
+        Ok(Zeroizing::new(
+            Json::object()
+                .set(
+                    "auth",
+                    Json::object()
+                        .set("apiKey", Json::str(self.owner.as_str()))
+                        .set("secret", Json::str(secret))
+                        .set("passphrase", Json::str(self.passphrase.as_str())),
+                )
+                .set("type", Json::str("user"))
+                .canonical_string(),
+        ))
+    }
+
     pub(crate) fn verify_eoa(&self, key: &SigningKey, time: u64) -> io::Result<()> {
         self.verify_api_key(key, time)?;
         let signer = self.address.parse().map_err(io::Error::other)?;
@@ -346,15 +375,36 @@ impl Clob {
     /// Live orders on the deposit wallet, used only to report locked collateral.
     /// Wallet-wide endpoint: it includes orders placed by any session signer.
     pub(crate) fn open_orders(&self, time: u64) -> io::Result<Vec<Json>> {
+        self.open_orders_gated(time, || true, |_| {})
+    }
+
+    /// Same wallet-wide paginator, with an account-scoped gate checked before
+    /// every page GET. A 429 on any page reports its `Retry-After` through
+    /// `on_limit` and fails the entire read: rows from earlier pages are never
+    /// returned as a complete page set. The original non-200 cleanup, cursor
+    /// validation and total-row bound below are kept unchanged.
+    pub(crate) fn open_orders_gated(
+        &self,
+        time: u64,
+        mut allowed: impl FnMut() -> bool,
+        mut on_limit: impl FnMut(Option<std::time::Duration>),
+    ) -> io::Result<Vec<Json>> {
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::BTreeSet::new();
         for _ in 0..8 {
             let path = match &cursor {
                 None => "/data/wallet-open-orders".to_owned(),
                 Some(value) => format!("/data/wallet-open-orders?cursor={}",
                     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC)),
             };
+            if !allowed() {
+                return Err(io::Error::other("CLOB wallet open orders blocked by account rate-limit backoff"));
+            }
             let mut response = self.get(&path, time)?;
+            if response.status == 429 {
+                on_limit(response.retry_after);
+            }
             if response.status != 200 {
                 let status = response.status;
                 let detail = response.body.get("error").and_then(Json::as_str)
@@ -370,9 +420,18 @@ impl Clob {
                 crate::credentials::clear(&mut response.body);
                 return Err(io::Error::other("CLOB returned too many open orders"));
             }
-            let next = response.body.get("next_cursor").and_then(Json::as_str).unwrap_or("").to_owned();
+            // Only an explicit string can attest the end of a wallet page.
+            let next = response.body.get("next_cursor").and_then(Json::as_str)
+                .filter(|s| s.len() <= 1024)
+                .map(|s| s.to_owned());
             crate::credentials::clear(&mut response.body);
-            if next.is_empty() { return Ok(rows); }
+            let next = next.ok_or_else(|| io::Error::new(
+                io::ErrorKind::InvalidData, "CLOB wallet open orders cursor missing or invalid",
+            ))?;
+            if next.is_empty() || next == "LTE=" { return Ok(rows); }
+            if !seen_cursors.insert(next.clone()) {
+                return Err(io::Error::other("CLOB wallet open orders cursor repeated"));
+            }
             cursor = Some(next);
         }
         Err(io::Error::other("CLOB wallet open orders paging limit"))

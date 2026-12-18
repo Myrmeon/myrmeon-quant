@@ -3,7 +3,19 @@ import { invoke } from "@tauri-apps/api/core";
 // Typed wrappers only: the window cannot name a bridge method, path or program.
 // Payloads are validated again in Rust and by the private Python adapter.
 
-export type Fault = { code: string; detail: string };
+export type Fault = { code: string; detail: string; context?: Record<string, unknown> };
+export class FaultError extends Error {
+  code: string;
+  detail: string;
+  context?: Record<string, unknown>;
+  constructor(fault: Fault) {
+    super(fault.detail ? `${fault.code}: ${fault.detail}` : fault.code);
+    this.name = "FaultError";
+    this.code = fault.code;
+    this.detail = fault.detail;
+    this.context = fault.context;
+  }
+}
 
 export type CaptureSummary = {
   key: string;
@@ -112,7 +124,7 @@ export type ReportPayload = {
 function normalise(error: unknown): Error {
   const fault = error as Partial<Fault> | null;
   if (fault && typeof fault === "object" && typeof fault.code === "string") {
-    return new Error(fault.detail ? `${fault.code}: ${fault.detail}` : fault.code);
+    return new FaultError({ code: fault.code, detail: fault.detail ?? "", context: fault.context });
   }
   return new Error(String(error));
 }
@@ -395,6 +407,76 @@ export async function accountsRefresh(account: string): Promise<{ ok: boolean; a
 export async function accountSetupStart(venue: string, product: string, account?: string): Promise<{ started: boolean; venue: string; product: string }> {
   try {
     return (await invoke("accounts_setup_start", { venue, product, account: account ?? null })) as { started: boolean; venue: string; product: string };
+  } catch (error) {
+    throw normalise(error);
+  }
+}
+
+export type PersonalAccountStatus = {
+  account_id: string;
+  alias: string;
+  venue: string;
+  product: string;
+  environment: string;
+  credential_revision: number | null;
+  credential_state: string;
+  service_status: "available" | "not_enabled" | "needs_repair" | "offline" | "needs_review"
+    | "maintenance_stopped" | "emergency_stopped" | "stopped" | "control_unavailable" | "sync_unverified";
+  allowed_actions: string[];
+  recovery_receipt: { id: string; operation: "RESUME_OWNER" } | null;
+  detail: string | null;
+  missing_evidence?: string[];
+  last_sync_at_ns: string | number | null;
+  service_control: {
+    send_control: string | null;
+    stopped: boolean | null;
+    gateway_stopped: boolean | null;
+    restore_epoch: number | null;
+    restore_reason: string | null;
+    journal_durable: number | null;
+    writer_instance_id?: string | null;
+  } | null;
+  ticket_defaults?: {
+    venue: string; product: string; base: string | null; quote: string | null; instrument: string | null;
+    capital: string | null; max_order: string | null; max_position_notional: string | null;
+    min_order_notional: string | null; max_in_flight_notional: string | null;
+    max_open_orders: number | null; price_band_bps: number | null;
+    fee_upper_bps: number | null;
+    initial_margin_bps: number | null; maintenance_margin_bps: number | null;
+    sources: Record<string, string | null>;
+    claims: { market: Record<string, unknown>; asset_id: string; tick_size: string; fee_upper_bps: number }[];
+  };
+};
+
+export async function personalAccounts(): Promise<{ schema: string; accounts: PersonalAccountStatus[] }> {
+  try {
+    return (await invoke("personal_accounts")) as { schema: string; accounts: PersonalAccountStatus[] };
+  } catch (error) {
+    throw normalise(error);
+  }
+}
+
+export type PersonalActivity = {
+  schema: string;
+  account: string;
+  orders: Record<string, unknown>[];
+  requests: {
+    receipt_id?: string; request_id: string; state: string; reason?: string | null;
+    write?: string; liability?: string; _snapshot_revision?: string; available_actions?: string[];
+    phase?: string | null; order_id?: string | null;
+  }[];
+  complete: boolean;
+  unverified: string[];
+  reason?: string | null;
+  observed_at_ns: string | number | null;
+  revision?: string;
+  scope?: Record<string, unknown>;
+  next_cursor?: string | null;
+};
+
+export async function personalActivity(account: string, cursor: string | null = null, limit = 25): Promise<PersonalActivity> {
+  try {
+    return (await invoke("personal_activity", { account, cursor, limit })) as PersonalActivity;
   } catch (error) {
     throw normalise(error);
   }

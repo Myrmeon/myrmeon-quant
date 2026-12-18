@@ -1,7 +1,8 @@
 import {useState} from "react";
-import {useQuery} from "@tanstack/react-query";
-import {operatorContract, operatorHistory, submittedContracts, type OperatorOrder} from "../../api";
+import {useInfiniteQuery, useQuery, useQueryClient} from "@tanstack/react-query";
+import {operatorContract, operatorHistory, personalActivity, submittedContracts, type OperatorOrder} from "../../api";
 import type {Language} from "../../i18n";
+import {faultMessage} from "../../personalAccounts";
 
 type Row = Record<string,unknown>;
 const names: Record<string,string> = {
@@ -39,20 +40,47 @@ export function label(key:unknown,lang:Language){
  return lang==="zh"?names[value]??value:value.replaceAll("_"," ").toLowerCase();
 }
 
-function Cancel({id,order,zh}:{id:string;order:string;zh:boolean}){
- const [pending,setPending]=useState<{revision:string;row:OperatorOrder}>();
- const [busy,setBusy]=useState(false);
- const [note,setNote]=useState("");
- async function check(confirm=false){
-   if(busy)return;
-   setBusy(true);setNote("");setPending(undefined);
-   try{
-     const request:Record<string,string>={id,order,operation:"STATUS"};
+function Cancel({id,order,zh,onChanged,account,requestId,revision,nativeRow}: {
+  id?:string; order:string; zh:boolean; onChanged?:()=>void;
+  account?:string; requestId?:string; revision?:string; nativeRow?:Row;
+}){
+  const [pending,setPending]=useState<{revision:string;row:OperatorOrder}>();
+  const [busy,setBusy]=useState(false);
+  const [note,setNote]=useState("");
+  const native=!!account && !!requestId && !!revision;
+  async function check(confirm=false){
+    if(busy)return;
+    if(!confirm)setPending(undefined);
+    setBusy(true);setNote("");
+    try{
+      if(native){
+        if(confirm){
+          if(!pending || pending.row.id!==order || pending.revision!==revision || nativeRow?.cancelable!==true){
+            setPending(undefined);
+            setNote(zh?"订单已变化，请重新核对。":"Order changed. Review it again.");
+            onChanged?.();
+            return;
+          }
+          setPending(undefined);
+          try{
+            await operatorContract({account:account!,request_id:requestId!,operation:"CANCEL",order,order_revision:pending.revision});
+            setNote(zh?"正在核对撤单结果，请以原订单终态为准。":"Checking cancellation. Verify the final order state.");
+          }catch{
+            setNote(zh?"撤单结果未知，请核对原订单，勿重复提交。":"Cancellation outcome unknown. Verify the original order before retrying.");
+          }finally{onChanged?.();}
+        }else if(nativeRow?.cancelable===true && nativeRow.id===order && revision && nativeRow.revision===revision){
+          // Keep the native state, original quantity, fills and cancellation status.
+          setPending({revision,row:{...nativeRow,id:order,revision,cancelable:true} as OperatorOrder});
+        }else setNote(zh?"当前不可撤，请刷新原请求。":"Cancellation unavailable. Refresh the original request.");
+        return;
+      }
+      if(!id)throw Error("Missing original contract identity");
+      const request:Record<string,string>={id,order,operation:"STATUS"};
      if(confirm && pending)Object.assign(request,{operation:"CANCEL",revision:pending.revision,order_revision:pending.row.revision});
      const s=await operatorContract(request);
      const row=s.orders?.find(o=>o.id===order);
      if(s.id!==id || !s.restored)throw Error();
-     if(confirm)setNote(zh?"撤单请求已处理，请刷新核对终态。":"Request processed. Refresh to verify final status.");
+      if(confirm){setNote(zh?"撤单请求已处理，请刷新核对终态。":"Request processed. Refresh to verify final status.");onChanged?.();}
      else if(row?.cancelable)setPending({revision:s.revision,row});
      else setNote(zh?"当前不可撤，请核对原合同。":"Cancellation unavailable. Check the contract.");
    }catch{setNote(zh?"结果未确认，请先核对原合同，勿重复提交。":"Unconfirmed. Verify the contract before retrying.");}
@@ -66,7 +94,7 @@ function Cancel({id,order,zh}:{id:string;order:string;zh:boolean}){
  <span role="status">{note}</span></div>
 }
 
-export function Orders({rows,language,contract}:{rows:Row[];language:Language;contract?:string}){
+export function Orders({rows,language,contract,onChanged,account}:{rows:Row[];language:Language;contract?:string;onChanged?:()=>void;account?:string}){
  const zh=language==="zh", tr=(a:string,b:string)=>zh?a:b;
  const [filter,setFilter]=useState(0);
  const [open,setOpen]=useState("");
@@ -84,7 +112,7 @@ export function Orders({rows,language,contract}:{rows:Row[];language:Language;co
  const failure=o.failure as Row|undefined;
  const budget=(o.buy_budget as Row)?.total_pusd??(o.quote_budget as Row)?.total;
  const terms=o.native_order as Row|undefined;
- const resting=state==="ACKED" && !!o.venue_order_id && !o.cancel_attempt &&
+ const resting=["ACKED","PARTIALLY_FILLED"].includes(state) && !!o.venue_order_id && !o.cancel_attempt &&
    ["GTC","GTD"].includes(String(terms?.time_in_force??terms?.order_type)) &&
    ["LIMIT","LIMIT_MAKER","GTC","GTD"].includes(String(terms?.order_type)) &&
    Number(o.qty)>Number(o.filled_qty);
@@ -104,7 +132,15 @@ export function Orders({rows,language,contract}:{rows:Row[];language:Language;co
  {events.length===0?<p>{tr("此记录没有逐笔时间线","Timeline unavailable for this record")}</p>:events.map((e,j)=><div key={j}>
  {j===1&&Number(o.omitted_events)>0&&<p>… {txt(o.omitted_events)} {tr("条中间事件已折叠","intermediate events omitted")}</p>}
  <time>{time(e.time_ns)} UTC</time> · {label(e.stage,language)} {e.report_kind?label(e.report_kind,language):""} {e.qty?txt(e.qty)+" @ "+txt(e.price)+" · "+txt(e.fee)+" "+txt(e.fee_asset):""}</div>)}
- {contract&&/^[a-f0-9]{64}$/.test(id)&&["SENT","ACKED","PARTIALLY_FILLED"].includes(state)&&<Cancel id={contract} order={id} zh={zh}/>}
+ {(()=>{
+   const receipt=typeof o._receipt_id==="string"?o._receipt_id:contract;
+   const requestId=typeof o._request_id==="string"?o._request_id:undefined;
+   if(account && requestId && o.cancelable===true && typeof o.revision==="string" && o.revision)
+     return <Cancel key={o.revision} account={account} requestId={requestId} revision={o.revision}
+       nativeRow={o} order={id} zh={zh} onChanged={onChanged}/>;
+   if(account)return null;
+   return receipt&&/^[a-f0-9]{64}$/.test(id)&&["SENT","ACKED","PARTIALLY_FILLED"].includes(state)&&<Cancel id={receipt} order={id} zh={zh} onChanged={onChanged}/>;
+ })()}
  </div>}</article>})}
  {!visible.length&&<p>{tr("本页没有匹配订单","No matching orders on this page")}</p>}</section>
 }
@@ -139,4 +175,68 @@ export function Decision({row,language}:{row:Row;language:Language}){
  const code=txt(d?.code==="RISK_RESTRICTED" && row.risk_reason ? row.risk_reason : d?.code);
  return <span>{label(d?.disposition??row.kind,language)}{code!=="—"&&
  <strong> · {language==="zh"?"本地":"Local"} · {label(code,language)} {language==="zh"&&names[code]?"("+code+")":""}</strong>}</span>
+}
+
+function activitySnapshot(pages:Awaited<ReturnType<typeof personalActivity>>[], account:string|null){
+ const first=pages[0];
+ const scopeKeys=["account","environment","venue","product","instrument","risk_domain","mode","writer_instance_id"];
+ const missingIdentity=pages.length>1 && (!first?.revision || !first.scope?.writer_instance_id);
+ const changed=missingIdentity || pages.some(page=>page.reason==="REVISION_CHANGED" || page.account!==account ||
+   page.revision!==first?.revision || scopeKeys.some(key=>page.scope?.[key]!==first?.scope?.[key]));
+ // A revision or writer change invalidates every old row, including its actions.
+ const valid=changed?[]:pages;
+ const requests=valid.flatMap(page=>page.requests);
+ const unverified=new Set(valid.flatMap(page=>page.unverified));
+ for(const row of requests){
+   if(row.state==="UNKNOWN" || row.phase==="RECONCILIATION")unverified.add(row.request_id);
+ }
+ const orders=valid.flatMap(page=>page.orders).map(row=>
+   typeof row._request_id==="string" && unverified.has(row._request_id)
+     ? {...row,state:"UNKNOWN",cancelable:false} : row);
+ const partial=unverified.size>0 || valid.some(page=>!page.complete && page.reason!=="MORE_REQUESTS");
+ return {changed,requests,orders,unverified,partial,last:valid[valid.length-1]};
+}
+
+export function AccountActivity({language,account}:{language:Language;account:string|null}){
+ const zh=language==="zh",tr=(a:string,b:string)=>zh?a:b;
+ const queryClient=useQueryClient();
+ const [busy,setBusy]=useState(false);
+ const [note,setNote]=useState("");
+ const view=useInfiniteQuery({queryKey:["personal-activity",account],
+   queryFn:({pageParam})=>personalActivity(account as string,pageParam as string|null),
+   initialPageParam:null as string|null,getNextPageParam:last=>last.next_cursor??undefined,
+   enabled:!!account,retry:false,staleTime:3000});
+ const {changed,requests,orders,unverified,partial,last}=activitySnapshot(view.data?.pages??[],account);
+ const hasMore=!changed && view.hasNextPage===true;
+ async function refresh(){
+   await queryClient.resetQueries({queryKey:["personal-activity",account],exact:true});
+ }
+  async function withdraw(requestId:string){
+    if(busy)return;
+    setBusy(true);setNote("");
+    try{
+      await operatorContract({account:account as string,request_id:requestId,operation:"WITHDRAW"});
+      setNote(tr("已请求撤回，正在核对原请求。","Withdrawal requested. Verifying the original request."));
+    }catch(e){setNote(tr("撤回结果未确认，请刷新原请求核对，勿重复提交。","Withdrawal unconfirmed. Refresh the original request before retrying. ")+faultMessage(e));}
+    finally{setBusy(false);await refresh();}
+ }
+ if(!account)return <section className="panel"><p className="muted">{tr("先选择交易账户。","Choose a trading account first.")}</p></section>;
+ return <section className="panel">
+   <div className="toolbar"><h3>{tr("当前账户订单","Orders on this account")}</h3>
+     <button className="ghost" disabled={view.isFetching||busy} onClick={()=>void refresh()}>{tr("刷新","Refresh")}</button></div>
+   <p className="muted small">{tr("按所选账户找到原绑定及原请求。撤销只针对原请求或原订单，不会重发。","Uses the original binding and requests for this account. Withdrawal or cancellation targets the original request only; nothing is resent.")}</p>
+   {note&&<p role="alert">{note}</p>}
+   {view.isPending?<p>{tr("正在核实…","Checking…")}</p>:view.error?<p role="alert">{tr("无法核实原账户记录，订单状态未知，不能视为无挂单。","Cannot verify this account's records. Order state is unknown; do not assume there are no working orders. ")+faultMessage(view.error)}</p>:view.data?<>
+      {changed&&<p role="alert">{tr("账户订单已变化，请刷新以从第一页重新核对。","Orders changed. Refresh to restart from the first page.")}</p>}
+      {last?.observed_at_ns!=null&&<p className="muted small">{tr("服务观察时间","Service observed")} {time(last.observed_at_ns)}</p>}
+      {partial&&<p role="alert">{last?.reason==="ACCOUNT_RECONCILIATION_INCOMPLETE"?tr("原账户尚未完成恢复核对，以下不是完整列表，不能据此判断无挂单。","The account has not completed recovery review. This is not a complete list; do not assume there are no working orders."):tr("部分原请求或订单状态仍需核对，以下不是完整列表，不能据此判断无挂单。","Some original requests or order states still need review. This is not a complete list; do not assume there are no working orders.")} {unverified.size?`(${unverified.size})`:""}</p>}
+      {requests.map(row=><div key={row.request_id} className="order-line">
+        <span><strong>{row.request_id}</strong><small>{unverified.has(row.request_id)?tr("结果未知，请勿重复提交","Outcome unknown. Do not resubmit."):row.state}</small></span>
+        <span>{row.reason??"—"}</span><span>{row.write}{row.liability==="RESERVED"&&tr(" · 资金仍预留"," · Funds reserved")}</span>
+        {!unverified.has(row.request_id)&&row.available_actions?.includes("WITHDRAW")&&<button className="ghost" disabled={busy} onClick={()=>void withdraw(row.request_id)}>{tr("撤回请求","Withdraw request")}</button>}
+      </div>)}
+      {orders.length>0?<Orders rows={orders} language={language} account={account} onChanged={()=>void refresh()}/>:!partial&&last?.complete===true&&!hasMore&&requests.length===0?<p className="muted">{tr("此账户暂无本方订单。","No orders on this account.")}</p>:null}
+      {hasMore&&<button className="ghost" disabled={view.isFetchingNextPage||busy} onClick={()=>void view.fetchNextPage()}>{view.isFetchingNextPage?tr("正在加载…","Loading…"):tr("加载更多","Load more")}</button>}
+   </>:<p className="muted">{tr("无法判断订单状态。","Order state is unknown.")}</p>}
+ </section>;
 }

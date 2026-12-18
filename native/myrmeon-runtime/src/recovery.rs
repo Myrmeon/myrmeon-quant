@@ -55,12 +55,29 @@ use myrmeon_core::time::{AuthorityClock, AuthorityClockHandle, LogicalTime, Mono
 use myrmeon_platform::clock::boot_namespace;
 use myrmeon_platform::durable::DurableLog;
 use myrmeon_platform::pg::{self, PgConfig, PgConnection, PgError, QueryBudget};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// PostgreSQL schema shared with the independent Journal.
 pub const JOURNAL_SCHEMA: &str = "myrmeon_journal";
 /// Hard bound on the number of replayed events; recovery refuses to allocate unbounded.
 pub const DEFAULT_MAX_REPLAY_EVENTS: usize = 2_000_000;
+
+/// One local order needs independent observation when its fate, fill detail or
+/// reservation is not fully settled locally. This is a read-only projection of
+/// the existing Core state (including pending fills via `order_obligation_open`),
+/// shared by the native collector and the post-collection coverage check.
+pub(crate) fn order_needs_recovery_observation(
+    core: &EconomicCore,
+    order: &myrmeon_core::oms::OrderEntry,
+) -> bool {
+    order.is_open()
+        || !order.terminal_fills_complete()
+        || core.order_obligation_open(order)
+        || !order.reserved_cash.is_zero()
+        || !order.reserved_qty.is_zero()
+        || !order.reserved_fee.is_zero()
+}
 
 /// Narrow interface the Economic Core exposes to durable replay.
 ///
@@ -105,6 +122,26 @@ pub trait RecoveryKernel {
         false
     }
     fn open_client_order_ids(&self) -> Vec<String>;
+    /// Locally outstanding orders that the native collector must cover. The
+    /// generic default covers what a test kernel exposes; the real Core adds
+    /// incomplete terminal fills, pending fills and remaining reservations.
+    fn recovery_obligation_client_order_ids(&self) -> Vec<String> {
+        self.open_client_order_ids()
+    }
+    /// Durable accepted orders that were not yet installed at the replayed
+    /// prefix. They have no OrderEntry for the obligation walk to find.
+    fn pending_recovery_installations(&self) -> usize {
+        0
+    }
+    /// Prediction-claim redemption holds are economic responsibility too.
+    fn pending_recovery_redemptions(&self) -> bool {
+        false
+    }
+    /// Whether every pre-apply obligation is a native GTC order. Default false:
+    /// a test or future kernel must opt in explicitly to the narrow lane.
+    fn recovery_obligations_gtc_only(&self) -> bool {
+        false
+    }
     fn reconcile_observed(
         &mut self,
         observed: &ObservedVenueState,
@@ -179,7 +216,7 @@ impl RecoveryKernel for EconomicCore {
             return Err(EconError::Conflict { what: "terminal witness identity or cumulative fill differs" });
         }
         let expected = match report.kind {
-            VenueReportKind::Filled => myrmeon_core::oms::OrderState::Filled,
+            VenueReportKind::Filled | VenueReportKind::FilledCumulative => myrmeon_core::oms::OrderState::Filled,
             VenueReportKind::Canceled => myrmeon_core::oms::OrderState::Canceled,
             VenueReportKind::Expired => myrmeon_core::oms::OrderState::Expired,
             VenueReportKind::Rejected => myrmeon_core::oms::OrderState::Rejected,
@@ -227,6 +264,36 @@ impl RecoveryKernel for EconomicCore {
             .filter(|(_, order)| order.is_open())
             .map(|(_, order)| order.client_order_id.as_str().to_string())
             .collect()
+    }
+
+    fn recovery_obligation_client_order_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .orders()
+            .filter(|(_, order)| order_needs_recovery_observation(self, order))
+            .map(|(_, order)| order.client_order_id.as_str().to_string())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    fn pending_recovery_installations(&self) -> usize {
+        self.pending_installations()
+    }
+
+    fn pending_recovery_redemptions(&self) -> bool {
+        self.has_pending_prediction_redemptions()
+    }
+
+    fn recovery_obligations_gtc_only(&self) -> bool {
+        self.orders()
+            .filter(|(_, order)| order_needs_recovery_observation(self, order))
+            .all(|(_, order)| {
+                order
+                    .native_order
+                    .as_ref()
+                    .is_some_and(|terms| terms.order_type == "GTC")
+            })
     }
 
     fn reconcile_observed(
@@ -477,6 +544,35 @@ impl RecoveryOutcome {
                 .set("status", Json::str("BLOCKED"))
                 .set("reason", Json::str(reason)),
         }
+    }
+
+    /// Distinct assessment of Myrmeon's own outstanding liability evidence.
+    ///
+    /// This is intentionally separate from `restore_complete` and from the legacy
+    /// whole-account proof: it is only true after a typed native recovery report
+    /// covered every local obligation, or when the strict full-proof restore
+    /// already completed without pending installs/redemption holds. Callers
+    /// still decide whether their account lane is allowed to rely on this
+    /// narrower result and must separately gate resources.
+    pub(crate) fn liability_recovered(&self) -> bool {
+        self.diagnostics
+            .get("liability_recovered")
+            .and_then(Json::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Whether this restart qualifies for the narrow managed personal-GTC
+    /// recovery path. This is deliberately stronger than `liability_recovered`:
+    /// it is false for a strict full-proof completion (the normal branch handles
+    /// that), for historical whole-account obligations, for pre-apply non-GTC
+    /// obligations, and whenever accepted orders or redemption holds were left
+    /// pending before reconciliation. The Service must still apply its own
+    /// static venue/account/credential policy gates.
+    pub(crate) fn narrow_personal_recovery_eligible(&self) -> bool {
+        self.diagnostics
+            .get("narrow_personal_recovery_eligible")
+            .and_then(Json::as_bool)
+            .unwrap_or(false)
     }
 }
 
@@ -966,6 +1062,88 @@ pub fn read_venue_tape(path: &Path) -> Result<Vec<VenueTrade>> {
     Ok(trades)
 }
 
+/// Reconcile observed trades until just after the kernel call. Adding "local but
+/// not observed open" ids is deliberately done by the caller after any terminal
+/// witnesses have been applied, so terminal witnesses do not turn open ids into
+/// unknown ids and an explicit OPEN observation is not discarded.
+fn reconcile_observed_raw<K: RecoveryKernel>(
+    kernel: &mut K,
+    trades: &[VenueTrade],
+    observed_open_client_order_ids: &BTreeSet<String>,
+    timeline: &TimelineId,
+    boot: &str,
+    logical_ns: i64,
+    mono_ns: i64,
+) -> Result<ReconciliationOutcome> {
+    let observed = ObservedVenueState {
+        trades: trades.to_vec(),
+        open_client_order_ids: observed_open_client_order_ids.iter().cloned().collect(),
+    };
+    let visible = trades.iter().map(|trade| trade.at_ns).fold(logical_ns, i64::max);
+    let logical = LogicalTime::new(timeline.clone(), visible);
+    let mono = MonoTime::new(boot, mono_ns);
+    let report = kernel.reconcile_observed(&observed, &logical, &mono)?;
+    Ok(ReconciliationOutcome {
+        attempted: true,
+        tape_records: trades.len(),
+        observed_trades: trades.len(),
+        installed_fills: report.installed_fills,
+        unresolved_fills: report.unresolved_fills,
+        unknown_open_orders: report.unknown_open_orders,
+        unattributable_trades: report.unattributable_trades,
+        core_can_send: report.can_send,
+        complete: false,
+    })
+}
+
+/// Add every locally open order that has no explicit venue OPEN observation as
+/// UNKNOWN. An id present in `observed_open` is known responsibility, not an
+/// unknown; an observed-open id that the kernel does not recognize was already
+/// put in `unknown_open_orders` by the Core.
+fn add_unobserved_local_open<K: RecoveryKernel>(
+    kernel: &K,
+    observed_open: &BTreeSet<String>,
+    outcome: &mut ReconciliationOutcome,
+) {
+    for client in kernel.open_client_order_ids() {
+        if !observed_open.contains(&client) && !outcome.unknown_open_orders.contains(&client) {
+            outcome.unknown_open_orders.push(client);
+        }
+    }
+    outcome.unknown_open_orders.sort();
+    outcome.unknown_open_orders.dedup();
+    outcome.complete = outcome.attempted
+        && !kernel.has_unresolved_settlement()
+        && outcome.unresolved_fills.is_empty()
+        && outcome.unknown_open_orders.is_empty()
+        && outcome.unattributable_trades.is_empty();
+}
+
+/// Reconcile independent trade facts plus the venue's explicit set of open
+/// client order ids. Locally open ids absent from that set remain UNKNOWN.
+pub(crate) fn reconcile_observed_evidence<K: RecoveryKernel>(
+    kernel: &mut K,
+    trades: &[VenueTrade],
+    observed_open_client_order_ids: &[String],
+    timeline: &TimelineId,
+    boot: &str,
+    logical_ns: i64,
+    mono_ns: i64,
+) -> Result<ReconciliationOutcome> {
+    let observed_open: BTreeSet<String> = observed_open_client_order_ids.iter().cloned().collect();
+    let mut outcome = reconcile_observed_raw(
+        kernel,
+        trades,
+        &observed_open,
+        timeline,
+        boot,
+        logical_ns,
+        mono_ns,
+    )?;
+    add_unobserved_local_open(kernel, &observed_open, &mut outcome);
+    Ok(outcome)
+}
+
 /// Reconcile an already-loaded independent trade tape against the replayed kernel.
 pub fn reconcile_observed_trades<K: RecoveryKernel>(
     kernel: &mut K,
@@ -975,43 +1153,11 @@ pub fn reconcile_observed_trades<K: RecoveryKernel>(
     logical_ns: i64,
     mono_ns: i64,
 ) -> Result<ReconciliationOutcome> {
-    // The simulated venue tape records executed trades only. A real adapter supplies the
-    // actually-open order ids it observed; with the sim venue an empty open set is the
-    // truthful observation, and any local order that remains open afterwards is treated
-    // as an unproven UNKNOWN and keeps the domain blocked.
-    let observed = ObservedVenueState {
-        trades: trades.to_vec(),
-        open_client_order_ids: Vec::new(),
-    };
-    let visible = trades.iter().map(|trade| trade.at_ns).fold(logical_ns, i64::max);
-    let logical = LogicalTime::new(timeline.clone(), visible);
-    let mono = MonoTime::new(boot, mono_ns);
-    let report = kernel.reconcile_observed(&observed, &logical, &mono)?;
-    let mut unknown_open_orders = report.unknown_open_orders.clone();
-    for client in kernel.open_client_order_ids() {
-        if !observed.open_client_order_ids.contains(&client)
-            && !unknown_open_orders.contains(&client)
-        {
-            unknown_open_orders.push(client);
-        }
-    }
-    unknown_open_orders.sort();
-    unknown_open_orders.dedup();
-    let complete = !kernel.has_unresolved_settlement()
-        && report.unresolved_fills.is_empty()
-        && unknown_open_orders.is_empty()
-        && report.unattributable_trades.is_empty();
-    Ok(ReconciliationOutcome {
-        attempted: true,
-        tape_records: trades.len(),
-        observed_trades: trades.len(),
-        installed_fills: report.installed_fills,
-        unresolved_fills: report.unresolved_fills,
-        unknown_open_orders,
-        unattributable_trades: report.unattributable_trades,
-        core_can_send: report.can_send,
-        complete,
-    })
+    // A plain trade tape has no explicit OPEN observation. Every local order
+    // that remains open is therefore unproven UNKNOWN and keeps the domain
+    // blocked. Native collectors use `reconcile_observed_evidence` with their
+    // independently observed open ids instead.
+    reconcile_observed_evidence(kernel, trades, &[], timeline, boot, logical_ns, mono_ns)
 }
 
 /// Convenience wrapper: read the tape file and reconcile it.
@@ -1047,7 +1193,7 @@ pub fn restore<K: RecoveryKernel>(
 ) -> Result<RecoveryOutcome> {
     let boot = boot_namespace(&config.boot_file)
         .map_err(|error| EconError::InvalidInput(format!("recovery boot namespace: {error}")))?;
-    restore_prefix(config, kernel, None, &AuthorityClockHandle::new(boot), RecoveryAccount::TradeTapeOnly, None, None)
+    restore_prefix(config, kernel, None, &AuthorityClockHandle::new(boot), RecoveryAccount::TradeTapeOnly, None, None, None)
 }
 
 /// A generic tape-reader has no account adapter. The Service supplies its actual lane authority.
@@ -1125,6 +1271,7 @@ fn restore_prefix<K: RecoveryKernel>(
     account_source: RecoveryAccount<'_>,
     journal_head: Option<(u64, Digest)>,
     checkpoint_path: Option<&Path>,
+    collect: Option<&mut dyn FnMut(&K) -> Result<NativeRecoveryReport>>,
 ) -> Result<RecoveryOutcome> {
     // A checkpoint is allowed only with an independent, current Journal head.
     if checkpoint_path.is_some() && (journal_head.is_none() || kernel.current_sequence() != 0) {
@@ -1163,7 +1310,7 @@ fn restore_prefix<K: RecoveryKernel>(
     }
     let previously_witnessed_account = checkpoint_account || epochs.iter().flat_map(|epoch| &epoch.events).any(|event|
         matches!(event.payload.get("disposition").and_then(Json::as_str), Some("ACCOUNT_SETTLEMENT" | "ACCOUNT_DIFFERENCES")));
-    let observations = load_reconciliation_inputs(config, account_source, previously_witnessed_account);
+    let mut observations = load_reconciliation_inputs(config, account_source, previously_witnessed_account);
     let timeline = TimelineId::new(config.timeline.clone())?;
     let prior_epoch = epochs.last().expect("nonempty durable history").epoch;
     let next_epoch = target_epoch.unwrap_or(prior_epoch.checked_add(1)
@@ -1197,17 +1344,172 @@ fn restore_prefix<K: RecoveryKernel>(
             };
         }
     }
+    let mut native_report = None;
+    if let Some(collect) = collect {
+        match collect(&*kernel) {
+            Ok(report) => {
+                apply_native_recovery_report(&mut observations, &report);
+                native_report = Some(report);
+            }
+            Err(error) => {
+                let issue = format!("NATIVE_RECOVERY_EVIDENCE: {error}");
+                observations.differences.push(issue.clone());
+                observations.liability_differences.push(issue);
+            }
+        }
+    }
     reconcile_restored(config, kernel, clock, next_epoch, observations, RestoredPrefix {
         replay, prior_horizon, checkpoint_status,
         checkpoint_base: checkpoint_anchor.map_or(0, |anchor| anchor.sequence),
         checkpoint_details: Json::Null,
+        native_report,
+        previously_witnessed_account,
     })
+}
+
+/// Read-only facts returned by a native venue adapter after durable replay.
+///
+/// `trades` and `terminals` are authoritative venue observations, never Journal
+/// copies. `account` must be a complete verified account witness; an adapter that
+/// cannot prove its coverage must return `None` so recovery remains blocked.
+#[derive(Clone, Default)]
+pub(crate) struct NativeRecoveryEvidence {
+    pub trades: Vec<VenueTrade>,
+    pub terminals: Vec<VenueTerminalWitness>,
+    pub account: Option<Json>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryOrderState {
+    Open,
+    Terminal,
+    Unknown,
+    Conflict,
+}
+
+impl RecoveryOrderState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "OPEN",
+            Self::Terminal => "TERMINAL",
+            Self::Unknown => "UNKNOWN",
+            Self::Conflict => "CONFLICT",
+        }
+    }
+}
+
+/// One independently observed original client order. `issue` is an internal,
+/// non-secret diagnostic; any issue (and every UNKNOWN/CONFLICT state) blocks
+/// the liability verdict. Only OPEN and TERMINAL are covered outcomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveryOrderObservation {
+    pub client_order_id: String,
+    pub state: RecoveryOrderState,
+    pub venue_order_id: Option<String>,
+    pub native_trade_ids: Vec<String>,
+    pub issue: Option<String>,
+}
+
+impl RecoveryOrderObservation {
+    pub(crate) fn is_resolved(&self) -> bool {
+        matches!(self.state, RecoveryOrderState::Open | RecoveryOrderState::Terminal)
+            && self.issue.is_none()
+    }
+
+    pub(crate) fn to_json(&self) -> Json {
+        Json::object()
+            .set("client_order_id", Json::str(self.client_order_id.clone()))
+            .set("status", Json::str(self.state.as_str()))
+            .set(
+                "venue_order_id",
+                self.venue_order_id.as_deref().map_or(Json::Null, Json::str),
+            )
+            .set(
+                "native_trade_ids",
+                Json::array(self.native_trade_ids.iter().map(Json::str).collect()),
+            )
+            .set("issue", self.issue.as_deref().map_or(Json::Null, Json::str))
+    }
+}
+
+/// Typed result of a native recovery collection. `order_coverage_complete` is
+/// true only for collectors that enumerated every local obligation needing
+/// observation. A compatibility wrapper built from raw evidence therefore
+/// cannot accidentally satisfy the narrower liability verdict.
+#[derive(Default)]
+pub(crate) struct NativeRecoveryReport {
+    pub evidence: NativeRecoveryEvidence,
+    pub orders: Vec<RecoveryOrderObservation>,
+    pub issues: Vec<String>,
+    pub order_coverage_complete: bool,
+}
+
+impl NativeRecoveryReport {
+    pub(crate) fn from_evidence(evidence: NativeRecoveryEvidence) -> Self {
+        Self {
+            evidence,
+            orders: Vec::new(),
+            issues: Vec::new(),
+            order_coverage_complete: false,
+        }
+    }
+}
+
+fn apply_native_recovery_report(inputs: &mut ReconciliationInputs, report: &NativeRecoveryReport) {
+    inputs.observed_trades = Some(report.evidence.trades.clone());
+    inputs.terminals = report.evidence.terminals.clone();
+    inputs.observed_open_client_order_ids = report
+        .orders
+        .iter()
+        .filter(|order| order.state == RecoveryOrderState::Open && order.issue.is_none())
+        .map(|order| order.client_order_id.clone())
+        .collect();
+    inputs.observed_open_client_order_ids.sort();
+    inputs.observed_open_client_order_ids.dedup();
+    inputs.differences.retain(|row| !row.starts_with("VENUE_TAPE:") && !row.starts_with("TERMINAL_WITNESS:"));
+    inputs.liability_differences.retain(|row| !row.starts_with("VENUE_TAPE:") && !row.starts_with("TERMINAL_WITNESS:"));
+    if let Some(account) = &report.evidence.account {
+        inputs.account = Some(account.clone());
+        inputs.account_witness_configured = true;
+        inputs.account_source = "NATIVE_READ_ONLY";
+        inputs.differences.retain(|row| !row.starts_with("ACCOUNT_WITNESS:")
+            && !row.starts_with("EXTERNAL_ACCOUNT_WITNESS_REQUIRED:"));
+    }
+    // Collection issues block both the strict path and the narrower liability
+    // verdict. They are kept separate from account-proof gaps, which only block
+    // the strict path. Report issues are not removed by a later successful proof.
+    for issue in &report.issues {
+        let row = format!("LIABILITY_COLLECTION: {issue}");
+        inputs.differences.push(row.clone());
+        inputs.liability_differences.push(row);
+    }
+    for order in &report.orders {
+        if order.is_resolved() {
+            continue;
+        }
+        let row = format!(
+            "LIABILITY_ORDER: {}: {}: {}",
+            order.client_order_id,
+            order.state.as_str(),
+            order.issue.as_deref().unwrap_or(order.state.as_str())
+        );
+        inputs.differences.push(row.clone());
+        inputs.liability_differences.push(row);
+    }
+}
+
+fn apply_native_recovery_evidence(inputs: &mut ReconciliationInputs, evidence: NativeRecoveryEvidence) {
+    apply_native_recovery_report(inputs, &NativeRecoveryReport::from_evidence(evidence));
 }
 
 struct ReconciliationInputs {
     differences: Vec<String>,
+    /// Issues that say something about Myrmeon's own orders, fills or terminal
+    /// coverage. Account-proof gaps are intentionally not recorded here.
+    liability_differences: Vec<String>,
     observed_trades: Option<Vec<VenueTrade>>,
     terminals: Vec<VenueTerminalWitness>,
+    observed_open_client_order_ids: Vec<String>,
     account: Option<Json>,
     account_witness_configured: bool,
     account_source: &'static str,
@@ -1221,12 +1523,23 @@ fn load_reconciliation_inputs(
     // 2. Load the independent tape before mutating the kernel, so an unavailable tape
     //    cannot leave a half-restored core behind.
     let mut differences = Vec::new();
+    let mut liability_differences = Vec::new();
     let observed_trades = config.venue_tape.as_deref().and_then(|path| match read_venue_tape(path) {
         Ok(trades) => Some(trades),
-        Err(err) => { differences.push(format!("VENUE_TAPE: {err}")); None }
+        Err(err) => {
+            let row = format!("VENUE_TAPE: {err}");
+            differences.push(row.clone());
+            liability_differences.push(row);
+            None
+        }
     });
     let terminals = config.venue_tape.as_deref().map(crate::venue::read_terminal_witness).transpose()
-        .unwrap_or_else(|err| { differences.push(format!("TERMINAL_WITNESS: {err}")); None }).unwrap_or_default();
+        .unwrap_or_else(|err| {
+            let row = format!("TERMINAL_WITNESS: {err}");
+            differences.push(row.clone());
+            liability_differences.push(row);
+            None
+        }).unwrap_or_default();
     let account_witness_path = match account_source {
         RecoveryAccount::External(source) => source,
         _ => None,
@@ -1250,7 +1563,8 @@ fn load_reconciliation_inputs(
         }
     };
     ReconciliationInputs {
-        differences, observed_trades, terminals, account, account_source: source,
+        differences, liability_differences, observed_trades, terminals, account,
+        observed_open_client_order_ids: Vec::new(), account_source: source,
         account_witness_configured: account_witness_path.is_some(),
     }
 }
@@ -1261,6 +1575,8 @@ struct RestoredPrefix {
     checkpoint_status: String,
     checkpoint_base: u64,
     checkpoint_details: Json,
+    native_report: Option<NativeRecoveryReport>,
+    previously_witnessed_account: bool,
 }
 
 fn reconcile_restored<K: RecoveryKernel>(
@@ -1272,13 +1588,27 @@ fn reconcile_restored<K: RecoveryKernel>(
     prefix: RestoredPrefix,
 ) -> Result<RecoveryOutcome> {
     let ReconciliationInputs {
-        mut differences, observed_trades, terminals, account, account_source,
-        account_witness_configured,
+        mut differences, mut liability_differences, observed_trades, terminals,
+        observed_open_client_order_ids, account, account_source, account_witness_configured,
     } = observations;
-    let RestoredPrefix { replay, prior_horizon, checkpoint_status, checkpoint_base, checkpoint_details } = prefix;
+    let RestoredPrefix {
+        replay, prior_horizon, checkpoint_status, checkpoint_base, checkpoint_details,
+        native_report, previously_witnessed_account,
+    } = prefix;
     let timeline = TimelineId::new(config.timeline.clone())?;
     let prior_risk = kernel.prior_risk_cut()?;
+    // These scope checks describe the replayed state BEFORE evidence can turn
+    // obligations into terminal/resolved orders. A post-apply all-GTC check is
+    // vacuous and lets a non-GTC order escape the narrow lane.
+    let pending_installations_before = kernel.pending_recovery_installations();
+    let pending_redemptions_before = kernel.pending_recovery_redemptions();
+    let pre_apply_gtc_only = kernel.recovery_obligations_gtc_only();
     kernel.begin_recovery_epoch(next_epoch);
+    let mut expected_liability_ids = kernel.recovery_obligation_client_order_ids();
+    expected_liability_ids.sort();
+    expected_liability_ids.dedup();
+    let expected_liability_set: BTreeSet<String> = expected_liability_ids.iter().cloned().collect();
+    let observed_open: BTreeSet<String> = observed_open_client_order_ids.into_iter().collect();
     let mono = clock.now();
     let observed_utc_ns = clock.utc_now_ns();
     let trade_horizon = observed_trades.iter().flatten().map(|trade| trade.at_ns).max().unwrap_or(0);
@@ -1288,25 +1618,35 @@ fn reconcile_restored<K: RecoveryKernel>(
     let logical = LogicalTime::new(timeline.clone(), logical_ns);
     // 4. Independent venue reconciliation.
     let mut reconciliation = match observed_trades {
-        Some(trades) => reconcile_observed_trades(
+        Some(trades) => reconcile_observed_raw(
             kernel,
             &trades,
+            &observed_open,
             &timeline,
             &mono.boot_namespace,
             logical_ns,
             mono.ticks_ns,
         ).unwrap_or_else(|err| {
-            differences.push(format!("TRADE_RECONCILIATION: {err}"));
+            let row = format!("TRADE_RECONCILIATION: {err}");
+            differences.push(row.clone());
+            liability_differences.push(row);
             ReconciliationOutcome::not_attempted()
         }),
         None => ReconciliationOutcome::not_attempted(),
     };
     for record in &terminals {
         if let Err(err) = kernel.reconcile_terminal(record, &logical, &mono) {
-            differences.push(format!("TERMINAL {}: {err}", record.report.client_order_id));
+            let row = format!("TERMINAL {}: {err}", record.report.client_order_id);
+            differences.push(row.clone());
+            liability_differences.push(row);
         }
     }
-    if !terminals.is_empty() { reconciliation.unknown_open_orders = kernel.open_client_order_ids(); }
+    if reconciliation.attempted || !terminals.is_empty() {
+        // Only local open ids absent from the explicit OPEN observation are
+        // unknown. A terminal witness must not replace observed-open ids with
+        // every locally open id.
+        add_unobserved_local_open(kernel, &observed_open, &mut reconciliation);
+    }
     if let Some(witness) = &account {
         match witness.int_field("cutoff_ns") {
             Ok(cutoff) if cutoff >= trade_horizon.max(terminal_horizon) && cutoff <= observed_utc_ns => {
@@ -1318,6 +1658,30 @@ fn reconcile_restored<K: RecoveryKernel>(
             _ => differences.push("ACCOUNT_WITNESS: cutoff does not cover the observed venue history at recovery".into()),
         }
     }
+    let mut covered_ids: BTreeSet<String> = BTreeSet::new();
+    let mut coverage_unique = true;
+    if let Some(report) = &native_report {
+        for order in &report.orders {
+            if !covered_ids.insert(order.client_order_id.clone()) {
+                coverage_unique = false;
+            }
+        }
+    }
+    let coverage_complete = native_report.as_ref().is_some_and(|report| {
+        report.order_coverage_complete && coverage_unique && covered_ids == expected_liability_set
+    });
+    // A typed report that claims to have enumerated obligations must really
+    // cover the pre-apply local obligation set. Raw-evidence compatibility
+    // reports (order_coverage_complete=false) keep the old strict path.
+    if native_report
+        .as_ref()
+        .is_some_and(|report| report.order_coverage_complete)
+        && !coverage_complete
+    {
+        let row = "LIABILITY_COVERAGE: native order observations do not cover all local obligations".to_string();
+        differences.push(row.clone());
+        liability_differences.push(row);
+    }
     reconciliation.complete = reconciliation.attempted && !kernel.has_unresolved_settlement()
         && reconciliation.unknown_open_orders.is_empty() && reconciliation.unresolved_fills.is_empty()
         && reconciliation.unattributable_trades.is_empty() && differences.is_empty();
@@ -1328,9 +1692,85 @@ fn reconcile_restored<K: RecoveryKernel>(
     } else {
         (true, "DURABLE_REPLAY_AND_VENUE_RECONCILIATION_COMPLETE")
     };
+    let observations_resolved = native_report.as_ref().is_some_and(|report| {
+        report.issues.is_empty() && report.orders.iter().all(RecoveryOrderObservation::is_resolved)
+    });
+    // Distinct from restore_complete: this only asserts that Myrmeon's own
+    // original orders/fills/terminals were covered by native evidence, or that
+    // the strict proof already completed. Missing whole-account history is not
+    // in `liability_differences`; real unresolved settlement still blocks here.
+    let liability_recovered = pending_installations_before == 0
+        && !pending_redemptions_before
+        && (restore_complete
+            || (coverage_complete
+                && observations_resolved
+                && liability_differences.is_empty()
+                && reconciliation.attempted
+                && reconciliation.unresolved_fills.is_empty()
+                && reconciliation.unknown_open_orders.is_empty()
+                && reconciliation.unattributable_trades.is_empty()
+                && !kernel.has_unresolved_settlement()));
+    let narrow_personal_recovery_eligible = !restore_complete
+        && liability_recovered
+        && pre_apply_gtc_only
+        && !previously_witnessed_account;
+    let mut open_count = 0i64;
+    let mut terminal_count = 0i64;
+    let mut unknown_count = 0i64;
+    let mut conflict_count = 0i64;
+    let mut orders_json = Vec::new();
+    if let Some(report) = &native_report {
+        for order in &report.orders {
+            match order.state {
+                RecoveryOrderState::Open => open_count += 1,
+                RecoveryOrderState::Terminal => terminal_count += 1,
+                RecoveryOrderState::Unknown => unknown_count += 1,
+                RecoveryOrderState::Conflict => conflict_count += 1,
+            }
+            orders_json.push(order.to_json());
+        }
+    }
+    let liability_diagnostics = Json::object()
+        .set("schema", Json::str("myrmeon-liability-recovery/1"))
+        .set("status", Json::str(if liability_recovered { "RECOVERED" } else { "BLOCKED" }))
+        .set("complete", Json::Bool(liability_recovered))
+        .set("strict_restore_complete", Json::Bool(restore_complete))
+        .set("native_collector_ran", Json::Bool(native_report.is_some()))
+        .set("order_coverage_complete", Json::Bool(coverage_complete))
+        .set("previously_witnessed_account", Json::Bool(previously_witnessed_account))
+        .set("pending_installations", Json::int(pending_installations_before as i64))
+        .set("pending_prediction_redemptions", Json::Bool(pending_redemptions_before))
+        .set("pre_apply_gtc_only", Json::Bool(pre_apply_gtc_only))
+        .set("narrow_personal_recovery_eligible", Json::Bool(narrow_personal_recovery_eligible))
+        .set("expected_order_count", Json::int(expected_liability_ids.len() as i64))
+        .set("order_count", Json::int(orders_json.len() as i64))
+        .set("open_count", Json::int(open_count))
+        .set("terminal_count", Json::int(terminal_count))
+        .set("unknown_count", Json::int(unknown_count))
+        .set("conflict_count", Json::int(conflict_count))
+        .set(
+            "expected_order_ids",
+            Json::array(expected_liability_ids.iter().map(Json::str).collect()),
+        )
+        .set(
+            "observed_order_ids",
+            Json::array(covered_ids.iter().map(Json::str).collect()),
+        )
+        .set(
+            "issues",
+            Json::array(liability_differences.iter().map(Json::str).collect()),
+        )
+        .set("orders", Json::array(orders_json));
     let diagnostics = Json::object()
         .set("status", Json::str(if restore_complete { "RECONCILED" } else { "BLOCKED" }))
         .set("reason", Json::str(reason))
+        .set("liability_recovered", Json::Bool(liability_recovered))
+        .set("liability_recovery", liability_diagnostics)
+        .set("previously_witnessed_account", Json::Bool(previously_witnessed_account))
+        .set("pending_installations", Json::int(pending_installations_before as i64))
+        .set("pending_prediction_redemptions", Json::Bool(pending_redemptions_before))
+        .set("pre_apply_gtc_only", Json::Bool(pre_apply_gtc_only))
+        .set("narrow_personal_recovery_eligible", Json::Bool(narrow_personal_recovery_eligible))
         .set("current_epoch", Json::int(next_epoch as i64))
         .set("terminal_witnesses", Json::int(terminals.len() as i64))
         .set("account_authority", Json::str(account_source))
@@ -1437,6 +1877,8 @@ pub(crate) fn restore_with_periodic_checkpoint(
             .set("canonical_tail_bytes", Json::int(range.canonical_bytes as i64))
             .set("startup_seed", recovered.startup_seed)
             .set("identity_coverage_at_head", recovered.identity_coverage),
+        native_report: None,
+        previously_witnessed_account: recovered.witnessed_account,
     })?;
     *opening = recovered.core;
     Ok(outcome)
@@ -1483,7 +1925,52 @@ pub(crate) fn restore_with_clock<K: RecoveryKernel>(
     }
     let mut scoped = config.clone();
     scoped.replay_through_epoch = Some(current_epoch - 1);
-    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, journal_head, None)
+    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, journal_head, None, None)
+}
+
+/// LIVE native adapter closure: durable replay happens first, then the adapter
+/// reads authoritative venue facts and the same recovery verifier consumes them.
+pub(crate) fn restore_with_clock_collected<K: RecoveryKernel>(
+    config: &RecoveryConfig,
+    kernel: &mut K,
+    current_epoch: u64,
+    clock: &AuthorityClockHandle,
+    account_source: RecoveryAccount<'_>,
+    journal_head: Option<(u64, Digest)>,
+    collect: &mut dyn FnMut(&K) -> Result<NativeRecoveryEvidence>,
+) -> Result<RecoveryOutcome> {
+    let mut adapted = |kernel: &K| {
+        collect(kernel).map(NativeRecoveryReport::from_evidence)
+    };
+    restore_with_clock_collected_report(
+        config,
+        kernel,
+        current_epoch,
+        clock,
+        account_source,
+        journal_head,
+        &mut adapted,
+    )
+}
+
+/// Native collection entry point that preserves the adapter's typed per-order
+/// coverage and issues. `restore_with_clock_collected` remains the raw-evidence
+/// compatibility wrapper for the existing Binance collector.
+pub(crate) fn restore_with_clock_collected_report<K: RecoveryKernel>(
+    config: &RecoveryConfig,
+    kernel: &mut K,
+    current_epoch: u64,
+    clock: &AuthorityClockHandle,
+    account_source: RecoveryAccount<'_>,
+    journal_head: Option<(u64, Digest)>,
+    collect: &mut dyn FnMut(&K) -> Result<NativeRecoveryReport>,
+) -> Result<RecoveryOutcome> {
+    if current_epoch <= 1 {
+        return restore_with_clock(config, kernel, current_epoch, clock, account_source, journal_head);
+    }
+    let mut scoped = config.clone();
+    scoped.replay_through_epoch = Some(current_epoch - 1);
+    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, journal_head, None, Some(collect))
 }
 
 /// Startup-only checkpoint pilot for a Service with an exclusive writer lease.
@@ -1496,7 +1983,7 @@ pub(crate) fn restore_with_economic_checkpoint(
     if current_epoch <= 1 { return Err(EconError::Conflict { what: "economic checkpoint only for restart" }); }
     let mut scoped = config.clone();
     scoped.replay_through_epoch = Some(current_epoch - 1);
-    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, Some(journal_head), Some(path))
+    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, Some(journal_head), Some(path), None)
 }
 
 // -----------------------------------------------------------------------------------
@@ -2532,6 +3019,9 @@ mod tests {
         fills: BTreeSet<String>,
         stopped: bool,
         replay_calls: usize,
+        pending_installs: usize,
+        pending_redemptions: bool,
+        gtc_only: bool,
     }
 
     impl MockKernel {
@@ -2616,6 +3106,18 @@ mod tests {
 
         fn open_client_order_ids(&self) -> Vec<String> {
             self.open_orders.iter().cloned().collect()
+        }
+
+        fn pending_recovery_installations(&self) -> usize {
+            self.pending_installs
+        }
+
+        fn pending_recovery_redemptions(&self) -> bool {
+            self.pending_redemptions
+        }
+
+        fn recovery_obligations_gtc_only(&self) -> bool {
+            self.gtc_only
         }
 
         fn last_event_id(&self) -> Option<Digest> {
@@ -3835,6 +4337,294 @@ mod tests {
             pg::quote_literal(&stream)
         ))
         .expect("cleanup journal rows");
+    }
+
+    // ---- W1 typed per-order evidence and the distinct liability verdict ----
+
+    fn open_observation(client: &str) -> RecoveryOrderObservation {
+        RecoveryOrderObservation {
+            client_order_id: client.to_string(),
+            state: RecoveryOrderState::Open,
+            venue_order_id: Some("0x01".into()),
+            native_trade_ids: Vec::new(),
+            issue: None,
+        }
+    }
+
+    #[test]
+    fn explicit_open_observation_is_propagated_and_not_unknown() {
+        let mut kernel = MockKernel::default();
+        replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
+        let outcome = reconcile_observed_evidence(
+            &mut kernel,
+            &[],
+            &["ns-open".to_string()],
+            &test_timeline(),
+            "boot-test",
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert!(outcome.attempted);
+        assert!(outcome.complete);
+        assert!(outcome.unknown_open_orders.is_empty());
+        assert_eq!(kernel.open_client_order_ids(), vec!["ns-open".to_string()]);
+    }
+
+    #[test]
+    fn observed_open_survives_terminal_phase_local_coverage() {
+        let mut kernel = MockKernel::default();
+        replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
+        let observed: BTreeSet<String> = ["ns-open".to_string()].into_iter().collect();
+        // This is the exact order used by reconcile_restored: reconcile trades,
+        // then (possibly) apply terminals, then add only unobserved local opens.
+        let mut outcome = reconcile_observed_raw(
+            &mut kernel,
+            &[],
+            &observed,
+            &test_timeline(),
+            "boot-test",
+            2_000,
+            0,
+        )
+        .unwrap();
+        add_unobserved_local_open(&kernel, &observed, &mut outcome);
+        assert!(outcome.unknown_open_orders.is_empty(), "{outcome:?}");
+        assert!(outcome.complete);
+    }
+
+    fn liability_outcome(orders: Vec<RecoveryOrderObservation>) -> RecoveryOutcome {
+        liability_outcome_configured(orders, false, |_| {})
+    }
+
+    fn liability_outcome_configured(
+        orders: Vec<RecoveryOrderObservation>,
+        previously_witnessed_account: bool,
+        configure: impl FnOnce(&mut MockKernel),
+    ) -> RecoveryOutcome {
+        let config = reconciliation_config(1, None, PathBuf::from("unused-liability-boot"));
+        let mut kernel = MockKernel::default();
+        replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
+        kernel.gtc_only = true;
+        configure(&mut kernel);
+        let mut observations = load_reconciliation_inputs(
+            &config,
+            RecoveryAccount::External(None),
+            false,
+        );
+        assert!(observations
+            .differences
+            .iter()
+            .any(|row| row.starts_with("EXTERNAL_ACCOUNT_WITNESS_REQUIRED:")));
+        let report = NativeRecoveryReport {
+            evidence: NativeRecoveryEvidence::default(),
+            orders,
+            issues: Vec::new(),
+            order_coverage_complete: true,
+        };
+        apply_native_recovery_report(&mut observations, &report);
+        let replay = ReplayOutcome {
+            last_sequence: kernel.current_sequence(),
+            last_event_id: kernel.last_event_id().unwrap_or(Digest::ZERO),
+            ..Default::default()
+        };
+        reconcile_restored(
+            &config,
+            &mut kernel,
+            &AuthorityClockHandle::new("boot-liability-test"),
+            2,
+            observations,
+            RestoredPrefix {
+                replay,
+                prior_horizon: 0,
+                checkpoint_status: "DISABLED".into(),
+                checkpoint_base: 0,
+                checkpoint_details: Json::Null,
+                native_report: Some(report),
+                previously_witnessed_account,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn liability_recovers_without_whole_account_witness_but_strict_path_stays_blocked() {
+        let outcome = liability_outcome(vec![open_observation("ns-open")]);
+        assert!(!outcome.restore_complete);
+        assert_eq!(outcome.reason, "VENUE_RECONCILIATION_INCOMPLETE");
+        assert!(outcome.liability_recovered());
+        assert!(outcome.narrow_personal_recovery_eligible());
+        assert_eq!(outcome.diagnostics.get("liability_recovered").and_then(Json::as_bool), Some(true));
+        assert_eq!(outcome.diagnostics.bool_field("pre_apply_gtc_only"), Ok(true));
+        assert_eq!(outcome.diagnostics.bool_field("previously_witnessed_account"), Ok(false));
+        assert_eq!(outcome.diagnostics.int_field("pending_installations"), Ok(0));
+        assert_eq!(outcome.diagnostics.bool_field("pending_prediction_redemptions"), Ok(false));
+        assert_eq!(outcome.diagnostics.bool_field("narrow_personal_recovery_eligible"), Ok(true));
+        let detail = outcome.diagnostics.get("liability_recovery").unwrap();
+        assert_eq!(detail.str_field("schema"), Ok("myrmeon-liability-recovery/1"));
+        assert_eq!(detail.str_field("status"), Ok("RECOVERED"));
+        assert_eq!(detail.int_field("order_count"), Ok(1));
+        assert_eq!(detail.int_field("open_count"), Ok(1));
+        assert_eq!(detail.int_field("unknown_count"), Ok(0));
+        assert_eq!(detail.int_field("conflict_count"), Ok(0));
+        assert!(outcome
+            .diagnostics
+            .get("witness_differences")
+            .and_then(Json::as_array)
+            .is_some_and(|rows| rows.iter().any(|row| row
+                .as_str()
+                .is_some_and(|text| text.starts_with("EXTERNAL_ACCOUNT_WITNESS_REQUIRED:")))));
+    }
+
+    #[test]
+    fn liability_and_narrow_scope_block_pending_installs_and_redemption_holds() {
+        let install = liability_outcome_configured(
+            vec![open_observation("ns-open")],
+            false,
+            |kernel| kernel.pending_installs = 1,
+        );
+        assert!(!install.liability_recovered());
+        assert!(!install.narrow_personal_recovery_eligible());
+        assert_eq!(install.diagnostics.int_field("pending_installations"), Ok(1));
+        assert_eq!(
+            install.diagnostics.bool_field("narrow_personal_recovery_eligible"),
+            Ok(false)
+        );
+        let detail = install.diagnostics.get("liability_recovery").unwrap();
+        assert_eq!(detail.int_field("pending_installations"), Ok(1));
+        assert_eq!(detail.str_field("status"), Ok("BLOCKED"));
+
+        let redemption = liability_outcome_configured(
+            vec![open_observation("ns-open")],
+            false,
+            |kernel| kernel.pending_redemptions = true,
+        );
+        assert!(!redemption.liability_recovered());
+        assert!(!redemption.narrow_personal_recovery_eligible());
+        assert_eq!(
+            redemption.diagnostics.bool_field("pending_prediction_redemptions"),
+            Ok(true)
+        );
+        let detail = redemption.diagnostics.get("liability_recovery").unwrap();
+        assert_eq!(detail.bool_field("pending_prediction_redemptions"), Ok(true));
+        assert_eq!(detail.str_field("status"), Ok("BLOCKED"));
+    }
+
+    #[test]
+    fn narrow_scope_requires_pre_apply_gtc_and_no_whole_account_history() {
+        let non_gtc = liability_outcome_configured(
+            vec![open_observation("ns-open")],
+            false,
+            |kernel| kernel.gtc_only = false,
+        );
+        // The generic own-liability assessment can still be recovered, but the
+        // pre-apply narrow GTC lane must not be selected.
+        assert!(non_gtc.liability_recovered());
+        assert!(!non_gtc.narrow_personal_recovery_eligible());
+        assert_eq!(non_gtc.diagnostics.bool_field("pre_apply_gtc_only"), Ok(false));
+
+        let historical = liability_outcome_configured(
+            vec![open_observation("ns-open")],
+            true,
+            |_| {},
+        );
+        assert!(historical.liability_recovered());
+        assert!(!historical.narrow_personal_recovery_eligible());
+        assert_eq!(
+            historical.diagnostics.bool_field("previously_witnessed_account"),
+            Ok(true)
+        );
+        assert_eq!(
+            historical
+                .diagnostics
+                .get("liability_recovery")
+                .unwrap()
+                .bool_field("previously_witnessed_account"),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn liability_blocks_when_any_local_obligation_is_not_covered() {
+        // A report that ran but omitted the one locally open obligation is not
+        // coverage. The local open order also remains UNKNOWN to reconciliation.
+        let outcome = liability_outcome(Vec::new());
+        assert!(!outcome.restore_complete);
+        assert!(!outcome.liability_recovered());
+        let detail = outcome.diagnostics.get("liability_recovery").unwrap();
+        assert_eq!(detail.str_field("status"), Ok("BLOCKED"));
+        assert_eq!(detail.bool_field("order_coverage_complete"), Ok(false));
+        assert_eq!(detail.int_field("expected_order_count"), Ok(1));
+        assert_eq!(detail.int_field("order_count"), Ok(0));
+        assert_eq!(detail.int_field("unknown_count"), Ok(0));
+        assert_eq!(outcome.reconciliation.unknown_open_orders, vec!["ns-open".to_string()]);
+    }
+
+    #[test]
+    fn liability_blocks_unknown_conflict_and_any_observation_issue() {
+        for state in [RecoveryOrderState::Unknown, RecoveryOrderState::Conflict] {
+            let mut observation = open_observation("ns-open");
+            observation.state = state;
+            observation.issue = Some("independent observation was not resolved".into());
+            let outcome = liability_outcome(vec![observation]);
+            assert!(!outcome.liability_recovered(), "{state:?}");
+            let detail = outcome.diagnostics.get("liability_recovery").unwrap();
+            assert_eq!(detail.str_field("status"), Ok("BLOCKED"));
+            assert_eq!(detail.int_field("open_count"), Ok(0));
+            assert_eq!(
+                detail.int_field("unknown_count"),
+                Ok(if state == RecoveryOrderState::Unknown { 1 } else { 0 })
+            );
+            assert_eq!(
+                detail.int_field("conflict_count"),
+                Ok(if state == RecoveryOrderState::Conflict { 1 } else { 0 })
+            );
+            assert!(!detail.get("issues").and_then(Json::as_array).unwrap().is_empty());
+        }
+        let mut with_issue = open_observation("ns-open");
+        with_issue.issue = Some("a warning on an otherwise OPEN order still blocks".into());
+        let outcome = liability_outcome(vec![with_issue]);
+        assert!(!outcome.liability_recovered());
+        // An issue-bearing order is not forwarded as an explicit OPEN id.
+        assert_eq!(outcome.reconciliation.unknown_open_orders, vec!["ns-open".to_string()]);
+    }
+
+    #[test]
+    fn raw_evidence_compatibility_cannot_claim_typed_liability_coverage() {
+        let mut kernel = MockKernel::default();
+        replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
+        let config = reconciliation_config(1, None, PathBuf::from("unused-compat-boot"));
+        let mut observations = load_reconciliation_inputs(
+            &config,
+            RecoveryAccount::External(None),
+            false,
+        );
+        let report = NativeRecoveryReport::from_evidence(NativeRecoveryEvidence::default());
+        assert!(!report.order_coverage_complete);
+        apply_native_recovery_report(&mut observations, &report);
+        let outcome = reconcile_restored(
+            &config,
+            &mut kernel,
+            &AuthorityClockHandle::new("boot-compat-test"),
+            2,
+            observations,
+            RestoredPrefix {
+                replay: ReplayOutcome::default(),
+                prior_horizon: 0,
+                checkpoint_status: "DISABLED".into(),
+                checkpoint_base: 0,
+                checkpoint_details: Json::Null,
+                native_report: Some(report),
+                previously_witnessed_account: false,
+            },
+        )
+        .unwrap();
+        assert!(!outcome.restore_complete);
+        assert!(!outcome.liability_recovered());
+        let detail = outcome.diagnostics.get("liability_recovery").unwrap();
+        assert_eq!(detail.bool_field("native_collector_ran"), Ok(true));
+        assert_eq!(detail.bool_field("order_coverage_complete"), Ok(false));
+        assert_eq!(detail.str_field("status"), Ok("BLOCKED"));
     }
 
 }

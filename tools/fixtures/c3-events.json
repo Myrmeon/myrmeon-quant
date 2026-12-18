@@ -1,0 +1,82 @@
+{
+  "source": "followup-final-other/evidence/raw/C3/journal-events.json",
+  "source_sha256": "54bcffa5f08c3aad04dfbe024ec652637120bddfb4aa6f1411dcac8b6eea0d37",
+  "scope": "Personal sample, reduced fields. Not a live Journal input or worker proof.",
+  "original_restart_after": 7,
+  "replay_variant": {
+    "restart_after": 12,
+    "consumer_redelivery_sequences": [
+      [
+        12,
+        13,
+        12
+      ],
+      [
+        13,
+        12,
+        13
+      ]
+    ],
+    "expected_distinct_fills": 2,
+    "expected_first_filled_transitions": 1,
+    "expected_second_leg_posts_this_round": 0
+  },
+  "events": [
+    {
+      "epoch": 1,
+      "sequence": 7,
+      "event_type": "FILL_APPLIED",
+      "order_ref": "09839a06a15a8291f7c4a0ccd6e947680563b4d4d5c5560427d993cd4906a896",
+      "event_id": "83210766979ad2cbfd61ce364e0a72966cb6234c040ae6103e9af6ff6d4366d1",
+      "payload": {
+        "fee": "0.08",
+        "fill_ref": "f3fa905280bc93efbc31a7cec2e05491db14ddd5124bc607e76576d4d998be32",
+        "kind": "PARTIALLY_FILLED",
+        "price": "0.5",
+        "qty": "4"
+      },
+      "report_kind": "PARTIALLY_FILLED"
+    },
+    {
+      "epoch": 2,
+      "sequence": 11,
+      "event_type": "FILL_APPLIED",
+      "order_ref": "09839a06a15a8291f7c4a0ccd6e947680563b4d4d5c5560427d993cd4906a896",
+      "event_id": "6127c29c8bf7b6d6a8f8b31eed49df57cf71ba61883063c29a71e6b2d01aaad5",
+      "payload": {
+        "fee": "0.12",
+        "fill_ref": "c66d1ead203a8871ef03db7b4f09d8597923cd43f75fee0d5832e9b4bf722d67",
+        "kind": "PARTIALLY_FILLED",
+        "price": "0.5",
+        "qty": "6"
+      },
+      "report_kind": "PARTIALLY_FILLED"
+    },
+    {
+      "epoch": 2,
+      "sequence": 12,
+      "event_type": "ORDER_TERMINAL",
+      "order_ref": "09839a06a15a8291f7c4a0ccd6e947680563b4d4d5c5560427d993cd4906a896",
+      "event_id": "04724a0e3a68a5b7793b0f3f5d30515364b19089ba2f16fbac9b904590e6c873",
+      "payload": {
+        "filled_qty": "10",
+        "released": "0.3",
+        "state": "FILLED"
+      },
+      "report_kind": "PARTIALLY_FILLED"
+    },
+    {
+      "epoch": 2,
+      "sequence": 13,
+      "event_type": "ORDER_TERMINAL",
+      "order_ref": "09839a06a15a8291f7c4a0ccd6e947680563b4d4d5c5560427d993cd4906a896",
+      "event_id": "77ce64e6a78c952d295bdfd704ea9b5e3f3a7700d0df089ad969c31e12078080",
+      "payload": {
+        "filled_qty": "10",
+        "released": "0",
+        "state": "FILLED"
+      },
+      "report_kind": "FILLED_CUMULATIVE"
+    }
+  ]
+}

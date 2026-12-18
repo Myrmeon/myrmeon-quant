@@ -305,6 +305,71 @@ impl Tracker {
             && !self.needs_trade_page()
     }
 
+    /// Build the recovery witness from the same validated terminal facts used by the
+    /// live monitor. The caller must have collected `reports` from this Tracker
+    /// (including `flush_confirmed_reports`) before turning it into a witness.
+    pub(super) fn terminal_witness(
+        &self,
+        scope: &Scope,
+        reports: &[VenueReport],
+    ) -> Result<Option<crate::venue::VenueTerminalWitness>> {
+        if !self.terminal {
+            return Ok(None);
+        }
+        let (kind, cumulative) = match self.terminal_status {
+            Some((kind, cumulative)) => {
+                if cumulative != self.cumulative {
+                    return Err(invalid("Binance terminal cumulative changed"));
+                }
+                (kind, cumulative)
+            }
+            None => {
+                // Spot order lists become terminal as one logical order without
+                // setting Tracker::terminal_status. Their emitted terminal-kind
+                // report is authoritative and tracked.cumulative is the sum of
+                // all completed legs.
+                let kind = reports
+                    .iter()
+                    .rev()
+                    .find(|report| report.kind.is_terminal())
+                    .map(|report| report.kind)
+                    .ok_or_else(|| invalid("Binance completed order has no terminal report"))?;
+                (kind, self.cumulative)
+            }
+        };
+        let report = match kind {
+            Kind::Filled => reports.iter().rev().find(|report| {
+                report.kind == Kind::Filled && report.native_trade_id.is_some()
+            }),
+            Kind::Canceled | Kind::Expired | Kind::Rejected => reports
+                .iter()
+                .rev()
+                .find(|report| report.kind == kind),
+            _ => None,
+        }.cloned().ok_or_else(|| invalid("Binance completed order has no terminal witness report"))?;
+        if report.instrument != self.order.instrument
+            || report.client_order_id != self.order.client.as_str()
+            || report.venue != scope.venue
+            || report.account != scope.account
+        {
+            return Err(invalid("Binance terminal witness scope mismatch"));
+        }
+        let valid = match kind {
+            Kind::Filled => cumulative.is_positive() && report.qty <= cumulative,
+            Kind::Canceled | Kind::Expired => report.qty == cumulative,
+            Kind::Rejected => cumulative.is_zero() && report.qty.is_zero(),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid("Binance terminal witness conflicts with its cumulative fills"));
+        }
+        Ok(Some(crate::venue::VenueTerminalWitness {
+            report,
+            cumulative_qty: cumulative,
+            product: scope.product,
+        }))
+    }
+
     pub fn needs_trade_page(&self) -> bool {
         // On a quote-sized market order, the final base quantity becomes known
         // only with the terminal execution state.

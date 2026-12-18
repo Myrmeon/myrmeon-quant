@@ -4,7 +4,9 @@ mod watch;
 pub(crate) use account::CapitalWalletEvidenceError;
 mod order_list;
 mod orders;
+mod recovery;
 mod reports;
+pub(crate) use recovery::collect_recovery_evidence;
 #[cfg(test)]
 mod tests;
 use crate::native_http as wire;
@@ -838,7 +840,17 @@ pub struct BinanceTransport {
 }
 
 impl BinanceTransport {
-    pub fn new(config: &ServiceConfig, native: &NativeConfig, sink: Sink, recovering: bool) -> Result<Arc<Self>> {
+    /// Build the authenticated HTTP/scope state shared by the writer transport and
+    /// the synchronous, read-only restart evidence collector. This constructor
+    /// never submits an order or cancel request; `load_rules` only chooses whether
+    /// the trading-rule reads needed by the writer are performed.
+    fn connect(
+        config: &ServiceConfig,
+        native: &NativeConfig,
+        sink: Sink,
+        recovering: bool,
+        load_rules: bool,
+    ) -> Result<Arc<Client>> {
         let mut credential = native.credential.as_ref().map(|r| r.load(config)).transpose()?;
         let (key, secret) = if let Some(credential) = credential.as_mut() {
             let key = Zeroizing::new(credential.secret("api_key")?.to_owned());
@@ -910,13 +922,6 @@ impl BinanceTransport {
                 }
             }
         };
-        let capability = format!(
-            "binance-rest|{}|{}|{}|{}",
-            http.target.label(),
-            config.account,
-            config.product.as_str(),
-            myrmeon_platform::ipc::new_session_token()
-        );
         let portfolio_http = if (config.capital_management || config.personal_books()) && config.product == Product::Perpetual
             && matches!(&native.endpoint, Endpoint::Official(_)) {
             Some(Http::binance_portfolio_read(native.timing.timeout)
@@ -939,7 +944,7 @@ impl BinanceTransport {
         };
         if let Some(credential) = &client.credential {
             credential.confirm(&client.verified_account()?)?;
-            if config.mode == myrmeon_core::ids::Mode::Live && credential.can_write {
+            if load_rules && config.mode == myrmeon_core::ids::Mode::Live && credential.can_write {
                 if let Err(reason) = Self::load_trading_rules(&mut client, config) {
                     if !recovering { return Err(reason); }
                     // Delisting or changed account terms can remove trading eligibility.
@@ -950,8 +955,25 @@ impl BinanceTransport {
                 }
             }
         }
-        Ok(Arc::new(Self {staged_symbol:Default::default(), client: Arc::new(client), primary_symbol: config.instrument.clone(), capability,
-            scheduler: crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))? }))
+        Ok(Arc::new(client))
+    }
+
+    pub fn new(config: &ServiceConfig, native: &NativeConfig, sink: Sink, recovering: bool) -> Result<Arc<Self>> {
+        let client = Self::connect(config, native, sink, recovering, true)?;
+        let capability = format!(
+            "binance-rest|{}|{}|{}|{}",
+            client.http.target.label(),
+            config.account,
+            config.product.as_str(),
+            myrmeon_platform::ipc::new_session_token()
+        );
+        Ok(Arc::new(Self {
+            staged_symbol: Default::default(),
+            client,
+            primary_symbol: config.instrument.clone(),
+            capability,
+            scheduler: crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))?,
+        }))
     }
 
     fn load_trading_rules(client: &mut Client, config: &ServiceConfig) -> Result<()> {

@@ -1,5 +1,17 @@
 # Myrmeon 2.3.0 for Windows x64
 
+## Build 29
+
+The workbench supports manual entry, Agent proposals and pasted contracts. Review and confirm personal orders in Myrmeon. Receiving a proposal sends no order to a venue.
+
+- Added diagrams for order entry, real-time execution and incremental account updates.
+- Removed the generated personal order-count limit. Explicit and unclassified limits stay in place.
+- Eligible Polymarket personal accounts reconcile available cash against verified wallet evidence. External holds reduce capacity without creating strategy orders.
+- Indexed order changes reduce repeated work on the execution thread. Recovery rebuilds derived indexes and verifies outstanding obligations.
+- Optional Polymarket private notifications can wake existing order checks. They remain off by default.
+
+Local verification covered simulated orders, partial fills, cancellation, restart and installation. No live funds were used. One Reader disconnect during restart testing remains under review.
+
 ## Build 28
 
 - Added a visible Restore account action for personal accounts. Maintenance recovery checks the original ledger, private operator binding and current account evidence. Emergency stops stay active.

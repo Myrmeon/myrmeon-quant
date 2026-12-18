@@ -1905,3 +1905,77 @@ impl EconomicCore {
         Ok(())
     }
 }
+
+// Personal quote cash is a wallet resource, not a strategy return. A verified
+// net movement adjusts free cash only. Existing reservations stay installed.
+impl EconomicCore {
+    fn apply_personal_cash_cut(&mut self, row:&Json) -> Result<()> {
+        let owner=StrategyId::new("desk-tickets")?;
+        let asset=self.config.quote.clone();
+        let before=self.ledger.total(&asset)?;
+        let after=Cash::parse(row.str_field("balance")?)?;
+        let delta=after.checked_sub(before)?;
+        if self.config.descriptor.product != Product::PredictionClaim
+            || row.str_field("source")? != "personal-finalized-balance/1"
+            || row.str_field("kind")? != "TRANSFER"
+            || row.str_field("asset")? != asset.as_str()
+            || row.str_field("wallet")?.is_empty()
+            || row.uint_field::<u64>("block")?==0 || row.uint_field::<u64>("chain")?==0
+            || row.str_field("block_hash")?.len()!=66
+            || row.str_field("id")? != format!("personal:{}:{}",row.uint_field::<u64>("chain")?,row.uint_field::<u64>("block")?)
+            || delta.is_zero() || after.is_negative() || Cash::parse(row.str_field("amount")?)?!=delta
+            || self.ledger.strategies().count()!=1 || self.ledger.strategy(&owner).is_none()
+            || !self.ledger.suspense(&asset).is_zero() || !self.ledger.unallocated(&asset).is_zero()
+            || !self.ledger.retained_profit(&asset).is_zero()
+            || self.capital.allocation_for_strategy(&owner).is_some() || self.capital.contract(&owner).is_some()
+            || self.account_observations.external_due.contains_key(&asset)
+        { return Err(EconError::Conflict{what:"personal wallet cut mismatch"}); }
+        let key=Self::settlement_key(row)?;
+        if self.account_observations.settlements.values().any(|old| {
+            old.str_field("source")==Ok("personal-finalized-balance/1") &&
+            (old.str_field("wallet")!=row.str_field("wallet") || old.int_field("chain")!=row.int_field("chain")
+                || old.int_field("block").ok()>=row.int_field("block").ok())
+        }) {return Err(EconError::Conflict{what:"stale or mismatched personal balance cut"});}
+        if self.account_observations.settlements.contains_key(&key) {
+            return Err(EconError::DuplicateConflict{key});
+        }
+        let (sum,count,last)=self.account_observations.transfers.get(&asset).copied().unwrap_or_default();
+        let totals=(sum.checked_add(delta)?,count.checked_add(1).ok_or(EconError::Overflow("personal movements"))?,last.max(row.int_field("at_ns")?));
+        let revision=self.financial_revision.checked_add(1).ok_or(EconError::Overflow("personal revision"))?;
+        let assets=&mut self.ledger.strategy_mut(&owner)?.assets;
+        if delta.is_positive() {assets.credit_free(&asset,delta)?;}
+        else {assets.debit_free(&asset,delta.checked_neg()?)?;}
+        self.account_observations.transfers.insert(asset,totals);
+        self.account_observations.settlements.insert(key,row.clone());
+        self.financial_revision=revision;
+        Ok(())
+    }
+
+    pub(super) fn replay_personal_cash(&mut self,event:&DomainEvent)->Result<()> {
+        if event.order_ref.is_some() || event.fill_ref.is_some() || event.strategy_instance.is_some() {
+            return Err(EconError::Conflict{what:"personal wallet event ownership"});
+        }
+        self.apply_personal_cash_cut(&event.payload)
+    }
+
+    pub fn observe_personal_cash(&mut self, balance:Cash, wallet:&str,chain:u64,block:u64,hash:&str,
+        logical:&LogicalTime, mono:&MonoTime) ->Result<bool>{
+        if self.is_stopped() || logical.timeline_id!=self.timeline {return Ok(false)}
+        let asset=&self.config.quote;
+        let delta=balance.checked_sub(self.ledger.total(asset)?)?;
+        if delta.is_zero(){return Ok(false)}
+        let row=Json::object().set("source",Json::str("personal-finalized-balance/1"))
+            .set("kind",Json::str("TRANSFER")).set("asset",Json::str(asset.as_str()))
+            .set("id",Json::str(format!("personal:{chain}:{block}")))
+            .set("balance",Json::str(balance.to_canonical())).set("amount",Json::str(delta.to_canonical()))
+            .set("at_ns",Json::int(logical.ticks_ns)).set("wallet",Json::str(wallet))
+            .set("chain",Json::int(chain.try_into().map_err(|_|EconError::Overflow("chain"))?))
+            .set("block",Json::int(block.try_into().map_err(|_|EconError::Overflow("block"))?))
+            .set("block_hash",Json::str(hash));
+        self.apply_personal_cash_cut(&row)?;
+        self.next_sequence();
+        let event=self.issue_event(DomainEventType::ReconciliationInstalled,row,None,None,None,None,logical,mono);
+        self.emit(event);
+        Ok(true)
+    }
+}

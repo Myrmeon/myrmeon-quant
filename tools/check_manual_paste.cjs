@@ -39,11 +39,11 @@ const common={capital:'50',max_order:'12',fee_upper_bps:'10',price:'1',expires_a
 const spot={...common,product:'SPOT',base:'aaa',quote:'bbb',quantity:'3',max_position_notional:'40'};
 assert.equal(api.orderDraft(spot,'fixture').execution.instrument,'AAABBB');
 assert.equal(api.orderDraft({...spot,side:'SELL',cost:'2'},'fixture').execution.inventory.cost,'2');
-assert.throws(()=>api.orderDraft({...spot,side:'SELL'},'fixture'));
+assert.equal(api.orderDraft({...spot,side:'SELL'},'fixture').execution.inventory,undefined);
 assert.throws(()=>api.orderDraft({...spot,fee_upper_bps:''},'fixture'));
 assert.equal(api.orderDraft({...spot,product:'PERP',initial_margin_bps:'2000',maintenance_margin_bps:'500'},'fixture').execution.initial_margin_bps,2000);
 const prediction=JSON.parse(fs.readFileSync(path.join(root,'examples/manual-live/polymarket-single.synthetic.json')));
-const pm={...common,product:'PREDICTION_CLAIM',market:JSON.stringify(prediction.execution.market),asset_id:'512',tick_size:'0.01',price:'0.50',tif:'FAK',total_pusd:'1.00'};
+const pm={...common,product:'PREDICTION_CLAIM',market:JSON.stringify(prediction.execution.market),asset_id:'512',tick_size:'0.01',price:'0.50',tif:'FAK',total_pusd:prediction.single_execution.order.total_pusd};
 const order=api.orderDraft(pm,'fixture');
 assert.deepEqual(order.execution,prediction.execution);
 assert.deepEqual(order.single_execution.order,prediction.single_execution.order);
@@ -55,7 +55,7 @@ console.log('Spot / USD-M / prediction tickets and missing input rejection passe
 async function ticketFlow() {
   const slots=[], calls=[];
   let index=0;
-  const hooks={
+  const hooks={useEffect(){},useQueryClient(){return {invalidateQueries(){}}},
     useState(initial) {
       const i=index++;
       if(i>=slots.length) slots.push(typeof initial==='function'?initial():initial);
@@ -69,7 +69,7 @@ async function ticketFlow() {
     async importStrategyFile(language,digest){calls.push('stage');assert.equal(language,'RUST_PROCESS');return {imported:true,digest}}
   };
   const ui={}, jsx=(type,props)=>({type,props});
-  new Function('require','exports','crypto',output)(name=>name==='react'?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{},ui,require('node:crypto'));
+  new Function('require','exports','crypto',output)(name=>(name==='react'||name==='@tanstack/react-query')?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{usePersonalAccounts:()=>({data:{accounts:[]}}),usePersonalAccountSelection:()=>['synthetic',()=>{}]},ui,require('node:crypto'));
   function render(language='zh'){
     index=0;
     const elements=[];
@@ -117,7 +117,7 @@ async function ticketFlow() {
     field.props.children[1].props.onChange({target:{value}});
   };
   for(const [label,value] of Object.entries({'Base asset':spot.base,'Quote asset':spot.quote,
-      Quantity:spot.quantity,'Limit price':spot.price,Capital:spot.capital,'Order cap':spot.max_order,
+      Quantity:spot.quantity,'Limit price':spot.price,'Ticket budget':spot.capital,'Ticket cap':spot.max_order,
       'Position cap':spot.max_position_notional,'Fee cap (bps)':spot.fee_upper_bps,
       'Expiry (local time)':'2031-01-01T02:00'})) change(label,value);
   await button('Review order','en').props.onClick();

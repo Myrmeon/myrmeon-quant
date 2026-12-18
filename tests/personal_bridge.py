@@ -25,7 +25,8 @@ def native(name,*a,**kw):
         assert "worker" not in c.document(lane/"supervisor.json")["components"]
         account.update(live_enabled=True,service_config=str(lane/"service.json"))
         return dict(approved_lane_sha256="c"*64)
-    if a[-1]=="status": return dict(auth_generation=1)
+    if a[-1]=="status": return dict(auth_generation=1,economic_restore_complete=True,
+                                    send_control="AUTHORIZED",stopped=False,gateway_stopped=False)
     assert a[3]=="personal-order"
     data=c.document(Path(a[-1]))
     op=data["operation"]
@@ -59,6 +60,23 @@ with tempfile.TemporaryDirectory() as tmp:
     op.cli=lambda:c
     d=c.document(src/'examples/manual-live/polymarket-single.synthetic.json')
     d["single_execution"]["order"]=dict(order_type="GTC",side="BUY",price="0.50",quantity="10")
+    def wallet_for(cap, settings, prior=None):
+        intent = dict(kind="SINGLE_EXECUTION", market=d["execution"]["market"], asset_id="512", outcome="Yes",
+                      tick_size="0.01", fee_upper_bps=100, order=d["single_execution"]["order"],
+                      max_order=cap, capital=cap, ticket_settings=settings)
+        spec, _ = c.connection_plan(intent, account, 1, personal=True)
+        svc = spec["service"]
+        c.personal_wallet(svc, prior, intent=intent)
+        return svc
+    small = wallet_for("6", {})
+    large = wallet_for("50", {})
+    assert small["limits"] == large["limits"] and small["limits"]["max_open_orders"] == 2
+    assert small["allocations"] == large["allocations"]
+    assert c.decimal_cash(small["allocations"][0]["amount"]) == 100
+    single = wallet_for("6", {"max_open_orders": 1})
+    assert single["limits"]["max_open_orders"] == 1
+    assert wallet_for("50", {}, single)["limits"]["max_open_orders"] == 1
+    print("PASS personal wallet independent of first ticket, explicit single slot retained")
     def review(): return op.review(d,"mock","zh")
     r=review()
     assert r["account_only"] and not calls

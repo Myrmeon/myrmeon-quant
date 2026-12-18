@@ -59,6 +59,102 @@ def native(name, *arguments, request=None, timeout=45):
     return json.loads(output.stdout)
 
 
+class RecoveryFault(ValueError):
+    """A stable, renderer-safe recovery diagnosis carried over the existing bridge fault channel."""
+
+    def __init__(self, code, message, *, phase, component=None, retryable=False,
+                 submitted=False, launch_id=None, reported_at_ns=None, detail=None):
+        super().__init__(message)
+        self.code = code
+        self.detail = message
+        self.context = {
+            "phase": phase,
+            "component": component,
+            "retryable": bool(retryable),
+            "submitted": bool(submitted),
+            "launch_id": launch_id,
+            "reported_at_ns": reported_at_ns,
+        }
+        if isinstance(detail, dict):
+            # Only caller-approved, non-secret fields belong here.
+            self.context.update(detail)
+
+
+def _pg_target(value):
+    if not isinstance(value, dict):
+        return None
+    return {key: value.get(key) for key in ("host", "port", "user", "database")}
+
+
+def _recovery_database(lane):
+    """Check only the effective Journal target. Never return credentials or start a server."""
+    config_root = None
+    for ancestor in lane.parents:
+        if ancestor.name == "personal":
+            config_root = ancestor.parent
+            break
+        if (ancestor / "pg.json").is_file() and (ancestor / "operator-profile.json").exists():
+            config_root = ancestor
+            break
+    if config_root is None and len(lane.parents) > 3:
+        config_root = lane.parents[3]
+    try:
+        journal = document(lane / "journal.json")
+        service = document(lane / "service.json")
+        journal_pg = journal.get("pg")
+        recovery_pg = (service.get("recovery") or {}).get("pg")
+    except (OSError, ValueError, TypeError) as error:
+        raise RecoveryFault(
+            "RECOVERY_CONFIG_UNREADABLE",
+            "无法读取原账户的数据库配置；本次恢复未启动服务。 / Cannot read the saved database configuration. No service was started for this recovery.",
+            phase="configuration", component="journal", retryable=False,
+        ) from error
+    target = _pg_target(journal_pg)
+    if target is None or journal_pg != recovery_pg:
+        raise RecoveryFault(
+            "RECOVERY_DB_CONFIG_MISMATCH",
+            "原账户的 Journal 与服务保存了不同的数据库目标；本次恢复未启动服务。 / The original Journal and Service disagree on the database target. Nothing was started.",
+            phase="configuration", component="journal", retryable=False,
+        )
+    current = None
+    if config_root is not None and (config_root / "pg.json").is_file():
+        try:
+            configured = document(config_root / "pg.json")
+            current = configured.get("pg", configured)
+        except (OSError, ValueError):
+            current = None
+        if current is not None and _pg_target(current) != target:
+            raise RecoveryFault(
+                "RECOVERY_DB_CONFIG_MISMATCH",
+                "当前数据库配置与原账户绑定的数据库不同；本次恢复未启动服务，未更改原账户。 / Current database settings differ from the original account binding. Nothing was started or changed.",
+                phase="configuration", component="journal", retryable=False,
+            )
+    if not target.get("host") or type(target.get("port")) is not int:
+        raise RecoveryFault(
+            "RECOVERY_DB_CONFIG_INVALID",
+            "原账户保存的数据库目标无效；本次恢复未启动服务。 / The saved database target is invalid. No service was started.",
+            phase="configuration", component="journal", retryable=False,
+        )
+    # The product currently ships no trusted record of a PostgreSQL cluster that
+    # it created and manages. A loopback address in pg.json is only a connection
+    # setting, not proof of ownership, so this path deliberately never launches
+    # a database program or a local script. It only proves whether the exact
+    # configured endpoint accepts a connection; the native Journal verifies
+    # authentication, schema and ledger identity on startup.
+    try:
+        with socket.create_connection((str(target["host"]), int(target["port"])), timeout=0.75):
+            pass
+    except OSError as error:
+        endpoint = f"{target['host']}:{target['port']}"
+        raise RecoveryFault(
+            "RECOVERY_DB_UNREACHABLE",
+            f"交易数据库未连接（{endpoint}）。本次恢复没有提交新订单，也没有重发原订单。请启动已配置的数据库后重试；Myrmeon 不会自动运行本机数据库脚本。 / Trading database unavailable. This recovery submitted no new order and replayed none. Start the configured database, then retry.",
+            phase="database", component="journal", retryable=True,
+            detail={"database": target.get("database"), "automatic_start": False},
+        ) from error
+    return {"target": target, "config_root": str(config_root) if config_root else None}
+
+
 def use_external(path):
     path = path.resolve()
     if path.is_relative_to(PROGRAM):
@@ -1279,7 +1375,7 @@ def binance_connection(intent, account, expires, reuse=False, *, personal=False)
     reader["instrument"] = service["market_sources"][0]["instrument"] = symbol
     service["capital"]["cap"] = intent["capital"]
     service["limits"].update(max_order_notional=intent["max_order"],max_in_flight_notional=intent["max_order"],
-                             max_open_orders=1,max_position_notional=intent["max_position_notional"],
+                             max_open_orders=PERSONAL_OPEN_UNBOUNDED if personal else 1,max_position_notional=intent["max_position_notional"],
                              confirmed_position_basis="GROSS_PERP" if perp else "SPOT_REFERENCE")
     spec["live_grant"]["expires_at_ns"] = expires
     if intent["kind"] == "SINGLE_EXECUTION":
@@ -1365,7 +1461,10 @@ def connection_plan(intent, account, expires, reuse=False, *, personal=False):
     limit = intent["max_order"]
     if not 0 < decimal_cash(limit) <= decimal_cash(cap):
         raise ValueError("Require 0 < order cap <= capital")
-    service["limits"].update(max_order_notional=limit, max_in_flight_notional=limit, max_open_orders=1)
+    # A personal wallet can keep a partial buy open while offering filled shares.
+    # Explicit ticket settings and prior wallet policy still take precedence.
+    service["limits"].update(max_order_notional=limit, max_in_flight_notional=limit,
+                             max_open_orders=PERSONAL_OPEN_UNBOUNDED if personal else 1)
     if intent["kind"]=="SINGLE_EXECUTION":
         ticket_settings(service,intent,reuse=reuse)
     minimum = service["limits"].get("min_order_notional", "0")
@@ -1487,6 +1586,7 @@ def owner_review_id(binding, replacement):
 
 
 # Largest amount expressible by the public cash grammar. Zero denies all orders.
+PERSONAL_OPEN_UNBOUNDED = 9007199254740991  # largest portable exact JSON integer
 PERSONAL_UNBOUNDED = "999999999999999999.99999999"
 
 
@@ -1528,7 +1628,8 @@ def personal_wallet(service, prior=None, *, intent=None, original=None):
     explicit = intent.get("ticket_settings",{})
     opening = service["balances"].get(allocation["asset"],"0")
     limits = service["limits"]
-    limits.update(max_order_notional=PERSONAL_UNBOUNDED,
+    limits.update(max_open_orders=explicit.get("max_open_orders", PERSONAL_OPEN_UNBOUNDED),
+                  max_order_notional=PERSONAL_UNBOUNDED,
                   max_in_flight_notional=explicit.get("max_in_flight_notional",PERSONAL_UNBOUNDED),
                   price_band_bps=explicit.get("price_band_bps"))
     cap = PERSONAL_UNBOUNDED
@@ -1555,7 +1656,7 @@ def personal_wallet(service, prior=None, *, intent=None, original=None):
                         source="TICKET"
             if key=="price_band_bps" and source=="DEFAULT" and key in explicit:
                 continue
-            if source in ("DEFAULT","TICKET") and key in ("price_band_bps","max_order_notional","max_in_flight_notional","capital.cap"):
+            if source in ("DEFAULT","TICKET") and key in ("max_open_orders","price_band_bps","max_order_notional","max_in_flight_notional","capital.cap"):
                 continue
             if key in explicit and explicit[key]!=value:
                 raise ValueError("Existing policy retained: "+key)
@@ -1573,7 +1674,7 @@ def wallet_summary(service, keys, zh):
     def render(value):
         if isinstance(value,dict):
             return {k:(("关闭" if zh else "Off") if k=="price_band_bps" and v is None else render(v)) for k,v in value.items()}
-        return ("仅受可用资金与风控约束" if zh else "Available funds and risk controls") if value==PERSONAL_UNBOUNDED else value
+        return ("仅受可用资金与风控约束" if zh else "Available funds and risk controls") if value in (PERSONAL_UNBOUNDED, PERSONAL_OPEN_UNBOUNDED) else value
     return json.dumps(render({k:service.get(k) for k in keys}),ensure_ascii=False)
 
 
@@ -2060,13 +2161,192 @@ def additional_contract(args, lane, intent, account, expires):
     return {**result,**personal_book(lane,svc,intent,request,expires,binding,submit=preview)}
 
 
+_RECOVERY_REASON_TEXT = {
+    "WAITING_FOR_ACCOUNT_AND_JOURNAL": "等待账户与账本同步",
+    "STOP_REMAINS_ACTIVE": "停止保护仍生效",
+    "VENUE_RECONCILIATION_REQUIRED": "需核对交易所历史成交、终态和账户快照",
+    "VENUE_RECONCILIATION_INCOMPLETE": "场所证据尚未核清",
+    "OPEN_RESPONSIBILITIES": "仍有未决订单、预留或仓位",
+    "STOP_CHANGED": "持久停止记录已变化，当前不能自动解除",
+    "STOP_EVIDENCE_UNAVAILABLE": "无法核实本次停止的持久证据，停止保护仍生效",
+    "RECOVERY_SCOPE_BLOCKED": "当前恢复范围与持久记录不符",
+    "AWAITING_ACCOUNT_AND_JOURNAL": "等待账户与账本同步",
+    "ACCOUNT_EVIDENCE_EXPIRED": "账户证据已过期",
+}
+
+
+def _report_for(lane, pid):
+    path = lane / "supervisor-report.json"
+    try:
+        report = document(path)
+        if report.get("pid") != pid or not report.get("launch_id"):
+            return None
+        return report, path.stat().st_mtime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def _safe_reason(row):
+    if not isinstance(row, dict):
+        return None
+    for key in ("reason", "code", "restore_reason"):
+        value = row.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", value):
+            return value
+    return None
+
+
+def _missing_recovery_evidence(lane, epoch=None, writer_instance_id=None):
+    """Presentation-only tags; the native recovery result remains authoritative."""
+    try:
+        diagnostic = document(lane / "service-status.recovery.json")
+        if (epoch is None or diagnostic.get("current_epoch") != epoch
+                or not isinstance(writer_instance_id, str) or not writer_instance_id
+                or diagnostic.get("writer_instance_id") != writer_instance_id):
+            return []
+        differences = diagnostic.get("witness_differences")
+        if not isinstance(differences, list):
+            return []
+        tags = []
+        for prefix, label in (("VENUE_TAPE:", "VENUE_TAPE"), ("TERMINAL_WITNESS:", "TERMINAL_WITNESS"),
+                              ("ACCOUNT_WITNESS:", "ACCOUNT_WITNESS"),
+                              ("NATIVE_RECOVERY_EVIDENCE:", "NATIVE_QUERY_FAILED"),
+                              ("EXTERNAL_ACCOUNT_WITNESS_REQUIRED:", "EXTERNAL_ACCOUNT_WITNESS_REQUIRED")):
+            if any(isinstance(row, str) and row.startswith(prefix) for row in differences):
+                tags.append(label)
+        return tags
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _db_failure(code, *, retryable, message, launch_id, reported_at_ns, database):
+    return RecoveryFault(
+        code, message,
+        phase="database", component="journal", retryable=retryable,
+        launch_id=launch_id, reported_at_ns=reported_at_ns,
+        detail={"database": database, "automatic_start": False},
+    )
+
+
+def _failed_start(lane, pid, *, database=None):
+    """Classify only the report stamped with this recovery attempt's exact PID."""
+    observed = _report_for(lane, pid)
+    if observed is None:
+        return RecoveryFault(
+            "RECOVERY_START_UNREPORTED",
+            "原服务启动器已退出，但没有留下本轮可验证的状态报告。未提交新订单。请核对原账户日志后重试。 / Original service launcher exited without a current report. No new order was submitted. Check the original account log before retrying.",
+            phase="launch", component="supervisor", retryable=True,
+        )
+    report, reported_at = observed
+    launch_id = report["launch_id"]
+    rows = report.get("components")
+    rows = rows if isinstance(rows, dict) else {}
+    candidates = []
+    for name in ("journal", "service", "reader", "worker", *rows.keys()):
+        row = rows.get(name)
+        if name not in [item[0] for item in candidates] and isinstance(row, dict) and (
+                row.get("status") not in (None, "READY", "STARTING")
+                or row.get("state") in ("FAILED", "BLOCKED")):
+            candidates.append((name, row))
+    if not candidates:
+        candidates = [(name, row) for name, row in rows.items()
+                      if isinstance(row, dict) and row.get("status") != "READY"]
+    name, row = candidates[0] if candidates else ("supervisor", {})
+    text = " ".join(str(row.get(key) or "") for key in ("detail", "reason", "message")).lower()
+    upstream = _safe_reason(row)
+    base = dict(launch_id=launch_id, reported_at_ns=reported_at, database=database)
+    if name == "journal" and any(token in text for token in ("pg ", "postgres", "database", "schema", "login", "server")):
+        sqlstate = re.search(r"(?:pg server|sqlstate)[ :]*([0-9a-z]{5})", text)
+        state = sqlstate.group(1).upper() if sqlstate else ""
+        if state in ("28P01", "28000") or "password authentication failed" in text or "pg auth:" in text:
+            return _db_failure(
+                "RECOVERY_DB_AUTH_REJECTED", retryable=True,
+                message="交易数据库拒绝了原账户的登录。本次恢复未进入订单提交。请核对原数据库角色与认证后重试。 / Database rejected the saved login. No order was submitted by this recovery. Restore the original role/authentication and retry.",
+                **base,
+            )
+        if state == "3D000" or ("database" in text and "does not exist" in text):
+            return _db_failure(
+                "RECOVERY_DB_DATABASE_MISSING", retryable=False,
+                message="交易数据库中没有原账户所需的数据库。本次恢复未提交订单，也没有新建空库。请恢复原数据库后重试。 / The original database is missing. No order was submitted and no empty database was created. Restore the original database before retrying.",
+                **base,
+            )
+        if state == "42501" or "permission denied" in text or "insufficient_privilege" in text:
+            return _db_failure(
+                "RECOVERY_DB_PERMISSION_DENIED", retryable=True,
+                message="数据库拒绝了原账户的访问或建表权限。本次恢复未进入订单提交。请恢复原角色的权限后重试。 / Database permission was denied. No order was submitted. Restore the original role permissions and retry.",
+                **base,
+            )
+        if any(token in text for token in ("pg schema", "pg load stream", "pg verify", "journal epoch", "durable prefix", "ledger", "identity")):
+            return _db_failure(
+                "RECOVERY_DB_TARGET_MISMATCH", retryable=False,
+                message="数据库已连接，但表结构或原账本身份不匹配。本次恢复未进入订单提交。请确认连接的是原账户的数据库与账本。 / Database connected but schema or ledger identity differs. No order was submitted. Verify the original database and ledger.",
+                **base,
+            )
+        if state in ("57P03", "53300") or "pg driver:" in text or "pg io:" in text or "pg connect:" in text or "connection refused" in text:
+            return _db_failure(
+                "RECOVERY_DB_UNREACHABLE", retryable=True,
+                message="交易数据库未连接。本次恢复未进入订单提交，也不会重发原订单。请启动已配置的数据库后重试。 / Database unavailable. This recovery submitted and replayed no order. Start the configured database and retry.",
+                **base,
+            )
+        return _db_failure(
+            "RECOVERY_DATABASE_REJECTED", retryable=False,
+            message="原账户的 Journal 未能连接并核实数据库。本次恢复未进入订单提交。请查看脱敏诊断后重试。 / The original Journal could not verify the database. No order was submitted by this recovery. Check the diagnosis before retrying.",
+            **base,
+        )
+    if name == "service":
+        label = _RECOVERY_REASON_TEXT.get(upstream, "账户服务受阻")
+        return RecoveryFault(
+            "RECOVERY_SERVICE_BLOCKED", f"{label}（{upstream or 'SERVICE_NOT_READY'}）。本次恢复未提交新订单，原订单不会被重放。 / Service recovery is blocked; no new order was submitted and no old order was replayed.",
+            phase="service", component="service", retryable=False,
+            launch_id=launch_id, reported_at_ns=reported_at,
+            detail={"reason": upstream},
+        )
+    if name in rows and name != "supervisor":
+        return RecoveryFault(
+            "RECOVERY_COMPONENT_FAILED", f"启动组件 {name} 未就绪。本次恢复未进入订单提交，原订单不会被重放。 / Component {name} did not become ready. No new order was submitted and no old order was replayed.",
+            phase="startup", component=name, retryable=True,
+            launch_id=launch_id, reported_at_ns=reported_at,
+            detail={"reason": upstream},
+        )
+    return RecoveryFault(
+        "RECOVERY_START_BLOCKED", "原服务启动未确认。本次恢复未进入订单提交，原订单不会被重放。请核对当前启动报告后重试。 / Original service startup was not confirmed. No new order was submitted and no old order was replayed.",
+        phase="startup", component="supervisor", retryable=True,
+        launch_id=launch_id, reported_at_ns=reported_at, detail={"reason": upstream},
+    )
+
+
+def _start_timeout(lane, pid, process_alive):
+    """Classify a readiness timeout without treating an unreadable/stale report as current."""
+    report = _report_for(lane, pid)
+    last = None
+    if report is not None:
+        rows = report[0].get("components")
+        if isinstance(rows, dict):
+            last = next((name for name, row in rows.items()
+                         if isinstance(row, dict) and row.get("status") != "READY"), None)
+    return RecoveryFault(
+        "RECOVERY_START_TIMEOUT",
+        "原账户服务在限定时间内未确认就绪，启动器可能仍在运行。本次恢复未提交新订单，原订单不会被重放。请先核对原账户状态，不要重复启动第二个写入者。 / Startup was not confirmed in time; the launcher may still be running. No new order was submitted and none was replayed. Check the original account before retrying.",
+        phase="startup", component=last or "supervisor", retryable=not process_alive,
+        launch_id=report[0].get("launch_id") if report else None,
+        reported_at_ns=report[1] if report else None,
+        detail={"process_alive": process_alive},
+    )
+
+
 def resume_personal_account(lane):
     """Explicit private workbench recovery. Never create or repeat an order."""
     resume_owner(lane)
     service = document(lane/"service.json")
     domain = service["domain"]["risk_domain"]
     deadline = time.monotonic()+30
-    state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
+    try:
+        state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status",timeout=3)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RecoveryFault(
+            "RECOVERY_CONTROL_UNAVAILABLE", "原账户服务尚未通过状态查询确认。本次恢复未提交新订单。请稍后重试并核对原账户状态。 / The original account status could not be confirmed. No new order was submitted. Retry and check the original account.",
+            phase="account", component="service", retryable=True, submitted=False,
+        ) from error
     if state.get("send_control")=="AUTHORIZED" and not state.get("stopped") and state.get("economic_restore_complete"):
         return
     epoch = state.get("restore_epoch",0)
@@ -2079,13 +2359,36 @@ def resume_personal_account(lane):
         if reason=="WAITING_FOR_ACCOUNT_AND_JOURNAL" and time.monotonic()<deadline:
             time.sleep(.4)
             continue
-        message = {
-            "WAITING_FOR_ACCOUNT_AND_JOURNAL":"等待账户与账本同步，稍后重试。 / Sync pending. Retry shortly.",
-            "STOP_REMAINS_ACTIVE":"停止保护仍生效。 / Stop protection remains active.",
-            "VENUE_RECONCILIATION_REQUIRED":"需核对交易所历史成交和余额。 / Venue reconciliation required.",
-            "OPEN_RESPONSIBILITIES":"仍有未决订单或仓位。 / Outstanding orders or positions.",
-        }.get(reason,"账户未恢复，请检查停止状态和账户绑定。 / Check stop state and account binding.")
-        raise ValueError(message)
+        if reason=="WAITING_FOR_ACCOUNT_AND_JOURNAL":
+            raise RecoveryFault(
+                "RECOVERY_SYNC_TIMEOUT", "等待账户与账本同步超时。本次恢复未提交新订单。可稍后重试，不会重发原订单。 / Timed out waiting for account and ledger sync. Retry later; no new or old order was sent.",
+                phase="account", component="service", retryable=True, submitted=False,
+                detail={"reason": reason},
+            )
+        label = _RECOVERY_REASON_TEXT.get(reason, "账户未恢复，请核对停止状态和绑定")
+        code = {
+            "STOP_REMAINS_ACTIVE":"RECOVERY_STOP_REMAINS_ACTIVE",
+            "VENUE_RECONCILIATION_REQUIRED":"RECOVERY_VENUE_EVIDENCE_REQUIRED",
+            "OPEN_RESPONSIBILITIES":"RECOVERY_RESPONSIBILITIES_OPEN",
+            "STOP_CHANGED":"RECOVERY_STOP_CHANGED",
+            "STOP_EVIDENCE_UNAVAILABLE":"RECOVERY_STOP_EVIDENCE_UNAVAILABLE",
+            "RECOVERY_SCOPE_BLOCKED":"RECOVERY_SCOPE_BLOCKED",
+        }.get(reason,"RECOVERY_ACCOUNT_NOT_READY")
+        missing = (_missing_recovery_evidence(
+                       lane, state.get("restore_epoch"), state.get("writer_instance_id"))
+                   if reason == "VENUE_RECONCILIATION_REQUIRED" else [])
+        missing_text = ""
+        if missing:
+            names = {"VENUE_TAPE": "场所成交/终态导出", "TERMINAL_WITNESS": "场所终态证据",
+                     "ACCOUNT_WITNESS": "账户余额/持仓快照",
+                     "NATIVE_QUERY_FAILED": "原生只读查询失败",
+                     "EXTERNAL_ACCOUNT_WITNESS_REQUIRED": "外部整户见证"}
+            missing_text = " 缺少：" + "、".join(names.get(name, name) for name in missing) + "。"
+        raise RecoveryFault(
+            code, f"{label}。{missing_text}本次恢复未提交新订单，也不会自动重发原订单。 / Account recovery did not become ready. No new order was submitted and no old order was replayed.",
+            phase="account", component="service", retryable=False, submitted=False,
+            detail={"reason": reason if isinstance(reason,str) else None, "missing_evidence": missing},
+        )
 
 
 def personal_control(lane, operation, request_id, **fields):
@@ -2671,21 +2974,53 @@ def resume_owner(lane):
                     del cfg["auto_restart"]
         restart=lane/("resume-"+uuid4().hex+".json")
         write(restart,cfg)
+        # Check the exact saved Journal target before starting a new Supervisor.
+        # This is a connection check only: Myrmeon has no trusted installation
+        # record for managing this PostgreSQL cluster and therefore never starts
+        # a database program or a machine-specific script here.
+        database = _recovery_database(lane)
         with (lane/"supervisor.log").open("ab") as log:
             proc=subprocess.Popen([binary("myrmeon-supervisor"),"--config",str(restart)],cwd=lane,
                 stdin=subprocess.DEVNULL,stdout=log,stderr=log,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         # Include the native component readiness budgets, with room for
         # the final status call inside the desktop request timeout.
-        for _ in range(400):
+        deadline = time.monotonic() + 100
+        while time.monotonic() < deadline:
+            report = _report_for(lane, proc.pid)
+            if report is not None:
+                current, rows = report[0], report[0].get("components")
+                rows = rows if isinstance(rows, dict) else {}
+                state = current.get("state")
+                if state == "FAILED":
+                    raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
+                phase = supervisor_phase(lane, proc.pid, restoring_account=account_only)
+                if phase == "READY":
+                    return
+                # A recovered personal account deliberately reports its Service
+                # as BLOCKED until the owner sends RESUME_ACCOUNT. That is not a
+                # failed startup: once this exact Service answers STATUS, return
+                # to resume_personal_account so that the explicit recovery step
+                # can classify stop, evidence and synchronization state. A
+                # different failed/blocked component is still a startup failure.
+                blocking = [name for name, row in rows.items()
+                            if not isinstance(row, dict) or row.get("status") != "READY"]
+                if state == "BLOCKED" and blocking == ["service"]:
+                    try:
+                        native("myrmeon-control", "--config", str(lane / "control.json"),
+                               "--action", "status", timeout=2)
+                        return
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+                elif phase == "BLOCKED":
+                    fault = _failed_start(lane, proc.pid, database=database["target"].get("database"))
+                    fault.context["process_alive"] = proc.poll() is None
+                    raise fault
             if proc.poll() is not None:
-                break
-            phase=supervisor_phase(lane,proc.pid,restoring_account=account_only)
-            if phase=="READY":
-                return
-            if phase=="BLOCKED":
-                break
+                # The Supervisor writes its terminal report durably before exit.
+                # Only a report stamped with this exact PID is admissible here.
+                raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
             time.sleep(.25)
-        raise ValueError("Recovery not confirmed. Inspect the original account journal and orders before retrying")
+        raise _start_timeout(lane, proc.pid, proc.poll() is None)
 
 
 def supervisor_phase(lane, pid, *, restoring_account=False):

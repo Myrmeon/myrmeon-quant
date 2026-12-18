@@ -232,7 +232,52 @@ fn current_ready(spec: &ComponentSpec, handle: &mut ChildHandle) -> Result<Json>
     }
 }
 
-fn shutdown_ready(config: &SupervisorConfig, boot: &str, stop_path: &Path) -> Result<bool> {
+fn maintenance_handoff_ready(stop: &Json, status: &Json, durable: i64, stop_seq: i64) -> bool {
+    let reason = stop.str_field("reason").ok();
+    let responsibilities = status.get("responsibilities");
+    // This second exit path is only for a normal maintenance stop whose
+    // durable core event still proves the same reason. The reason text alone
+    // is never sufficient; a user emergency STOP therefore remains excluded.
+    let generation = match (
+        stop.int_field("auth_generation"),
+        status.int_field("auth_generation"),
+    ) {
+        (Ok(stop), Ok(live)) if stop > 0 && stop == live => Some(stop),
+        _ => None,
+    };
+    let same_scope = stop.str_field("scope").ok().is_some_and(|scope| {
+        !scope.is_empty() && status.str_field("scope") == Ok(scope)
+    });
+    let same_domain = stop.str_field("risk_domain").ok().is_some_and(|domain| {
+        !domain.is_empty() && status.str_field("risk_domain") == Ok(domain)
+    });
+    stop.str_field("schema") == Ok("myrmeon-stop-revoke/1")
+        && stop.str_field("type") == Ok("STOP")
+        && same_scope
+        && same_domain
+        && reason.is_some_and(|value| value.starts_with("maintenance-upgrade-"))
+        && status.str_field("stop_reason").ok() == reason
+        && generation.is_some()
+        && status.int_field("economic_stop_sequence") == Ok(stop_seq)
+        && responsibilities
+            .and_then(|value| value.bool_field("sending_stopped").ok())
+            == Some(true)
+        && status.bool_field("stopped") == Ok(true)
+        && status.bool_field("gateway_stopped") == Ok(true)
+        && status.str_field("send_control") == Ok("PARENT_STOP")
+        && status.int_field("pending_events") == Ok(0)
+        && durable >= stop_seq
+        && status
+            .get("journal")
+            .and_then(|journal| journal.int_field("produced_prefix").ok())
+            == Some(durable)
+        && status
+            .get("journal")
+            .and_then(|journal| journal.int_field("retained_events").ok())
+            == Some(0)
+}
+
+fn shutdown_ready(config: &SupervisorConfig, boot: &str, stop_path: &Path) -> Result<Option<&'static str>> {
     let stop = jsonutil::load(stop_path)?;
     let command = ControlCommand::new("supervisor", format!("status-{}", jsonutil::now_ns()),
         config.mode, ScopeId::new(&config.scope)?, 0, None, ControlAction::Status)?;
@@ -241,19 +286,25 @@ fn shutdown_ready(config: &SupervisorConfig, boot: &str, stop_path: &Path) -> Re
     let reconciliation = jsonutil::object(&status, "financial_reconciliation")?;
     let stop_seq = stop.int_field("economic_stop_sequence")?;
     let durable = journal.int_field("durable_prefix")?;
-    Ok(stop.str_field("scope") == Ok(&*config.scope)
+    let base = stop.str_field("scope") == Ok(&*config.scope)
         && stop.str_field("mode") == Ok(config.mode.as_str())
         && stop.str_field("writer_state") == Ok("LANE_GATE_CLOSED")
         && stop_seq > 0 && durable >= stop_seq
         && status.bool_field("stopped") == Ok(true)
         && status.bool_field("gateway_stopped") == Ok(true)
-        && status.bool_field("economic_restore_complete") == Ok(true)
+        && journal.int_field("produced_prefix") == Ok(durable)
+        && journal.int_field("retained_events") == Ok(0);
+    if !base { return Ok(None); }
+    if status.bool_field("economic_restore_complete") == Ok(true)
         && status.bool_field("unresolved_settlement") == Ok(false)
         && status.int_field("open_orders") == Ok(0)
-        && journal.int_field("produced_prefix") == Ok(durable)
-        && journal.int_field("retained_events") == Ok(0)
         && reconciliation.int_field("unclaimed_count") == Ok(0)
-        && reconciliation.int_field("terminal_missing_detail_count") == Ok(0))
+        && reconciliation.int_field("terminal_missing_detail_count") == Ok(0)
+    { return Ok(Some("RECONCILED_SHUTDOWN")); }
+    if maintenance_handoff_ready(&stop, &status, durable, stop_seq) {
+        return Ok(Some("MAINTENANCE_HANDOFF_DURABLE_AND_WRITERS_STOPPED"));
+    }
+    Ok(None)
 }
 
 fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Option<&Json>) -> Result<()> {
@@ -387,7 +438,8 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
         });
         if let Some(request_id) = requested.filter(|id| report.str_field("shutdown_command_id") != Ok(id)) {
             report = report.set("shutdown_command_id", Json::str(request_id));
-            if shutdown_ready(config, &boot, &stop_path).unwrap_or(false) {
+            if let Some(kind) = shutdown_ready(config, &boot, &stop_path).unwrap_or(None) {
+                report = report.set("shutdown_reason", Json::str(kind));
                 let mut confirmed = true;
                 for &name in names.iter().rev() {
                     if let Some(child) = managed.get_mut(name) {
@@ -707,4 +759,86 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
     };
     jsonutil::save(&config.report_path, &report)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::maintenance_handoff_ready;
+    use myrmeon_core::json::Json;
+
+    fn ready_pair() -> (Json, Json) {
+        let reason = "maintenance-upgrade-test";
+        let stop = Json::object()
+            .set("schema", Json::str("myrmeon-stop-revoke/1"))
+            .set("type", Json::str("STOP"))
+            .set("scope", Json::str("test-scope"))
+            .set("risk_domain", Json::str("test-domain"))
+            .set("reason", Json::str(reason))
+            .set("auth_generation", Json::int(7));
+        let status = Json::object()
+            .set("scope", Json::str("test-scope"))
+            .set("risk_domain", Json::str("test-domain"))
+            .set("stop_reason", Json::str(reason))
+            .set("auth_generation", Json::int(7))
+            .set("economic_stop_sequence", Json::int(11))
+            .set("responsibilities", Json::object().set("sending_stopped", Json::Bool(true)))
+            .set("stopped", Json::Bool(true))
+            .set("gateway_stopped", Json::Bool(true))
+            .set("send_control", Json::str("PARENT_STOP"))
+            .set("pending_events", Json::int(0))
+            .set("journal", Json::object()
+                .set("produced_prefix", Json::int(12))
+                .set("retained_events", Json::int(0)));
+        (stop, status)
+    }
+
+    #[test]
+    fn maintenance_handoff_requires_durable_stopped_writers_and_matching_core_stop() {
+        let (stop, status) = ready_pair();
+        assert!(maintenance_handoff_ready(&stop, &status, 12, 11));
+
+        let mut emergency = stop.clone();
+        emergency = emergency.set("reason", Json::str("user-emergency"));
+        assert!(!maintenance_handoff_ready(&emergency, &status, 12, 11));
+
+        let stale = stop.clone().set("reason", Json::str("maintenance-upgrade-forged"));
+        assert!(!maintenance_handoff_ready(&stale, &status, 12, 11),
+            "the prefix alone cannot override the durable core stop reason");
+
+        let open_gate = status.clone().set("gateway_stopped", Json::Bool(false));
+        assert!(!maintenance_handoff_ready(&stop, &open_gate, 12, 11));
+        let pending = status.clone().set("pending_events", Json::int(1));
+        assert!(!maintenance_handoff_ready(&stop, &pending, 12, 11));
+        let unpersisted = status.clone().set("journal", Json::object()
+            .set("produced_prefix", Json::int(13)).set("retained_events", Json::int(0)));
+        assert!(!maintenance_handoff_ready(&stop, &unpersisted, 12, 11));
+        assert!(!maintenance_handoff_ready(&stop, &status, 10, 11));
+        let wrong_generation = status.clone().set("auth_generation", Json::int(8));
+        assert!(!maintenance_handoff_ready(&stop, &wrong_generation, 12, 11));
+        for field in ["auth_generation", "economic_stop_sequence", "risk_domain", "scope"] {
+            let missing_stop = stop.clone();
+            let missing_stop = match field {
+                "auth_generation" => missing_stop.set("auth_generation", Json::Null),
+                "risk_domain" => missing_stop.set("risk_domain", Json::Null),
+                "scope" => missing_stop.set("scope", Json::Null),
+                _ => missing_stop,
+            };
+            let missing_status = status.clone();
+            let missing_status = match field {
+                "auth_generation" => missing_status.set("auth_generation", Json::Null),
+                "economic_stop_sequence" => missing_status.set("economic_stop_sequence", Json::Null),
+                "risk_domain" => missing_status.set("risk_domain", Json::Null),
+                "scope" => missing_status.set("scope", Json::Null),
+                _ => missing_status,
+            };
+            assert!(!maintenance_handoff_ready(&missing_stop, &missing_status, 12, 11),
+                "missing {field} must not prove a maintenance handoff");
+        }
+        let wrong_sequence = status.clone().set("economic_stop_sequence", Json::int(10));
+        assert!(!maintenance_handoff_ready(&stop, &wrong_sequence, 12, 11));
+        let wrong_domain = status.clone().set("risk_domain", Json::str("other-domain"));
+        assert!(!maintenance_handoff_ready(&stop, &wrong_domain, 12, 11));
+        let wrong_scope = status.clone().set("scope", Json::str("other-scope"));
+        assert!(!maintenance_handoff_ready(&stop, &wrong_scope, 12, 11));
+    }
 }

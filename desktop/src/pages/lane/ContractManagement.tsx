@@ -128,30 +128,34 @@ export function ContractManagement({ language, submitted, draft }: { language: L
       setError(t("当前状态未知。请刷新原合同核对，勿重复提交。", "Status unknown. Refresh the original contract before taking further action.") + " " + String(e));
     } finally { setBusy(false); }
   }
+  // Personal account activation and personal order receipts belong to Accounts
+  // and Activity respectively. Keep the original receipt store intact for
+  // history lookup and old deep links; only this strategy contract list excludes them.
+  const strategyReceipts=(receipts??[]).filter(r=>!["personal-account","personal-order"].includes(r.strategy));
   return <section className="panel">
     <h3>{t("我的实盘合同", "My Live contracts")}</h3>
     <button disabled={busy} onClick={() => refresh("")}>{t("查看已提交合同", "View submissions")}</button>{" "}
     {submitted && <button disabled={busy} onClick={() => refresh(submitted)}>{t("查看刚提交的合同", "Inspect latest submission")}</button>}
-    {receipts?.length === 0 && <p>{t("暂无个人合同。", "No personal contracts yet.")}</p>}
-    {receipts?.map(r => <div key={r.id}>
-      {receipts.length > 1 && !["personal-account","personal-order"].includes(r.strategy) && <input type="checkbox" checked={group.includes(r.id)}
+    {receipts && strategyReceipts.length === 0 && <p>{t("暂无策略合同。", "No strategy contracts yet.")}</p>}
+    {strategyReceipts.map(r => <div key={r.id}>
+      {strategyReceipts.length > 1 && <input type="checkbox" checked={group.includes(r.id)}
         aria-label={t("核对合同 ", "Check contract ") + r.strategy + " " + r.id}
         disabled={busy || (!group.includes(r.id) && group.length >= 16)}
         onChange={e => {
           setPending(undefined); clearGroupView(); setError("");
           setGroup(e.target.checked ? [...group, r.id] : group.filter(id => id !== r.id));
         }} />}
-      <button disabled={busy} onClick={() => refresh(r.id)}>{r.strategy==="personal-account" ? t("个人交易账户","Personal account") : r.strategy} · {r.id.slice(0,10)} · {new Date(r.submitted*1000).toLocaleString()}</button>{" "}
+      <button disabled={busy} onClick={() => refresh(r.id)}>{r.strategy} · {r.id.slice(0,10)} · {new Date(r.submitted*1000).toLocaleString()}</button>{" "}
       <small>{t("初始回执", "Initial receipt")} {r.receipt}</small>
-      {(r.strategy==="personal-account" || (error && selected===r.id)) && <button disabled={busy} onClick={async()=>{
+      {(error && selected===r.id) && <button disabled={busy} onClick={async()=>{
         setBusy(true); setError(""); setState(undefined); setPending(undefined);
         try {
           const row=await operatorContract({id:r.id,operation:"RESUME_OWNER"});
           if(row.id===r.id)setState(row);
         } catch(e){setError(String(e));} finally{setBusy(false);}
-      }}>{r.strategy==="personal-account" ? t("恢复账户","Restore account") : t("重新连接并恢复原服务","Reconnect and restore service")}</button>}
+      }}>{t("重新连接并恢复原服务","Reconnect and restore service")}</button>}
     </div>)}
-    {receipts && receipts.length > 1 && <p>
+    {strategyReceipts.length > 1 && <p>
       <button disabled={busy || group.length < 2} onClick={() => inspectGroup(false)}>
         {t("核对所选退场状态", "Check selected exits")} ({group.length})
       </button>{" "}
@@ -201,7 +205,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
     {selected && <button disabled={busy} onClick={() => refresh(selected)}>{t("刷新合同状态", "Refresh contract")}</button>}
     {busy && <p role="status">{t("正在核对…", "Checking…")}</p>}
     {error && <p role="alert">{error}</p>}
-    {state?.account_activation ? <p role="status">{state.account} · {t("账户发送权限","Account send control")} {state.account_activation} · {t("启用账户未提交订单","Activation submitted no order")}</p> : state && <>
+    {state && <>
       <h4>{state.account} · {state.strategy} · {state.venue} {state.outcome}</h4>
       <details><summary>{t("提供给 Agent 的操作引用","Action references to share with an Agent")}</summary>
         <p>{t("只复制需要的引用。分享引用不会授权执行。","Share only the needed references. No execution authority is granted.")}</p>

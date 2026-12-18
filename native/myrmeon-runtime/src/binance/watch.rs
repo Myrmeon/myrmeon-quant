@@ -179,6 +179,126 @@ fn observe(
     Ok(snap)
 }
 
+/// Build the strict recovery account witness for a closed, synthetic
+/// LIVE_CONTROLLED lane. The loopback fixture is provisioned from a known
+/// opening balance and has no external deposits, withdrawals, funding or other
+/// settlement history. A real LIVE account cannot prove that history through
+/// these read-only endpoints and deliberately gets no witness.
+pub(super) fn controlled_recovery_account_witness(
+    client: &Client,
+    config: &ServiceConfig,
+    core: &myrmeon_core::core::EconomicCore,
+    clock: &myrmeon_core::time::AuthorityClockHandle,
+    latest_evidence_ns: i64,
+) -> Result<Option<Json>> {
+    if config.mode != myrmeon_core::ids::Mode::LiveControlled || client.scope.live {
+        return Ok(None);
+    }
+    let mut assets = crate::account_watch::account_assets(config);
+    // Recovery requires a row for every settlement asset and every accounted
+    // asset, including zero balances. Spot's full account response must be
+    // asked for those assets (a third-asset fee, for example, may otherwise be
+    // filtered out). USD-M returns its single-asset wallet rows only; missing
+    // cross assets are filled as observed zero below for the closed fixture.
+    let mut required_assets = BTreeSet::new();
+    required_assets.extend(core.config().descriptor.settlement_assets.iter().cloned());
+    required_assets.extend(core.ledger().accounted_assets());
+    if client.scope.product == Product::Spot {
+        assets.extend(required_assets.iter().map(|asset| asset.as_str().to_owned()));
+    }
+    let snap = observe(&client.scope, &assets, &config.instrument, |path| {
+        client.read_query(get(path))
+    })?;
+    for asset in snap.balances.keys() {
+        required_assets.insert(AssetId::new(asset)?);
+    }
+    let mut balances = Vec::with_capacity(required_assets.len());
+    for asset in &required_assets {
+        let total = snap.balances.get(asset.as_str()).copied().unwrap_or(Cash::ZERO);
+        let locked = snap.locked.get(asset.as_str()).copied().unwrap_or(Cash::ZERO);
+        let free = total.checked_sub(locked)?;
+        balances.push(Json::object()
+            .set("asset", Json::str(asset.as_str()))
+            .set("free", Json::str(free.to_canonical()))
+            .set("locked", Json::str(locked.to_canonical())));
+    }
+    let mut positions = Vec::new();
+    if client.scope.product == Product::Perpetual {
+        let sides: Vec<PositionSide> = if config.perp_hedge_mode {
+            vec![PositionSide::Long, PositionSide::Short]
+        } else {
+            vec![PositionSide::Both]
+        };
+        let mut required: BTreeSet<InstrumentId> = BTreeSet::new();
+        required.insert(InstrumentId::new(&config.instrument)?);
+        for symbol in config.spot_instruments.keys() {
+            required.insert(InstrumentId::new(symbol)?);
+        }
+        required.extend(core.personal_markets().keys().cloned());
+        for (symbol, side) in snap.positions.keys() {
+            if !required.contains(&InstrumentId::new(symbol)?)
+                || !sides.contains(&PositionSide::parse(side)?)
+            {
+                return Ok(None);
+            }
+        }
+        // `snapshot.margin` is the exchange's aggregate position + open-order
+        // initial margin. It can only be attributed to a position when there
+        // are no open orders and at most one non-zero position. Splitting it
+        // across multiple positions would invent per-position evidence; a real
+        // USD-M account also prices this aggregate at mark rather than showing
+        // the Core's booked entry-basis margin, so it fails closed.
+        if !snap.orders.is_empty() {
+            return Ok(None);
+        }
+        let open = snap.positions.values().filter(|qty| !qty.is_zero()).count();
+        let total_margin = snap.margin.unwrap_or(Cash::ZERO);
+        if open == 0 && !total_margin.is_zero() {
+            return Ok(None);
+        }
+        for instrument in &required {
+            for side in &sides {
+                let key = (instrument.as_str().to_owned(), side.as_str().to_owned());
+                let qty = snap.positions.get(&key).copied().unwrap_or(Cash::ZERO);
+                let margin = if qty.is_zero() {
+                    Cash::ZERO
+                } else {
+                    if open != 1 || !total_margin.is_positive() {
+                        return Ok(None);
+                    }
+                    total_margin
+                };
+                positions.push(Json::object()
+                    .set("instrument", Json::str(instrument.as_str()))
+                    .set("position_side", Json::str(side.as_str()))
+                    .set("qty", Json::str(qty.to_canonical()))
+                    .set("margin", Json::str(margin.to_canonical())));
+            }
+        }
+    }
+    let cutoff_ns = clock.utc_now_ns();
+    if cutoff_ns < latest_evidence_ns {
+        return Ok(None);
+    }
+    // The controlled peer is a fresh closed account with no settlement events.
+    // If replayed history already knows a settlement, recovery's own complete
+    // witness check still rejects this empty list and stays blocked.
+    Ok(Some(Json::object()
+        .set("schema", Json::str("myrmeon-account-witness/1"))
+        .set("risk_domain", Json::str(config.risk_domain.as_str()))
+        .set("account", Json::str(config.account.as_str()))
+        .set("venue", Json::str(config.venue_name.as_str()))
+        .set("product", Json::str(config.product.as_str()))
+        .set("cutoff_ns", Json::int(cutoff_ns))
+        .set("coverage", Json::object()
+            .set("from_ns", Json::int(0))
+            .set("through_ns", Json::int(cutoff_ns))
+            .set("complete", Json::Bool(true)))
+        .set("balances", Json::array(balances))
+        .set("positions", Json::array(positions))
+        .set("settlements", Json::array(Vec::new()))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

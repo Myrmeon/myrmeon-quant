@@ -536,6 +536,7 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
         scheduler: crate::reconciliation::Scheduler::new().unwrap(),
         addr: clob_addr.to_string(),
         capability: "loopback".into(),
+        stream: Mutex::new(None),
         client: Arc::new(Client {
             rolling_claims: Default::default(),
             live: false,
@@ -570,10 +571,15 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
             active: AtomicUsize::new(0),
             capacity: 4,
             poll: Duration::from_millis(15),
+            hints: None,
+            rate_until: Mutex::new(None),
         }),
     };
     let mut write = |op: &mut dyn FnMut() -> io::Result<usize>| op();
     let request = protocol::approved_venue_order(&approval, &attempt.hex());
+    // Durable state before any POST acknowledgement or venue report reaches
+    // the Core: this is the Journal the recovery sees after such a crash.
+    let pre_report_core = core.clone();
     let transport = new_transport();
     transport.send_order(&request, &mut write).unwrap();
     let original = transport.client.clone();
@@ -607,6 +613,72 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
             );
             assert!(observed.recv_timeout(Duration::from_millis(120)).is_err());
             state.lock().unwrap().finalized = true;
+            if !foreign {
+                // The report channel has not delivered the fill/terminal yet:
+                // simulate recovery from the durable Accepted observation only.
+                let report = transport.client.recovery_evidence_report(&pre_report_core).unwrap();
+                assert!(report.order_coverage_complete);
+                assert!(report.issues.is_empty());
+                assert_eq!(report.orders.len(), 1);
+                assert_eq!(
+                    report.orders[0].state,
+                    crate::recovery::RecoveryOrderState::Terminal
+                );
+                assert!(report.orders[0].is_resolved());
+                let evidence = &report.evidence;
+                assert_eq!(evidence.trades.len(), 1);
+                assert_eq!(
+                    evidence.trades[0].native_trade_id,
+                    format!("137:{tx:#x}:5")
+                );
+                assert_eq!(
+                    evidence.trades[0].client_order_id,
+                    approval.client_order_id.as_str()
+                );
+                assert_eq!(evidence.trades[0].qty, Qty::parse("4").unwrap());
+                assert_eq!(evidence.terminals.len(), 1);
+                assert_eq!(
+                    evidence.terminals[0].report.kind,
+                    if fok { K::FilledCumulative } else { K::Canceled }
+                );
+                assert_eq!(
+                    evidence.terminals[0].cumulative_qty,
+                    evidence.trades[0].qty
+                );
+                assert!(evidence.account.is_none());
+
+                // Recovery installs the independent fills, then accepts the
+                // formal CLOB terminal through its existing cumulative/identity
+                // checks. In particular FilledCumulative completes a budget FOK.
+                let mut recovered = pre_report_core.clone();
+                let now = jsonutil::now_ns();
+                let logical = LogicalTime::new(timeline.clone(), now);
+                let mono = MonoTime::new("recovery-evidence-test", 1);
+                let outcome = crate::recovery::reconcile_observed_trades(
+                    &mut recovered,
+                    &evidence.trades,
+                    &timeline,
+                    "recovery-evidence-test",
+                    now,
+                    1,
+                )
+                .unwrap();
+                assert_eq!(outcome.installed_fills.len(), 1);
+                crate::recovery::RecoveryKernel::reconcile_terminal(
+                    &mut recovered,
+                    &evidence.terminals[0],
+                    &logical,
+                    &mono,
+                )
+                .unwrap();
+                let terminal = recovered.order(&approval.logical_order_id).unwrap();
+                assert_eq!(
+                    terminal.state,
+                    if fok { OrderState::Filled } else { OrderState::Canceled }
+                );
+                assert_eq!(terminal.filled_qty, Cash::parse("4").unwrap());
+                assert!(!terminal.is_open());
+            }
             let fill = receive(&observed);
             assert_eq!(
                 (fill.kind, fill.qty, fill.gross_quote),
@@ -687,6 +759,34 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
     // The restarted observer gets the order hash from the durable binding, with no
     // acknowledgement or fills installed in the economic journal.
     let transport = new_transport();
+    {
+        // A finalized partial fill with a LIVE CLOB order is an explicit OPEN
+        // observation, not an unknown open order.
+        let mut state = state.lock().unwrap();
+        state.matched = true;
+        state.finalized = true;
+    }
+    let open_report = transport.client.recovery_evidence_report(&core).unwrap();
+    assert!(open_report.order_coverage_complete);
+    assert!(open_report.issues.is_empty());
+    assert_eq!(open_report.orders.len(), 1);
+    assert_eq!(
+        open_report.orders[0].state,
+        crate::recovery::RecoveryOrderState::Open
+    );
+    assert_eq!(
+        open_report.orders[0].client_order_id,
+        approval.client_order_id.as_str()
+    );
+    assert_eq!(open_report.orders[0].native_trade_ids, vec![format!("137:{tx:#x}:5")]);
+    assert_eq!(open_report.evidence.trades.len(), 1);
+    assert!(open_report.evidence.terminals.is_empty());
+    assert!(open_report.evidence.account.is_none());
+    {
+        let mut state = state.lock().unwrap();
+        state.matched = false;
+        state.finalized = false;
+    }
     assert!(transport.send_order(&request, &mut write).is_err());
     transport.resume_observations(&core).unwrap();
     let ack = receive(&observed);
@@ -788,6 +888,88 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
     rpc_thread.join().unwrap();
     std::fs::remove_file(original.identity_path(metadata)).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn open_cumulative_checks_local_and_recovered_fills_without_false_positives() {
+    let trade = |id: &str, qty: &str| (id.to_string(), Cash::parse(qty).unwrap());
+    // Lost local fills are still rescued by the finalized venue fills.
+    verify_open_cumulative(
+        Qty::parse("4").unwrap(),
+        Cash::ZERO,
+        &[],
+        &[trade("venue-fill", "4")],
+    )
+    .unwrap();
+    // The same native fill known locally and recovered from the venue is counted once.
+    verify_open_cumulative(
+        Qty::parse("4").unwrap(),
+        Cash::parse("4").unwrap(),
+        &[trade("shared-fill", "4")],
+        &[trade("shared-fill", "4")],
+    )
+    .unwrap();
+    // CLOB LIVE cumulative 2 contradicts local filled 4 / local fill 4.
+    assert!(verify_open_cumulative(
+        Qty::parse("2").unwrap(),
+        Cash::parse("4").unwrap(),
+        &[trade("local-fill", "4")],
+        &[trade("venue-fill", "2")],
+    )
+    .is_err());
+    // A local-only fill is not independent proof when the venue query omits it.
+    assert!(verify_open_cumulative(
+        Qty::parse("4").unwrap(),
+        Cash::parse("4").unwrap(),
+        &[trade("local-only", "4")],
+        &[],
+    )
+    .is_err());
+    // The native-id union must equal the venue cumulative quantity.
+    assert!(verify_open_cumulative(
+        Qty::parse("3").unwrap(),
+        Cash::parse("2").unwrap(),
+        &[trade("shared", "2")],
+        &[trade("shared", "2"), trade("venue-extra", "2")],
+    )
+    .is_err());
+    // Local total missing its fill detail cannot be treated as proven OPEN.
+    assert!(verify_open_cumulative(
+        Qty::parse("4").unwrap(),
+        Cash::parse("4").unwrap(),
+        &[],
+        &[trade("venue-fill", "4")],
+    )
+    .is_err());
+}
+
+#[test]
+fn recovery_failure_classification_distinguishes_conflict_from_unknown() {
+    use crate::recovery::RecoveryOrderState;
+    assert_eq!(
+        recovery_failure_state(&invalid("CLOB cumulative disagrees with finalized fills")),
+        RecoveryOrderState::Conflict
+    );
+    assert_eq!(
+        recovery_failure_state(&invalid("conflicting finalized fill")),
+        RecoveryOrderState::Conflict
+    );
+    assert_eq!(
+        recovery_failure_state(&invalid("no finalized signed order for recovered liability")),
+        RecoveryOrderState::Unknown
+    );
+    assert_eq!(
+        recovery_failure_state(&invalid("OPEN CLOB cumulative disagrees with local and recovered fills")),
+        RecoveryOrderState::Conflict
+    );
+    assert_eq!(
+        recovery_failure_state(&invalid("local fill absent from recovered CLOB trades")),
+        RecoveryOrderState::Conflict
+    );
+    assert_eq!(
+        recovery_failure_state(&invalid("recovery fill transaction is not finalized")),
+        RecoveryOrderState::Unknown
+    );
 }
 
 #[test]

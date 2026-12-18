@@ -3,7 +3,9 @@
 use super::{
     clob::Clob,
     invalid, market_outcomes, receipt,
+    private_stream::{H1Config, Observation, UserStream},
     signing::{eoa_address, signed_order_for_intent, wire_amounts, OrderKind, OrderTarget, OrderTerms},
+    wake::{OrderBinding, QueryEvidence, QueryOutcome, HintHub},
     wallet::{Kind, Polygon, Wallet},
     OutcomeAsset,
 };
@@ -15,16 +17,19 @@ use crate::{
     native_http::Pending,
     protocol,
     service::ServiceConfig,
+    venue::VenueTerminalWitness,
 };
 use alloy_primitives::{Address, B256};
 use myrmeon_core::{
-    error::Result,
+    core::EconomicCore,
+    error::{EconError, Result},
     event::{BuyBudget, VenueReport, VenueReportKind as K},
     fixed::{Bps, Cash, Price, Qty, SCALE},
     ids::{AccountId, AssetId, Digest, InstrumentId, Mode, Product, Side, VenueId},
     json::Json,
     native_order::NativeOrder,
     oms::OrderState,
+    simulation::VenueTrade,
     time::{LogicalTime, TimelineId},
 };
 use k256::ecdsa::SigningKey;
@@ -37,13 +42,16 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
 use std::{sync::mpsc, thread};
 
 const OWNER: &str = "00000000-0000-0000-0000-000000000000";
+/// Bounded default wait when a 429 response carries no usable Retry-After.
+const RATE_LIMIT_DEFAULT: Duration = Duration::from_millis(500);
+const RATE_LIMIT_MAX: Duration = Duration::from_secs(60);
 type Sink = Arc<dyn Fn(VenueAdapterEvent) -> bool + Send + Sync>;
 fn now_ms() -> Result<u64> {
     u64::try_from(jsonutil::now_ns() / 1_000_000)
@@ -91,6 +99,11 @@ struct Client {
     active: AtomicUsize,
     capacity: usize,
     poll: Duration,
+    /// Present only when `venue.h1` is explicitly enabled. Off by default.
+    hints: Option<Arc<HintHub>>,
+    /// Account-scoped 429/Retry-After gate shared by all REST readers on this
+    /// client. Hint wakeups never bypass it.
+    rate_until: std::sync::Mutex<Option<Instant>>,
 }
 struct Permit(Arc<Client>);
 impl Drop for Permit {
@@ -99,6 +112,20 @@ impl Drop for Permit {
 
 pub(crate) struct Transport {
     scheduler: crate::reconciliation::Scheduler,
+    client: Arc<Client>,
+    addr: String,
+    capability: String,
+    /// H1 user-stream task and bounded dispatcher. `None` when H1 is off and
+    /// for read-only recovery preparations.
+    stream: std::sync::Mutex<Option<UserStream>>,
+}
+
+/// A validated read-only client before it is attached to the Service's report sink.
+///
+/// Recovery must observe the venue before the live scheduler starts, while the
+/// credential lease may only be held once.  `prepare` builds that client and
+/// `with_sink` moves the same lease/client into the live Transport afterwards.
+pub(crate) struct PreparedPolymarket {
     client: Arc<Client>,
     addr: String,
     capability: String,
@@ -116,6 +143,15 @@ struct RecoveryScan {
     last_page: bool,
     found: Option<(B256, B256)>,
 }
+/// One finalized-witness view shared by every own-order check in a single
+/// observation. Transaction receipts are fetched at most once per tx, so a
+/// receipt shared by several orders is not re-read for each order.
+#[derive(Default)]
+struct WitnessCache {
+    chain: Option<Json>,
+    finalized: Option<Json>,
+    by_tx: BTreeMap<B256, Option<Json>>,
+}
 
 struct Tracked {
     client_id: String,
@@ -127,6 +163,98 @@ struct Tracked {
     requested: Qty,
     maker_units: u128,
     terms: OrderTerms,
+}
+
+struct RecoveredOrderEvidence {
+    trades: Vec<VenueTrade>,
+    terminal: Option<VenueTerminalWitness>,
+    open: bool,
+    venue_order_id: String,
+}
+
+struct RecoveryOrderBundle {
+    observation: crate::recovery::RecoveryOrderObservation,
+    trades: Vec<VenueTrade>,
+    terminal: Option<VenueTerminalWitness>,
+}
+
+/// Check an OPEN CLOB order's cumulative matched quantity against both the
+/// durable local fills and the finalized fills recovered from the venue.
+/// Local fills are not independent proof when the CLOB query omits them, and
+/// the union (deduplicated by native trade id) must not exceed or fall short of
+/// the venue's cumulative quantity. A missing local fill may be supplied by the
+/// venue; a missing venue fill may not be supplied by local data alone.
+fn verify_open_cumulative(
+    q: Qty,
+    local_filled_qty: Cash,
+    local_fills: &[(String, Cash)],
+    venue_trades: &[(String, Cash)],
+) -> Result<()> {
+    let mut local = BTreeMap::<String, Cash>::new();
+    let mut local_total = Cash::ZERO;
+    for (id, qty) in local_fills {
+        if local.insert(id.clone(), *qty).is_some() {
+            return Err(invalid("duplicate local fill while checking OPEN cumulative"));
+        }
+        local_total = local_total.checked_add(*qty)?;
+    }
+    if local_total != local_filled_qty {
+        return Err(invalid("local filled quantity disagrees with local fill details"));
+    }
+    let mut venue = BTreeMap::<String, Cash>::new();
+    for (id, qty) in venue_trades {
+        if venue.insert(id.clone(), *qty).is_some() {
+            return Err(invalid("duplicate recovered CLOB trade while checking OPEN cumulative"));
+        }
+    }
+    for (id, local_qty) in &local {
+        match venue.get(id) {
+            Some(venue_qty) if venue_qty == local_qty => {}
+            Some(_) => return Err(invalid("recovered CLOB fill disagrees with local fill quantity")),
+            None => return Err(invalid("local fill absent from recovered CLOB trades")),
+        }
+    }
+    // Every local fill was matched above, so the native trade-id union is the
+    // venue map plus any venue-only fills (none are dropped).
+    let union = venue.values().try_fold(Cash::ZERO, |sum, qty| sum.checked_add(*qty))?;
+    if union != Cash::from(q) {
+        return Err(invalid("OPEN CLOB cumulative disagrees with local and recovered fills"));
+    }
+    Ok(())
+}
+
+/// Distinguish a positive contradiction from missing/unfinalized evidence.
+/// Everything not positively classified as a contradiction stays UNKNOWN and
+/// blocks the liability verdict.
+fn recovery_failure_state(error: &EconError) -> crate::recovery::RecoveryOrderState {
+    let text = error.to_string();
+    let contradiction = [
+        "durable CLOB identity disagrees with the economic journal",
+        "conflicting recovered venue trades",
+        "conflicting finalized fill",
+        "conflicting signed orders for recovered liability",
+        "signed economic intent disagrees with finalized order",
+        "CLOB returned another order or market",
+        "CLOB resting quantity or expiration disagrees with approval",
+        "CLOB cumulative outside approved order quantity",
+        "CLOB cumulative disagrees with finalized fills",
+        "matched CLOB order has no finalized fill",
+        "finalized recovery report is not a fill",
+        "duplicate recovered terminal witness",
+        "duplicate local fill while checking OPEN cumulative",
+        "duplicate recovered CLOB trade while checking OPEN cumulative",
+        "local filled quantity disagrees with local fill details",
+        "recovered CLOB fill disagrees with local fill quantity",
+        "local fill absent from recovered CLOB trades",
+        "OPEN CLOB cumulative disagrees with local and recovered fills",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    if contradiction {
+        crate::recovery::RecoveryOrderState::Conflict
+    } else {
+        crate::recovery::RecoveryOrderState::Unknown
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -411,7 +539,7 @@ impl Transport {
             identity_root, self.client.wallet, self.client.key.clone())
     }
 
-    pub(crate) fn new(service: &ServiceConfig, cfg: &Json, sink: Sink) -> Result<Arc<Self>> {
+    pub(crate) fn prepare(service: &ServiceConfig, cfg: &Json) -> Result<PreparedPolymarket> {
         if service.product != Product::PredictionClaim
             || !service.mode.uses_native_venue()
             || service.quote != "pUSD"
@@ -485,10 +613,14 @@ impl Transport {
         let reference = Reference::parse(cfg)?;
         let mut credential = reference.as_ref().map(|r| r.load(service)).transpose()?;
         let (key, wallet, clob, addr) = if live {
+            // Validate endpoint isolation before extracting any LIVE key material.
+            let _ = H1Config::parse(cfg, true, Some(&service.status_file))?;
             let credential = credential.as_mut().ok_or_else(||invalid("LIVE Polymarket credential required"))?;
             let key = super::clob::live_key(credential.secret("private_key")?)?;
             let wallet = credential.wallet.ok_or_else(|| invalid("LIVE wallet binding required"))?;
-            let clob = Clob::official(format!("{:#x}", wallet.signer), credential.secret("api_key")?.to_owned(), super::clob::live_secret(credential.secret("api_secret")?)?,
+            let api_secret = credential.secret("api_secret")?.to_owned();
+            let clob = Clob::official(format!("{:#x}", wallet.signer), credential.secret("api_key")?.to_owned(),
+                super::clob::live_secret(&api_secret)?, api_secret,
                 credential.secret("passphrase")?.to_owned(), timeout).map_err(|_|invalid("CLOB TLS configuration"))?;
             credential.clear_material();
             (key, wallet, clob, "clob.polymarket.com".to_owned())
@@ -544,8 +676,19 @@ impl Transport {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| invalid("writer randomness"))?;
         let capability = format!("polymarket-local-{}", myrmeon_core::sha256::hex(&nonce));
-        Ok(Arc::new(Self {
-            scheduler: crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))?,
+        // Construct H1 only after the account/credential binding has been
+        // verified. Absent or disabled config leaves `hints == None` and the
+        // pure REST path byte-for-byte unchanged (no socket, no thread).
+        let h1 = H1Config::parse(cfg, live, Some(&service.status_file))?;
+        let hints = h1.map(|config| {
+            let hub = HintHub::new(config);
+            // H07: unattributed account activity or a stream coverage gap may
+            // request one earlier bounded account observation. The hub holds
+            // no order/account authority; the observer still rate-limits reads.
+            hub.bind_account(&service.account);
+            hub
+        });
+        Ok(PreparedPolymarket {
             client: Arc::new(Client {
                 live,
             credential,
@@ -563,21 +706,64 @@ impl Transport {
             claim_fees,
             fee_bps: service.fee_bps,
             order_identities: service.status_file.with_extension("polymarket-orders"),
-                sink,
+                // Replaced by `with_sink` before this read-only client can be used
+                // as a live transport. Recovery never emits adapter events.
+                sink: Arc::new(|_| true),
                 stopping: AtomicBool::new(false),
                 active: AtomicUsize::new(0),
                 capacity: crate::reconciliation::capacity(),
                 poll,
+                hints,
+                rate_until: std::sync::Mutex::new(None),
             }),
             addr,
             capability,
-        }))
+        })
+    }
+
+    pub(crate) fn new(service: &ServiceConfig, cfg: &Json, sink: Sink) -> Result<Arc<Self>> {
+        let transport = Self::prepare(service, cfg)?.with_sink(sink)?;
+        transport.start_h1()?;
+        Ok(transport)
+    }
+
+    /// Start the single authenticated user stream for this lane when H1 is
+    /// enabled. The stream only observes; its sink is the per-order wake hub.
+    fn start_h1(self: &Arc<Self>) -> Result<()> {
+        let Some(hub) = self.client.hints.clone() else { return Ok(()) };
+        let auth = self.client.clob.user_subscription(self.client.live)
+            .map_err(|_| invalid("invalid Polymarket user stream credentials"))?;
+        let from_stream = hub.clone();
+        let observations: Arc<dyn Fn(Observation) + Send + Sync> =
+            Arc::new(move |observation| from_stream.on_observation(observation));
+        let weak = Arc::downgrade(&hub);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(hub) = weak.upgrade() {
+                hub.write_status(false);
+            }
+        });
+        let stream = UserStream::spawn(
+            hub.cfg().clone(),
+            auth,
+            hub.stream_metrics(),
+            observations,
+            notify,
+        )
+        .map_err(|_| invalid("Polymarket user stream could not start"))?;
+        *self.stream.lock().map_err(|_| invalid("Polymarket user stream lock"))? = Some(stream);
+        hub.write_status(true);
+        Ok(())
     }
 
     pub(crate) fn watch(self:&Arc<Self>)->crate::account_watch::Read {
         let owner=Arc::downgrade(&self.client);
-        Box::new(move|retired|{
-            use crate::account_watch::{Snapshot,unavailable};
+        // The read closure is Send, called by one account observer. Keep
+        // recently visible identities across cuts, never across accounts.
+        type Pending = BTreeMap<(String, String), (crate::account_watch::WalletTerms, Cash)>;
+        let observed = std::cell::RefCell::new((Pending::new(), 0usize));
+        Box::new(move|input|{
+            use crate::account_watch::{BalanceCut, FillCoverage, Snapshot, WatchInput, unavailable};
+            let WatchInput { retired, fills, managed_pm } = input;
             let client=owner.upgrade().ok_or_else(unavailable)?;
             // Snapshot the registered asset set under its local lock, then release
             // it before remote reads. Incomplete coverage cannot refresh trust.
@@ -592,6 +778,7 @@ impl Transport {
             let block=polygon.request("eth_getBlockByNumber",vec![Json::str("finalized"),Json::Bool(false)])?;
             let number=block.str_field("number")?;
             if !number.starts_with("0x") || block.str_field("hash")?.len()!=66 {return Err(unavailable());}
+            let balance_height = receipt::number(&block, "number").map_err(|_| unavailable())?;
             let mut snapshot=Snapshot::default();
             let mut balance=|name:&str,asset:Option<&OutcomeAsset>|->Result<()>{
                 let (kind,token)=if let Some(claim)=asset{(claim.route()?.allowance_asset,Some(&claim.asset_id))}else{("COLLATERAL",None)};
@@ -609,17 +796,154 @@ impl Transport {
                 for (symbol,(claim,_)) in batch {balance(symbol.as_str(),Some(claim))?;}
             }
             snapshot.retired=retired;
-            let page=client.clob_get("/data/orders")?;
-            if !matches!(page.str_field("next_cursor")?,"LTE="|""){return Err(unavailable());}
-            for row in array(&page,"data")?{
+            snapshot.pm_claim_assets = claims.iter().map(|(id,(claim,_))|(id.as_str().to_owned(), claim.asset_id.clone())).collect();
+            // A06: attest the venue's *external maker* fee rule + version that
+            // bounds resting external BUY holds. This is the Polymarket builder
+            // maker maximum (50 bps at this rule version), not the taker fee
+            // cap of our own orders (`client.fee_bps` / claim `fee_upper_bps`
+            // can be 2500 bps and must never inflate an external maker hold).
+            let fee_upper = Bps::new(crate::account_watch::VENUE_EXTERNAL_MAKER_FEE_BPS)
+                .map_err(|_| unavailable())?;
+            let fee_version = format!(
+                "polymarket-builder-maker-max/1;bps={}",
+                fee_upper.0
+            );
+            snapshot.pm_set_fee_policy(fee_upper, &fee_version).map_err(|_| unavailable())?;
+            // Wallet-wide read: includes orders created by other sessions on this
+            // account. The paginator returns rows only after the terminal cursor.
+            // The account rate gate is checked before every page, so a 429 on a
+            // later page cannot return the earlier pages as a complete set.
+            let rows = client
+                .clob
+                .open_orders_gated(
+                    now_ms()? / 1000,
+                    || client.rate_gate_remaining().is_none(),
+                    |retry_after| client.defer_clob_reads(retry_after),
+                )
+                .map_err(|_| unavailable())?;
+            for row in rows {
                 let asset=row.str_field("asset_id")?;
                 if let Some((symbol,_))=claims.iter().find(|(_, (claim,_))|claim.asset_id==asset){
-                    snapshot.order(symbol.as_str(),row.str_field("id")?)?;
+                    snapshot.pm_open_order(symbol.as_str(),row.str_field("id")?, &row)?;
+                } else {
+                    // An unregistered market must not make its external order
+                    // disappear from this account observation. Keep its raw
+                    // token identity under a reserved namespace; the resource
+                    // projection decides whether it consumes shared pUSD or a
+                    // token-scoped holding.
+                    let key = crate::account_watch::pm_external_instrument(&asset)?;
+                    if claims.contains_key(&InstrumentId::new(key.clone())?) {
+                        return Err(unavailable());
+                    }
+                    snapshot.pm_open_order(&key, row.str_field("id")?, &row)?;
                 }
             }
             let check=polygon.request("eth_getBlockByNumber",vec![Json::str(number),Json::Bool(false)])?;
             if check.str_field("hash")?!=block.str_field("hash")?{return Err(unavailable());}
             if client.claims.len()+client.rolling_claims.read().map_err(|_|unavailable())?.len()!=claims.len(){return Err(unavailable());}
+            // R1.3a: bind this cut to the canonical finalized block identity
+            // that every balance above was read at, then prove each booked own
+            // fill from its finalized receipt at or below that same height.
+            let mut fill_coverage = BTreeMap::<String, FillCoverage>::new();
+            let mut witness_cache = WitnessCache::default();
+            for fill in &fills {
+                // One unavailable receipt leaves only that fill unproven for
+                // this cut; it must not discard unrelated fills/assets.
+                // Absence from `pm_fill_coverage` is never credited.
+                let Some(proof) = client
+                    .fill_coverage(fill, &claims, balance_height, &mut witness_cache)
+                    .unwrap_or(None)
+                else {
+                    continue;
+                };
+                if fill_coverage.insert(proof.native_trade_id.clone(), proof).is_some() {
+                    return Err(unavailable());
+                }
+            }
+            snapshot.pm_fill_coverage = fill_coverage;
+            snapshot.pm_cut = Some(BalanceCut {
+                wallet: format!("{:#x}", client.wallet.funder).to_ascii_lowercase(),
+                chain_id: super::route::CHAIN,
+                block_number: balance_height,
+                block_hash: block.str_field("hash")?.to_ascii_lowercase(),
+                claims: claims.iter().map(|(id,(claim,_))|(id.as_str().to_owned(), claim.asset_id.clone())).collect(),
+            });
+            if client.claims.len()+client.rolling_claims.read().map_err(|_|unavailable())?.len()!=claims.len(){return Err(unavailable());}
+            let cut = snapshot.pm_cut.as_ref().ok_or_else(unavailable)?;
+            let mut state = observed.borrow_mut();
+            let (tracked, cursor) = &mut *state;
+            for (key, terms) in &snapshot.pm_terms {
+                // A second client may use this same wallet *and* API key. Even
+                // a valid detail + transaction receipt is not an OMS binding.
+                // Keep every row in the snapshot; only select own-detail reads
+                // by Core's cut-start identity or an unresolved prior binding.
+                if !managed_pm.contains(key) && !tracked.contains_key(key) {
+                    continue;
+                }
+                let Some(Some(filled)) = snapshot.pm_filled.get(key) else { continue };
+                let (old, high) = tracked.entry(key.clone()).or_insert((terms.clone(), *filled));
+                if old != terms || *filled < *high {
+                    snapshot.pm_pending.insert(key.clone(), old.clone());
+                } else {
+                    *high = *filled;
+                }
+            }
+            // Each tracked row had a Core identity. Loss of a wallet row or
+            // subsequent removal from active orders does not resolve it.
+            // Rotate at most one missing-row identity per observer read.
+            let missing = tracked.keys()
+                .filter(|key| !snapshot.orders.contains(*key))
+                .cloned().collect::<Vec<_>>();
+            let retry = (!missing.is_empty()).then(|| &missing[*cursor % missing.len()]);
+            *cursor = cursor.wrapping_add(1);
+            let mut resolved = None;
+            for (key, (terms, high)) in tracked.iter_mut() {
+                let absent = !snapshot.orders.contains(key);
+                if absent {
+                    snapshot.pm_pending.insert(key.clone(), terms.clone());
+                    if retry != Some(key) { continue; }
+                } else if snapshot.pm_pending.contains_key(key)
+                    || snapshot.pm_terms.get(key) != Some(terms)
+                {
+                    snapshot.pm_pending.insert(key.clone(), terms.clone());
+                    continue;
+                }
+                let Some((claim, _)) = claims.values()
+                    .find(|(claim, _)| claim.instrument.as_str() == key.0) else { continue };
+                let order_hash = key.1.parse::<B256>().ok().filter(|hash| *hash != B256::ZERO);
+                let verified = match order_hash {
+                    Some(order_hash) => {
+                        client.own_order_verified(claim, order_hash, terms, cut, absent,
+                            &mut witness_cache).unwrap_or(None)
+                    }
+                    None => None,
+                };
+                if absent {
+                    if verified.is_some_and(|qty| qty >= *high) {
+                        // A terminal witness alone retires this read-only tracker.
+                        // Core and the Gateway still own release and accounting.
+                        resolved = Some(key.clone());
+                        snapshot.pm_pending.remove(key);
+                    } else if managed_pm.contains(key) && verified.is_none() {
+                        // An independently verified LIVE row covers this cut
+                        // only. Keep its high-water mark for subsequent reads.
+                        if let Some(hash) = order_hash {
+                            if let Ok(Some(live)) = client.own_order_verified(
+                                claim, hash, terms, cut, false, &mut witness_cache,
+                            ) {
+                                if live >= *high {
+                                    *high = live;
+                                    snapshot.pm_pending.remove(key);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    snapshot.pm_own_verified.insert(key.clone(), verified);
+                }
+            }
+            if let Some(key) = resolved { tracked.remove(&key); }
+            snapshot.pm_orders_observed = true;
             Ok(snapshot)
         })
     }
@@ -720,61 +1044,431 @@ impl Transport {
         self.client.credential.as_ref().is_none_or(|key| key.can_write)
     }
 
-    pub(crate) fn resume_observations(&self, core: &myrmeon_core::core::EconomicCore) -> Result<()> {
-        for (_, entry) in core
-            .orders()
-            .filter(|(_, o)| o.is_open() || !o.terminal_fills_complete())
-        {
-            let extra;
-            let (claim,tick)=match self.client.claims.get(&entry.instrument){
-                Some(row)=>row,
-                None=>{ extra=self.rolling_claim(&entry.instrument)?; &extra }
-            };
-            let qty = myrmeon_core::ledger::cash_to_qty(entry.qty)?;
-            let terms = order_terms(entry.native_order.as_ref())?;
-            let target = order_target(terms, entry.side, qty, entry.buy_budget)?;
-            let (_, maker_units, _) = wire_amounts(target, entry.price, *tick)?;
-            let client_id = entry.client_order_id.as_str().to_owned();
-            let metadata = entry
-                .id
-                .hex()
-                .parse::<B256>()
-                .map_err(|_| invalid("economic intent"))?;
-            let recorded = entry
-                .venue_order_id
-                .as_deref()
-                .and_then(|id| id.parse::<B256>().ok())
-                .filter(|id| *id != B256::ZERO);
-            let prepared = if entry.native_order.is_some() {
-                self.client.prepared_identity(metadata, &client_id, &entry.instrument)?
-            } else {
-                None
-            };
-            if recorded.zip(prepared).is_some_and(|(a, b)| a != b) {
-                return Err(invalid("durable CLOB identity disagrees with the economic journal"));
-            }
-            let native = recorded.or(prepared);
-            let accepted = recorded.is_some()
-                && !matches!(entry.state, OrderState::Unknown | OrderState::Sent | OrderState::Installed);
-            let side = entry.side;
-            let price = entry.price;
-            let claim = claim.clone();
+    /// Rebuild the exact CLOB scope for orders whose durable fate is not yet
+    /// complete. Recovery evidence uses this same derivation; it never invents
+    /// a client order id or native order hash from a trade row.
+    fn recovered_orders(&self, core: &EconomicCore) -> Result<Vec<(Tracked, bool)>> {
+        self.client.recovered_orders(core)
+    }
+
+    pub(crate) fn resume_observations(&self, core: &EconomicCore) -> Result<()> {
+        for (tracked, accepted) in self.recovered_orders(core)? {
             crate::reconciliation::reserve(&self.client.active, self.client.capacity, true)
                 .map_err(|_| invalid("CLOB recovery counter overflow"))?;
             let permit = Permit(self.client.clone());
-            Client::schedule(&self.scheduler, permit, Tracked {
-                client_id, order: native.unwrap_or(B256::ZERO), metadata, claim, side, price,
-                requested: qty, maker_units, terms,
-            }, None, None, accepted);
+            Client::schedule(&self.scheduler, permit, tracked, None, None, accepted);
         }
         Ok(())
     }
+
+    pub(crate) fn recovery_evidence_report(self: &Arc<Self>, core: &EconomicCore, _service: &ServiceConfig) -> Result<crate::recovery::NativeRecoveryReport> {
+        // Never synthesize a whole-account witness here, even for the closed
+        // controlled venue. Point-in-time balance/lock reads are resource
+        // observations, not complete account history. The legacy full proof
+        // remains available only through an explicitly configured and validated
+        // account_witness file loaded by recovery.
+        self.client.recovery_evidence_report(core)
+    }
+
+    /// Compatibility entry point for callers that only understand the old raw
+    /// evidence bundle. It fails closed when the typed report has an unresolved
+    /// per-order observation, so it cannot silently discard a failed order.
+    pub(crate) fn recovery_evidence(self: &Arc<Self>, core: &EconomicCore, service: &ServiceConfig) -> Result<crate::recovery::NativeRecoveryEvidence> {
+        let report = self.recovery_evidence_report(core, service)?;
+        if !report.order_coverage_complete
+            || !report.issues.is_empty()
+            || !report.orders.iter().all(crate::recovery::RecoveryOrderObservation::is_resolved)
+        {
+            return Err(invalid("incomplete Polymarket recovery evidence"));
+        }
+        Ok(report.evidence)
+    }
+}
+
+impl PreparedPolymarket {
+    /// Attach the Service sink only after recovery has used this same client for
+    /// read-only evidence. No credential lease is acquired a second time.
+    pub(crate) fn with_sink(mut self, sink: Sink) -> Result<Arc<Transport>> {
+        {
+            let client = Arc::get_mut(&mut self.client)
+                .ok_or_else(|| invalid("prepared Polymarket client is already shared"))?;
+            client.sink = sink;
+        }
+        Ok(Arc::new(Transport {
+            scheduler: crate::reconciliation::Scheduler::new()
+                .map_err(|_| invalid("reconciliation pool"))?,
+            client: self.client,
+            addr: self.addr,
+            capability: self.capability,
+            stream: std::sync::Mutex::new(None),
+        }))
+    }
+
+}
+
+/// Read-only recovery entry point. It never schedules orders, cancels, emits
+/// adapter reports, or touches the live scheduler.
+pub(crate) fn collect_recovery_evidence(
+    service: &ServiceConfig,
+    native: &Json,
+    core: &EconomicCore,
+) -> Result<crate::recovery::NativeRecoveryEvidence> {
+    let transport = Transport::prepare(service, native)?.with_sink(Arc::new(|_| true))?;
+    transport.recovery_evidence(core, service)
+}
+
+/// Typed native recovery entry point. It keeps every resolvable order in the
+/// returned report and records a per-order UNKNOWN/CONFLICT observation instead
+/// of aborting the whole batch.
+pub(crate) fn collect_recovery_evidence_report(
+    service: &ServiceConfig,
+    native: &Json,
+    core: &EconomicCore,
+) -> Result<crate::recovery::NativeRecoveryReport> {
+    let transport = Transport::prepare(service, native)?.with_sink(Arc::new(|_| true))?;
+    transport.recovery_evidence_report(core, service)
 }
 
 impl Client {
     fn reserve(self: &Arc<Self>) -> io::Result<Permit> {
         crate::reconciliation::reserve(&self.active, self.capacity, false)?;
         Ok(Permit(self.clone()))
+    }
+
+    fn recovered_orders(&self, core: &EconomicCore) -> Result<Vec<(Tracked, bool)>> {
+        let mut recovered = Vec::new();
+        for (_, entry) in core
+            .orders()
+            .filter(|(_, o)| o.is_open() || !o.terminal_fills_complete())
+        {
+            recovered.push(self.tracked_order(entry)?);
+        }
+        Ok(recovered)
+    }
+
+    /// Derive the exact already-signed CLOB scope for one durable order. This
+    /// is shared by live resume tracking and recovery evidence; neither guesses
+    /// an order identity from a venue trade row.
+    fn tracked_order(&self, entry: &myrmeon_core::oms::OrderEntry) -> Result<(Tracked, bool)> {
+        let extra;
+        let (claim, tick) = match self.claims.get(&entry.instrument) {
+            Some(row) => row,
+            None => {
+                extra = self.rolling_claims.read().ok()
+                    .and_then(|rows| rows.get(&entry.instrument).cloned())
+                    .ok_or_else(|| invalid("unregistered claim"))?;
+                &extra
+            }
+        };
+        let qty = myrmeon_core::ledger::cash_to_qty(entry.qty)?;
+        let terms = order_terms(entry.native_order.as_ref())?;
+        let target = order_target(terms, entry.side, qty, entry.buy_budget)?;
+        let (_, maker_units, _) = wire_amounts(target, entry.price, *tick)?;
+        let client_id = entry.client_order_id.as_str().to_owned();
+        let metadata = entry.id.hex().parse::<B256>().map_err(|_| invalid("economic intent"))?;
+        let recorded = entry.venue_order_id.as_deref()
+            .and_then(|id| id.parse::<B256>().ok())
+            .filter(|id| *id != B256::ZERO);
+        let prepared = if entry.native_order.is_some() {
+            self.prepared_identity(metadata, &client_id, &entry.instrument)?
+        } else {
+            None
+        };
+        if recorded.zip(prepared).is_some_and(|(a, b)| a != b) {
+            return Err(invalid("durable CLOB identity disagrees with the economic journal"));
+        }
+        let accepted = recorded.is_some()
+            && !matches!(entry.state, OrderState::Unknown | OrderState::Sent | OrderState::Installed);
+        Ok((Tracked {
+            client_id, order: recorded.or(prepared).unwrap_or(B256::ZERO), metadata,
+            claim: claim.clone(), side: entry.side, price: entry.price,
+            requested: qty, maker_units, terms,
+        }, accepted))
+    }
+
+    /// Find the native order hash for a recovered intent whose response was
+    /// lost. This is the same all-pages, finalized-receipt search as the live
+    /// recovery worker, but it completes synchronously before final reconcile.
+    fn recover_native_order(&self, t: &mut Tracked) -> Result<()> {
+        if t.order != B256::ZERO {
+            return Ok(());
+        }
+        let mut scan = RecoveryScan::default();
+        loop {
+            if let Some((order, _)) = self.find_signed_order(&t.claim, t.metadata, &mut scan)? {
+                t.order = order;
+                return Ok(());
+            }
+            if scan.last_page && scan.pending.is_empty() {
+                return Err(invalid("no finalized signed order for recovered liability"));
+            }
+        }
+    }
+
+    /// Read one recovered order without emitting anything. Every fill is an
+    /// independently finalized `OrderFilled` receipt fact. A terminal witness
+    /// exists only when the CLOB's cumulative quantity is covered exactly by
+    /// those finalized fills and its terminal kind is valid for the approved
+    /// order terms.
+    fn recovery_order_evidence(
+        &self,
+        mut t: Tracked,
+        local: &myrmeon_core::oms::OrderEntry,
+    ) -> Result<RecoveredOrderEvidence> {
+        self.recover_native_order(&mut t)?;
+        let (q, status) = self.clob_order_state(&t)?;
+        let expected = format!("{:#x}", t.order);
+        let mut pages = Pages::default();
+        let mut txs = BTreeSet::new();
+        loop {
+            let done = self.visit_trades(&t.claim, &mut pages, |row| {
+                let belongs = row.get("taker_order_id").and_then(Json::as_str)
+                    == Some(expected.as_str())
+                    || row.get("maker_orders").and_then(Json::as_array)
+                        .is_some_and(|rows| rows.iter().any(|m| {
+                            m.get("order_id").and_then(Json::as_str) == Some(expected.as_str())
+                        }));
+                if belongs {
+                    if let Some(hash) = Self::trade_tx(row)? {
+                        txs.insert(hash);
+                    }
+                }
+                Ok(())
+            })?;
+            if done {
+                break;
+            }
+        }
+        let mut snapshot = WitnessCache::default();
+        let mut seen: BTreeMap<String, VenueReport> = BTreeMap::new();
+        for tx in txs {
+            let (is_final, reports) = self.finalized(&t, tx, &mut snapshot)?;
+            if !is_final {
+                return Err(invalid("recovery fill transaction is not finalized"));
+            }
+            for report in reports {
+                let id = report.native_trade_id.clone()
+                    .ok_or_else(|| invalid("finalized fill has no native trade id"))?;
+                if seen.get(&id).is_some_and(|old| old != &report) {
+                    return Err(invalid("conflicting finalized fill"));
+                }
+                seen.insert(id, report);
+            }
+        }
+        let total = seen.values().try_fold(Qty::ZERO, |sum, row| sum.checked_add(row.qty))?;
+        if q != total {
+            return Err(invalid("CLOB cumulative disagrees with finalized fills"));
+        }
+        let mut trades = Vec::with_capacity(seen.len());
+        for report in seen.values() {
+            if report.kind != K::PartiallyFilled {
+                return Err(invalid("finalized recovery report is not a fill"));
+            }
+            trades.push(VenueTrade {
+                gross_quote: Some(report.gross_quote.ok_or_else(|| invalid("fill without gross quote"))?),
+                instrument: Some(report.instrument.clone()),
+                fee_asset: Some(report.fee_asset.clone()),
+                venue_order_id: report.venue_order_id.clone(),
+                client_order_id: report.client_order_id.clone(),
+                native_trade_id: report.native_trade_id.clone()
+                    .ok_or_else(|| invalid("fill without native trade id"))?,
+                side: t.side,
+                qty: report.qty,
+                price: report.price,
+                fee: report.fee,
+                at_ns: report.time.ticks_ns,
+            });
+        }
+        if status == OrderStatus::Open {
+            let local_fills: Vec<(String, Cash)> = local
+                .fills
+                .iter()
+                .map(|fill| (fill.native_trade_id.clone(), fill.qty))
+                .collect();
+            let venue_fills: Vec<(String, Cash)> = trades
+                .iter()
+                .map(|trade| (trade.native_trade_id.clone(), Cash::from(trade.qty)))
+                .collect();
+            verify_open_cumulative(q, local.filled_qty, &local_fills, &venue_fills)?;
+            return Ok(RecoveredOrderEvidence {
+                trades,
+                terminal: None,
+                open: true,
+                venue_order_id: expected,
+            });
+        }
+        if status == OrderStatus::Matched && q.is_zero() {
+            return Err(invalid("matched CLOB order has no finalized fill"));
+        }
+        let full = if t.requested.is_positive() {
+            q == t.requested
+        } else {
+            let spent = seen.values().try_fold(Cash::ZERO, |sum, row| {
+                sum.checked_add(row.gross_quote.ok_or_else(|| invalid("fill without gross quote"))?)
+            })?;
+            u128::try_from(spent.raw() / 100).ok() == Some(t.maker_units)
+        };
+        let kind = terminal_kind(t.terms.kind, status, full, q)?;
+        let mut report = self.report(&t, kind, jsonutil::now_ns())?;
+        report.qty = q;
+        Ok(RecoveredOrderEvidence {
+            trades,
+            terminal: Some(VenueTerminalWitness {
+                report,
+                cumulative_qty: q,
+                product: Product::PredictionClaim,
+            }),
+            open: false,
+            venue_order_id: expected,
+        })
+    }
+
+    fn recovery_evidence_report(&self, core: &EconomicCore) -> Result<crate::recovery::NativeRecoveryReport> {
+        use crate::recovery::{RecoveryOrderObservation, RecoveryOrderState};
+        let mut bundles: Vec<RecoveryOrderBundle> = Vec::new();
+        for (_, entry) in core
+            .orders()
+            .filter(|(_, order)| crate::recovery::order_needs_recovery_observation(core, order))
+        {
+            let client_order_id = entry.client_order_id.as_str().to_owned();
+            let recorded = entry.venue_order_id.clone();
+            let tracked = match self.tracked_order(entry) {
+                Ok((tracked, _)) => tracked,
+                Err(error) => {
+                    let state = recovery_failure_state(&error);
+                    bundles.push(RecoveryOrderBundle {
+                        observation: RecoveryOrderObservation {
+                            client_order_id,
+                            state,
+                            venue_order_id: recorded,
+                            native_trade_ids: Vec::new(),
+                            issue: Some(error.to_string()),
+                        },
+                        trades: Vec::new(),
+                        terminal: None,
+                    });
+                    continue;
+                }
+            };
+            match self.recovery_order_evidence(tracked, entry) {
+                Ok(found) => {
+                    let state = if found.open { RecoveryOrderState::Open } else { RecoveryOrderState::Terminal };
+                    let native_trade_ids = found.trades.iter()
+                        .map(|trade| trade.native_trade_id.clone())
+                        .collect();
+                    bundles.push(RecoveryOrderBundle {
+                        observation: RecoveryOrderObservation {
+                            client_order_id,
+                            state,
+                            venue_order_id: Some(found.venue_order_id),
+                            native_trade_ids,
+                            issue: None,
+                        },
+                        trades: found.trades,
+                        terminal: found.terminal,
+                    });
+                }
+                Err(error) => {
+                    let state = recovery_failure_state(&error);
+                    bundles.push(RecoveryOrderBundle {
+                        observation: RecoveryOrderObservation {
+                            client_order_id,
+                            state,
+                            venue_order_id: recorded,
+                            native_trade_ids: Vec::new(),
+                            issue: Some(error.to_string()),
+                        },
+                        trades: Vec::new(),
+                        terminal: None,
+                    });
+                }
+            }
+        }
+
+        // A native trade id can belong to only one observed order. Do not abort
+        // all other verified orders: mark every colliding order CONFLICT and
+        // exclude its evidence from the aggregate that Core may install.
+        let mut trade_owner: BTreeMap<String, usize> = BTreeMap::new();
+        let mut terminal_owner: BTreeMap<String, usize> = BTreeMap::new();
+        let mut conflicts: BTreeMap<usize, &'static str> = BTreeMap::new();
+        for (index, bundle) in bundles.iter().enumerate() {
+            if !bundle.observation.is_resolved() {
+                continue;
+            }
+            for trade in &bundle.trades {
+                if let Some(&previous) = trade_owner.get(&trade.native_trade_id) {
+                    if previous != index {
+                        conflicts.insert(previous, "conflicting recovered venue trades");
+                        conflicts.insert(index, "conflicting recovered venue trades");
+                    }
+                } else {
+                    trade_owner.insert(trade.native_trade_id.clone(), index);
+                }
+            }
+            if let Some(witness) = &bundle.terminal {
+                let key = &witness.report.client_order_id;
+                if let Some(&previous) = terminal_owner.get(key) {
+                    if previous != index {
+                        conflicts.insert(previous, "duplicate recovered terminal witness");
+                        conflicts.insert(index, "duplicate recovered terminal witness");
+                    }
+                } else {
+                    terminal_owner.insert(key.clone(), index);
+                }
+            }
+        }
+        for (index, issue) in conflicts {
+            let bundle = &mut bundles[index];
+            if bundle.observation.is_resolved() {
+                bundle.observation.state = RecoveryOrderState::Conflict;
+                bundle.observation.issue = Some(issue.into());
+                bundle.trades.clear();
+                bundle.terminal = None;
+            }
+        }
+
+        let mut trades: BTreeMap<String, VenueTrade> = BTreeMap::new();
+        let mut terminals = Vec::new();
+        let mut terminal_ids = BTreeSet::new();
+        for bundle in &bundles {
+            if !bundle.observation.is_resolved() {
+                continue;
+            }
+            for trade in &bundle.trades {
+                // Cross-order colliding ids were changed to CONFLICT above.
+                trades.entry(trade.native_trade_id.clone()).or_insert_with(|| trade.clone());
+            }
+            if let Some(witness) = &bundle.terminal {
+                if terminal_ids.insert(witness.report.client_order_id.clone()) {
+                    terminals.push(witness.clone());
+                }
+            }
+        }
+        let orders = bundles.into_iter().map(|bundle| bundle.observation).collect();
+        // The account cut is assembled by `Transport::recovery_evidence_report`
+        // only for the closed controlled loopback venue. Real LIVE observation
+        // alone cannot prove complete history and stays `None` (fail closed).
+        Ok(crate::recovery::NativeRecoveryReport {
+            evidence: crate::recovery::NativeRecoveryEvidence {
+                trades: trades.into_values().collect(), terminals, account: None,
+            },
+            orders,
+            issues: Vec::new(),
+            // Every local obligation was enumerated above and received exactly
+            // one OPEN/TERMINAL/UNKNOWN/CONFLICT observation.
+            order_coverage_complete: true,
+        })
+    }
+
+    fn recovery_evidence(&self, core: &EconomicCore) -> Result<crate::recovery::NativeRecoveryEvidence> {
+        let report = self.recovery_evidence_report(core)?;
+        if !report.order_coverage_complete
+            || !report.issues.is_empty()
+            || !report.orders.iter().all(crate::recovery::RecoveryOrderObservation::is_resolved)
+        {
+            return Err(invalid("incomplete Polymarket recovery evidence"));
+        }
+        Ok(report.evidence)
     }
 
     fn identity_path(&self, metadata: B256) -> PathBuf {
@@ -853,25 +1547,33 @@ impl Client {
     fn read_rpc(&self, method: &str, params: Vec<Json>) -> Result<Json> {
         Polygon { agent: &self.rpc, url: &self.rpc_url }.request(method, params)
     }
-    fn witness(&self, tx: B256, snapshot: &mut Option<(Json, Json)>) -> Result<Option<Json>> {
+    fn witness(&self, tx: B256, cache: &mut WitnessCache) -> Result<Option<Json>> {
         // Coalesce only within one scan for one RPC binding. A newer receipt
         // beyond this finalized head remains pending until the next scan.
-        let chain = match snapshot.as_ref() {
-            Some((chain, _)) => chain.clone(),
-            None => self.read_rpc("eth_chainId", vec![])?,
+        if let Some(cached) = cache.by_tx.get(&tx) {
+            return Ok(cached.clone());
+        }
+        let chain = match &cache.chain {
+            Some(chain) => chain.clone(),
+            None => {
+                let chain = self.read_rpc("eth_chainId", vec![])?;
+                cache.chain = Some(chain.clone());
+                chain
+            }
         };
         let r = self.read_rpc(
             "eth_getTransactionReceipt",
             vec![Json::str(format!("{tx:#x}"))],
         )?;
         if r == Json::Null {
+            cache.by_tx.insert(tx, None);
             return Ok(None);
         }
-        let head = match snapshot.as_ref() {
-            Some((_, head)) => head.clone(),
+        let head = match &cache.finalized {
+            Some(head) => head.clone(),
             None => {
                 let head = self.read_rpc("eth_getBlockByNumber", vec![Json::str("finalized"), Json::Bool(false)])?;
-                *snapshot = Some((chain.clone(), head.clone()));
+                cache.finalized = Some(head.clone());
                 head
             }
         };
@@ -884,10 +1586,11 @@ impl Client {
             .set("receipt", r)
             .set("block", block)
             .set("finalized", head);
+        cache.by_tx.insert(tx, Some(w.clone()));
         Ok(Some(w))
     }
-    fn finalized(&self, t: &Tracked, tx: B256, snapshot: &mut Option<(Json, Json)>) -> Result<(bool, Vec<VenueReport>)> {
-        let Some(w) = self.witness(tx, snapshot)? else {
+    fn finalized(&self, t: &Tracked, tx: B256, cache: &mut WitnessCache) -> Result<(bool, Vec<VenueReport>)> {
+        let Some(w) = self.witness(tx, cache)? else {
             return Ok((false, Vec::new()));
         };
         let obs = receipt::observe(&t.claim, self.wallet.funder, t.order, tx, &w)?;
@@ -937,15 +1640,281 @@ impl Client {
         }
         Ok((true, out))
     }
+
+    /// Read-only R1.3a coverage proof for one booked fill against the
+    /// finalized balance cut just read by `Transport::watch`. Only a canonical
+    /// finalized `OrderFilled` for this order/wallet/token that matches the
+    /// Core fill identity (side, shares, gross, fee, fee asset, tx/log) is
+    /// returned. Anything less is omitted so the resource projection cannot
+    /// credit it. Receipt/RPC errors fail the entire cut instead of silently
+    /// treating a failed observation as coverage.
+    fn fill_coverage(
+        &self,
+        fill: &crate::account_watch::FillIdentity,
+        claims: &BTreeMap<InstrumentId, (OutcomeAsset, Price)>,
+        balance_height: u64,
+        cache: &mut WitnessCache,
+    ) -> Result<Option<crate::account_watch::FillCoverage>> {
+        use crate::account_watch::FillCoverage;
+        let Some((claim, _)) = claims
+            .values()
+            .find(|(claim, _)| claim.instrument.as_str() == fill.instrument)
+        else {
+            return Ok(None);
+        };
+        let parts: Vec<&str> = fill.native_trade_id.split(':').collect();
+        if parts.len() != 3 || parts[0].parse::<u64>().ok() != Some(super::route::CHAIN) {
+            return Ok(None);
+        }
+        let Some(tx) = parts[1].parse::<B256>().ok() else { return Ok(None) };
+        let Some(log_index) = parts[2].parse::<u64>().ok() else { return Ok(None) };
+        let Some(order_hash) = fill
+            .venue_order_id
+            .parse::<B256>()
+            .ok()
+            .filter(|hash| *hash != B256::ZERO)
+        else {
+            return Ok(None);
+        };
+        let Some(witness) = self.witness(tx, cache)? else { return Ok(None) };
+        let observation = receipt::observe(claim, self.wallet.funder, order_hash, tx, &witness)?;
+        if observation.str_field("status")? != "FINALIZED_ORDER_FILL" {
+            return Ok(None);
+        }
+        let Some(height) = observation
+            .str_field("height")?
+            .parse::<u64>()
+            .ok()
+            .filter(|height| *height > 0 && *height <= balance_height)
+        else {
+            return Ok(None);
+        };
+        let block_hash = observation.str_field("block_hash")?.to_ascii_lowercase();
+        let Some(rows) = observation.get("fills").and_then(Json::as_array) else { return Ok(None) };
+        let Some(filled) = rows
+            .iter()
+            .find(|row| row.str_field("native_trade_id").ok() == Some(fill.native_trade_id.as_str()))
+        else {
+            return Ok(None);
+        };
+        let amount = |key: &str| -> Option<Cash> {
+            let units = filled.str_field(key).ok()?.parse::<i128>().ok()?;
+            units.checked_mul(100).map(Cash::from_raw)
+        };
+        let Some(shares) = amount("shares_1e6") else { return Ok(None) };
+        let Some(gross) = amount("gross_pusd_1e6") else { return Ok(None) };
+        let Some(fee) = amount("fee_pusd_1e6") else { return Ok(None) };
+        let Some(side) = filled.str_field("side").ok().and_then(|text| Side::parse(text).ok()) else {
+            return Ok(None);
+        };
+        let fee_asset = "pUSD";
+        if side != fill.side
+            || shares != fill.qty
+            || fee != fill.fee
+            || !fill.fee_asset.eq_ignore_ascii_case(fee_asset)
+            || fill.gross_quote.is_some_and(|quote| quote != gross)
+        {
+            return Ok(None);
+        }
+        Ok(Some(FillCoverage {
+            native_trade_id: fill.native_trade_id.clone(),
+            tx_hash: format!("{tx:#x}"),
+            log_index,
+            block_number: height,
+            block_hash,
+            wallet: format!("{:#x}", self.wallet.funder).to_ascii_lowercase(),
+            chain_id: super::route::CHAIN,
+            asset_id: claim.asset_id.clone(),
+            order_hash: format!("{order_hash:#x}"),
+            side,
+            shares,
+            gross_quote: gross,
+            fee,
+            fee_asset: fee_asset.to_owned(),
+        }))
+    }
+    /// Time left on the account-scoped 429 gate. The gate is set only by an
+    /// actual 429 (Retry-After, or the bounded default when absent) and is
+    /// checked before every read on this client so a hint wake cannot turn a
+    /// rate-limited lane into a hot loop.
+    fn rate_gate_remaining(&self) -> Option<Duration> {
+        let mut gate = self.rate_until.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        match *gate {
+            Some(until) if until > now => Some(until - now),
+            Some(_) => {
+                *gate = None;
+                None
+            }
+            None => None,
+        }
+    }
+    fn defer_clob_reads(&self, retry_after: Option<Duration>) {
+        let now = Instant::now();
+        let wait = retry_after.filter(|v| !v.is_zero()).unwrap_or(RATE_LIMIT_DEFAULT);
+        // A representable server deadline (including e.g. 120 s) takes priority.
+        let until = now.checked_add(wait).unwrap_or_else(|| now + RATE_LIMIT_MAX);
+        let mut gate = self.rate_until.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.is_none_or(|old| old < until) {
+            *gate = Some(until);
+        }
+    }
     fn clob_get(&self, path: &str) -> Result<Json> {
+        if self.rate_gate_remaining().is_some() {
+            return Err(invalid("read-only CLOB is in rate-limit backoff"));
+        }
         let r = self
             .clob
             .get(path, now_ms()? / 1000)
             .map_err(|e| invalid(&e.to_string()))?;
+        if r.status == 429 {
+            self.defer_clob_reads(r.retry_after);
+            return Err(invalid("read-only CLOB rate limited"));
+        }
         if r.status != 200 {
             return Err(invalid(&format!("read-only CLOB status {}", r.status)));
         }
         Ok(r.body)
+    }
+
+    /// R1.3b authoritative own-order fill evidence for one wallet open order:
+    /// identity-validated `/data/order/{hash}`, a complete paginated
+    /// `/data/trades` scan for the claim and finalized receipt verification
+    /// for every belonging transaction. Returns `None` unless every source is
+    /// complete, identity-bound and agrees at this balance cut. Read-only evidence
+    /// for `inventory_observation_clean`; it never books or releases anything.
+    fn own_order_verified(
+        &self,
+        claim: &OutcomeAsset,
+        order_hash: B256,
+        terms: &crate::account_watch::WalletTerms,
+        cut: &crate::account_watch::BalanceCut,
+        absent: bool,
+        cache: &mut WitnessCache,
+    ) -> Result<Option<Cash>> {
+        let expected = format!("{order_hash:#x}");
+        let Ok(row) = self.clob_get(&format!("/data/order/{expected}")) else { return Ok(None) };
+        let identity_ok = row.str_field("id").ok() == Some(expected.as_str())
+            && row.str_field("owner").ok() == Some(self.clob.owner())
+            && row
+                .str_field("maker_address")
+                .ok()
+                .and_then(|text| text.parse::<Address>().ok())
+                == Some(self.wallet.funder)
+            && row.str_field("market").ok() == Some(claim.condition.as_str())
+            && row.str_field("asset_id").ok() == Some(claim.asset_id.as_str())
+            && crate::account_watch::WalletTerms::parse(&row).as_ref() == Some(terms)
+            && if absent {
+                matches!(row.str_field("status").ok(),
+                    Some("MATCHED" | "CANCELED" | "CANCELED_MARKET_RESOLVED" | "EXPIRED"))
+            } else {
+                row.str_field("status").ok() == Some("LIVE")
+            };
+        if !identity_ok {
+            return Ok(None);
+        }
+        let Ok(qty_text) = row.str_field("size_matched") else { return Ok(None) };
+        let Ok(order_qty) = Cash::parse(qty_text) else { return Ok(None) };
+        if order_qty.is_negative() || order_qty > terms.size
+            || (row.str_field("status").ok() == Some("MATCHED") && order_qty != terms.size)
+        {
+            return Ok(None);
+        }
+        // Never silently count a matching trade without a transaction as zero.
+        let mut missing_tx = false;
+        let mut pages = Pages::default();
+        let mut txs = BTreeSet::new();
+        let mut complete = false;
+        for _ in 0..32 {
+            let scan = self.visit_trades(claim, &mut pages, |trade| {
+                let belongs = trade.get("taker_order_id").and_then(Json::as_str) == Some(expected.as_str())
+                    || trade
+                        .get("maker_orders")
+                        .and_then(Json::as_array)
+                        .is_some_and(|rows| {
+                            rows.iter().any(|row| {
+                                row.get("order_id").and_then(Json::as_str) == Some(expected.as_str())
+                            })
+                        });
+                if belongs {
+                    if let Some(tx) = Self::trade_tx(trade)? {
+                        txs.insert(tx);
+                    } else {
+                        missing_tx = true;
+                    }
+                }
+                Ok(())
+            });
+            match scan {
+                Ok(true) => {
+                    complete = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => return Ok(None),
+            }
+            if txs.len() > 64 {
+                return Ok(None);
+            }
+        }
+        if missing_tx || !complete || txs.len() > 64 {
+            return Ok(None);
+        }
+        let mut seen = BTreeSet::new();
+        let mut finalized_units: u128 = 0;
+        for tx in txs {
+            let Ok(Some(witness)) = self.witness(tx, cache) else { return Ok(None) };
+            let Ok(observation) = receipt::observe(claim, self.wallet.funder, order_hash, tx, &witness) else {
+                return Ok(None);
+            };
+            match observation.str_field("status") {
+                Ok("FINALIZED_ORDER_FILL") => {
+                    let Some(height) = observation.str_field("height").ok()
+                        .and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
+                    let hash = observation.str_field("block_hash")?;
+                    if height == 0 || height > cut.block_number
+                        || hash.len() != 66 || !hash.starts_with("0x")
+                        || (height == cut.block_number && !hash.eq_ignore_ascii_case(&cut.block_hash))
+                    {
+                        return Ok(None);
+                    }
+                    let Some(rows) = observation.get("fills").and_then(Json::as_array) else {
+                        return Ok(None);
+                    };
+                    if rows.is_empty() { return Ok(None); }
+                    for fill in rows {
+                        let id = fill.str_field("native_trade_id")?;
+                        if id.is_empty() || !seen.insert(id.to_ascii_lowercase())
+                            || Side::parse(fill.str_field("side")?).ok().as_ref() != Some(&terms.side)
+                        {
+                            return Ok(None);
+                        }
+                        let Some(units) = fill
+                            .str_field("shares_1e6")
+                            .ok()
+                            .and_then(|text| text.parse::<u128>().ok())
+                        else {
+                            return Ok(None);
+                        };
+                        if units == 0 { return Ok(None); }
+                        let Some(next) = finalized_units.checked_add(units) else {
+                            return Ok(None);
+                        };
+                        finalized_units = next;
+                    }
+                }
+                Ok("TRANSACTION_REVERTED") => {}
+                _ => return Ok(None),
+            }
+        }
+        let Some(finalized_raw) = finalized_units
+            .checked_mul(100)
+            .and_then(|units| i128::try_from(units).ok())
+        else {
+            return Ok(None);
+        };
+        let finalized = Cash::from_raw(finalized_raw);
+        Ok((order_qty == finalized).then_some(finalized))
     }
     fn visit_trades(
         &self,
@@ -1005,7 +1974,7 @@ impl Client {
                 Ok(())
             })?;
         }
-        let mut snapshot = None;
+        let mut snapshot = WitnessCache::default();
         // Yield after one page or two witnesses. A candidate hash is not
         // actionable until the complete scan has ruled out conflicting hashes.
         for _ in 0..2 {
@@ -1023,6 +1992,42 @@ impl Client {
         if !state.last_page || !state.pending.is_empty() { return Ok(None); }
         Ok(std::mem::take(state).found)
     }
+
+    /// Bind a CLOB order response to the exact approved order. Both the live
+    /// reconciler and restart evidence use these same checks.
+    fn clob_order_state(&self, t: &Tracked) -> Result<(Qty, OrderStatus)> {
+        let r = self.clob_get(&format!("/data/order/{:#x}", t.order))?;
+        if r.str_field("id")? != format!("{:#x}", t.order)
+            || r.str_field("owner")? != self.clob.owner()
+            || r.str_field("maker_address")?.parse::<Address>().ok() != Some(self.wallet.funder)
+            || r.str_field("market")? != t.claim.condition
+            || r.str_field("asset_id")? != t.claim.asset_id
+            || Side::parse(r.str_field("side")?)? != t.side
+            || r.str_field("order_type")? != t.terms.kind.as_str()
+        {
+            return Err(invalid("CLOB returned another order or market"));
+        }
+        if t.terms.kind.rests()
+            && (Qty::parse(r.str_field("original_size")?)? != t.requested
+                || Price::parse(r.str_field("price")?)? != t.price
+                || r.str_field("expiration")?.parse::<u64>().ok() != Some(t.terms.expiration_s))
+        {
+            return Err(invalid("CLOB resting quantity or expiration disagrees with approval"));
+        }
+        let qty = Qty::parse(r.str_field("size_matched")?)?;
+        if t.requested.is_positive() && qty > t.requested {
+            return Err(invalid("CLOB cumulative outside approved order quantity"));
+        }
+        let status = match r.str_field("status")? {
+            "LIVE" | "DELAYED" | "UNMATCHED" => OrderStatus::Open,
+            "MATCHED" => OrderStatus::Matched,
+            "CANCELED" | "CANCELED_MARKET_RESOLVED" | "INVALID" => OrderStatus::Canceled,
+            "EXPIRED" if t.terms.kind == OrderKind::Gtd => OrderStatus::Expired,
+            _ => return Err(invalid("unrecognized CLOB order status")),
+        };
+        Ok((qty, status))
+    }
+
     fn reconcile(
         &self,
         t: &Tracked,
@@ -1030,45 +2035,23 @@ impl Client {
         confirmed: &mut BTreeSet<B256>,
         seen: &mut BTreeMap<String, VenueReport>,
         scan: bool,
+        hint_force: bool,
         pages: &mut Pages,
         last_tx: &mut Option<B256>,
         accepted: &mut bool,
+        evidence: &mut QueryEvidence,
+        terminal_guard: Option<(&super::wake::OrderWatch, u64)>,
     ) -> Result<bool> {
         // Read order status even when the POST response was lost. A failed order query
         // does not invalidate independent settlement facts in known transactions.
-        let terminal = self
-            .clob_get(&format!("/data/order/{:#x}", t.order))
-            .and_then(|r| {
-                if r.str_field("id")? != format!("{:#x}", t.order)
-                    || r.str_field("owner")? != self.clob.owner()
-                    || r.str_field("maker_address")?.parse::<Address>().ok() != Some(self.wallet.funder)
-                    || r.str_field("market")? != t.claim.condition
-                    || r.str_field("asset_id")? != t.claim.asset_id
-                    || Side::parse(r.str_field("side")?)? != t.side
-                    || r.str_field("order_type")? != t.terms.kind.as_str()
-                {
-                    return Err(invalid("CLOB returned another order or market"));
-                }
-                if t.terms.kind.rests()
-                    && (Qty::parse(r.str_field("original_size")?)? != t.requested
-                        || Price::parse(r.str_field("price")?)? != t.price
-                        || r.str_field("expiration")?.parse::<u64>().ok() != Some(t.terms.expiration_s))
-                {
-                    return Err(invalid("CLOB resting quantity or expiration disagrees with approval"));
-                }
-                let qty = Qty::parse(r.str_field("size_matched")?)?;
-                if t.requested.is_positive() && qty > t.requested {
-                    return Err(invalid("CLOB cumulative outside approved order quantity"));
-                }
-                let status = match r.str_field("status")? {
-                    "LIVE" | "DELAYED" | "UNMATCHED" => OrderStatus::Open,
-                    "MATCHED" => OrderStatus::Matched,
-                    "CANCELED" | "CANCELED_MARKET_RESOLVED" | "INVALID" => OrderStatus::Canceled,
-                    "EXPIRED" if t.terms.kind == OrderKind::Gtd => OrderStatus::Expired,
-                    _ => return Err(invalid("unrecognized CLOB order status")),
-                };
-                Ok((qty, status))
-            });
+        let terminal = self.clob_order_state(t);
+        match &terminal {
+            Ok((qty, status)) => {
+                evidence.qty = Some(*qty);
+                evidence.status_terminal = *status != OrderStatus::Open;
+            }
+            Err(_) => {}
+        }
         if terminal.is_ok() && !*accepted {
             if !(self.sink)(VenueAdapterEvent::Reports(vec![self.report(t, K::Accepted, jsonutil::now_ns())?])) {
                 return Ok(true);
@@ -1078,13 +2061,18 @@ impl Client {
         let already = seen
             .values()
             .try_fold(Qty::ZERO, |a, r| a.checked_add(r.qty))?;
+        // A private hint means "something may be new even if the cumulative
+        // value I just read has not moved". It forces a fresh, paginated trade
+        // discovery pass; the old `qty > already` and 5 s `last_scan` gates
+        // would otherwise skip it. Rate limits are checked by the caller and
+        // every REST read here still goes through the same clob_get gate.
         let should_discover = match &terminal {
-            Ok((qty, _)) => *qty > already && (scan || txs.is_empty()),
-            Err(_) => scan,
+            Ok((qty, _)) => (*qty > already || hint_force) && (scan || txs.is_empty() || hint_force),
+            Err(_) => scan || hint_force,
         };
         let discover = if should_discover || pages.cursor.is_some() {
             let expected = format!("{:#x}", t.order);
-            self.visit_trades(&t.claim, pages, |row| {
+            let result = self.visit_trades(&t.claim, pages, |row| {
                 let belongs = row.get("taker_order_id").and_then(Json::as_str)
                     == Some(expected.as_str())
                     || row
@@ -1096,16 +2084,29 @@ impl Client {
                             })
                         });
                 if belongs {
-                    if let Some(hash) = Self::trade_tx(row)? {
+                    let row_tx = Self::trade_tx(row)?;
+                    if let Some(hash) = row_tx {
                         txs.insert(hash);
+                        evidence.tx_hashes.insert(hash);
                     }
+                    if let Some(id) = row.get("id").and_then(Json::as_str).filter(|id| !id.is_empty()) {
+                        evidence.trade_ids.insert(id.to_owned());
+                        if let Some(hash) = row_tx {
+                            evidence.trade_txs.insert((id.to_owned(), hash));
+                        }
+                    }
+                    evidence.trade_rows.insert(super::wake::trade_row_key(row));
                 }
                 Ok(())
-            })
+            });
+            if matches!(result, Ok(true)) {
+                evidence.scan_complete = true;
+            }
+            result
         } else {
             Ok(true)
         };
-        let mut snapshot = None;
+        let mut snapshot = WitnessCache::default();
         // Rotate across pending hashes. A single nonfinal or unavailable
         // witness cannot monopolize this worker or starve newer trades.
         let start = *last_tx;
@@ -1165,7 +2166,25 @@ impl Client {
         let kind = terminal_kind(t.terms.kind, status, full, q)?;
         let mut end = self.report(t, kind, jsonutil::now_ns())?;
         end.qty = q;
-        (self.sink)(VenueAdapterEvent::Reports(vec![end]));
+        // An observation which won the race against this cut requires a fresh read.
+        if let Some((watch, version)) = terminal_guard {
+            use super::wake::TerminalStep;
+            let scan = evidence.scan_complete && !evidence.prior_page_epoch
+                && pages.cursor.is_none() && self.rate_gate_remaining().is_none();
+            match watch.terminal_step(version, kind, q, scan,
+                || (self.sink)(VenueAdapterEvent::Reports(vec![end])))
+                .map_err(|reason| invalid(reason))?
+            {
+                TerminalStep::Retry => return Ok(false),
+                TerminalStep::Delivered => evidence.terminal_report_emitted = true,
+                TerminalStep::Rechecked => evidence.terminal_rechecked = true,
+            }
+            return Ok(true);
+        }
+        if !(self.sink)(VenueAdapterEvent::Reports(vec![end])) {
+            return Err(invalid("terminal report delivery failed"));
+        }
+        evidence.terminal_report_emitted = true;
         Ok(true)
     }
     fn schedule(pool: &crate::reconciliation::Scheduler, permit: Permit, mut t: Tracked,
@@ -1176,13 +2195,33 @@ impl Client {
         let mut last_error = String::new();
         let mut seen = BTreeMap::new();
         let mut confirmed = BTreeSet::new();
-        let mut last_scan = None;
+        let mut scan_dispatch: Option<u64> = None;
+        let mut last_scan: Option<Instant> = None;
         let mut recovery = RecoveryScan::default();
         let mut pages = Pages::default();
         let mut last_tx = None;
-        pool.submit(restored, move || {
+        let client0 = permit.0.clone();
+        let hub = client0.hints.clone();
+        let watch = hub.as_ref().map(|hub| {
+            hub.register(OrderBinding {
+                order_id: (t.order != B256::ZERO).then(|| format!("{:#x}", t.order)),
+                client_id: t.client_id.clone(),
+                condition: t.claim.condition.clone(),
+                asset_id: t.claim.asset_id.clone(),
+                side: t.side,
+                requested: t.requested,
+                order_kind: t.terms.kind.as_str().to_owned(),
+                owner: client0.clob.owner().to_owned(),
+            })
+        });
+        let watch_for_waker = watch.clone();
+        let hub_for_waker = hub.clone();
+        let wake = pool.submit(restored, move || {
             let client = &permit.0;
-            if client.stopping.load(Ordering::Acquire) { return None; }
+            if client.stopping.load(Ordering::Acquire) {
+                if let (Some(h), Some(w)) = (&hub, &watch) { h.unregister(w); }
+                return None;
+            }
             if std::mem::take(&mut initial) {
                 let response = pending.take().and_then(|p| p.read().ok());
                 drop(reply.take());
@@ -1195,6 +2234,7 @@ impl Client {
                     (client.sink)(VenueAdapterEvent::Reports(vec![r]));
                 }
                 if kind == K::Rejected {
+                    if let (Some(h), Some(w)) = (&hub, &watch) { h.unregister(w); }
                     return None;
                 }
                 if kind == K::Accepted {
@@ -1213,12 +2253,26 @@ impl Client {
                 accepted = kind == K::Accepted;
                 return Some(Duration::ZERO);
             }
+            // A hint wake and a 429/backoff wait both resume here. Neither may
+            // start REST before its allowed time: the gate shortens only the
+            // normal poll delay, never the rate limit or a previous backoff.
+            if let Some(wait) = client.rate_gate_remaining() {
+                return Some(wait.max(Duration::from_millis(1)));
+            }
+            if let Some(w) = watch.as_ref() {
+                if let Some(wait) = w.gate(Instant::now()) {
+                    return Some(wait.max(Duration::from_millis(1)));
+                }
+            }
             // Restart never submits. Recover a missing hash only from final evidence.
             if t.order == B256::ZERO {
                 match client.find_signed_order(&t.claim, t.metadata, &mut recovery) {
                     Ok(Some((order, tx))) => {
                         t.order = order;
                         txs.insert(tx);
+                        if let (Some(h), Some(w)) = (&hub, &watch) {
+                            h.bind(w, &format!("{:#x}", order));
+                        }
                     }
                     result => {
                         if result.is_ok() && (recovery.pages.cursor.is_some() || !recovery.pending.is_empty()) {
@@ -1238,16 +2292,71 @@ impl Client {
                     }
                 }
             }
+            let dispatch = watch.as_ref().map(|w| w.begin_query(Instant::now()));
+            if dispatch.as_ref().is_some_and(|d| d.already_in_flight) {
+                // One job per order: this should be unreachable, and opening a
+                // second query here would violate the one-in-flight rule.
+                return Some(Duration::from_millis(50));
+            }
+            let hint_force = dispatch.as_ref().is_some_and(|d| d.force_scan);
+            if let Some(d) = &dispatch {
+                for tx in &d.private_txs {
+                    // Confirmed private transaction hash -> existing receipt
+                    // verifier only. Never a direct WS report.
+                    txs.insert(*tx);
+                }
+            }
             // Prefer transaction hints. Re-scan the paginated history periodically to pick
             // up later matches or replacement transactions even if one hint never settles.
-            let scan = last_scan.is_none_or(|at: std::time::Instant| {
+            // An uncovered hint expires the current `last_scan` window at once.
+            let scan = hint_force || last_scan.is_none_or(|at: Instant| {
                 at.elapsed() >= client.poll.max(Duration::from_secs(5))
             });
-            if scan {
-                last_scan = Some(std::time::Instant::now());
+            if scan && !hint_force {
+                last_scan = Some(Instant::now());
             }
-            match client.reconcile(&t, &mut txs, &mut confirmed, &mut seen, scan, &mut pages, &mut last_tx, &mut accepted) {
-                Ok(true) => return None,
+            let version = dispatch.as_ref().map(|d| d.dispatch_version);
+            if pages.cursor.is_none() { scan_dispatch = version; }
+            let mut evidence = QueryEvidence::default();
+            evidence.prior_page_epoch = scan_dispatch != version;
+            let result = client.reconcile(
+                &t, &mut txs, &mut confirmed, &mut seen, scan, hint_force, &mut pages, &mut last_tx,
+                &mut accepted, &mut evidence,
+                watch.as_deref().zip(dispatch.as_ref().map(|d| d.dispatch_version)),
+            );
+            // A continuation begun before a gap cannot attest a fresh first page.
+            evidence.scan_complete &= scan_dispatch == version;
+            evidence.booked_qty = seen
+                .values()
+                .try_fold(Qty::ZERO, |total, report| total.checked_add(report.qty))
+                .unwrap_or(Qty::ZERO);
+            if watch.is_some() {
+                evidence.confirmed_txs.clone_from(&confirmed);
+                evidence.record_report_txs(seen.values().filter_map(|report| {
+                    report.native_trade_id.as_deref().map(|id| (id, report.qty))
+                }));
+            }
+            let rate_wait = client.rate_gate_remaining();
+            if let (Some(w), Some(d)) = (watch.as_ref(), dispatch.as_ref()) {
+                w.finish_query(QueryOutcome {
+                    at: Instant::now(),
+                    poll: client.poll,
+                    dispatch_version: d.dispatch_version,
+                    evidence,
+                    error: result.as_ref().err().map(|error| error.to_string()),
+                    rate_wait,
+                    pages_pending: pages.cursor.is_some() && result.is_ok(),
+                });
+            }
+            if let Some(h) = &hub { h.write_status(false); }
+            match result {
+                // Ok(true) only ends the job when delivery has not raced an
+                // unverified hint. Never enqueue a second job or POST again.
+                Ok(true) if watch.as_ref().is_some_and(|w| w.terminal_recheck_pending()) => {}
+                Ok(true) => {
+                    if let (Some(h), Some(w)) = (&hub, &watch) { h.unregister(w); }
+                    return None;
+                }
                 Ok(false) if pages.cursor.is_some() => return Some(Duration::ZERO),
                 Ok(false) => {}
                 Err(e) if e.to_string() != last_error => {
@@ -1260,8 +2369,17 @@ impl Client {
                 }
                 Err(_) => { last_scan = None; }
             }
+            if let Some(w) = watch.as_ref() {
+                return Some(w.next_delay(client.poll));
+            }
             Some(client.poll)
         });
+        if let Some(w) = watch_for_waker {
+            w.attach_waker(wake);
+        }
+        if let Some(h) = &hub_for_waker {
+            h.write_status(false);
+        }
     }
 }
 impl VenueTransport for Transport {
@@ -1430,9 +2548,19 @@ impl VenueTransport for Transport {
 impl Drop for Transport {
     fn drop(&mut self) {
         self.client.stopping.store(true, Ordering::Release);
+        // Stop the user stream before the scheduler/client are released: no
+        // new hint can enter once `stopping` is set. Dropping `UserStream`
+        // sets its stop flag, joins the reader/dispatcher and closes the socket.
+        if let Ok(mut stream) = self.stream.lock() {
+            stream.take();
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "transport_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "h1_tests.rs"]
+mod h1_tests;

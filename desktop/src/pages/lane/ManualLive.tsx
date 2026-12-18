@@ -1,9 +1,11 @@
-import { PrivateRecords } from "./OrderActivity";
+import { AccountActivity } from "./OrderActivity";
 import { useEffect, useRef, useState } from "react";
-import { ticketMarket, orderTemplate, listProposals, readProposal, archiveProposal } from "../../api";
+import { useQueryClient } from "@tanstack/react-query";
+import { ticketMarket, listProposals, readProposal, archiveProposal } from "../../api";
 import { TradingRecords } from "./TradingRecords";
-import { importStrategyFile, manualLiveReview, manualLiveConfirm, type ManualLiveReview } from "../../api";
+import { importStrategyFile, manualLiveReview, manualLiveConfirm, operatorContract, type ManualLiveReview } from "../../api";
 import type { Language } from "../../i18n";
+import { accountStatusLabel, accountStatusTone, faultMessage, missingEvidenceLabel, usePersonalAccountSelection, usePersonalAccounts } from "../../personalAccounts";
 import { ContractManagement, type OperationDraft } from "./ContractManagement";
 
 // Parsing pasted data never contacts an account or starts a service.
@@ -147,6 +149,12 @@ function extractMarket(raw:string):Contract {
   return market;
 }
 
+function suggestedExpiry():string {
+  const until=new Date(Date.now()+24*60*60*1000);
+  const local=until.getTime()-until.getTimezoneOffset()*60000;
+  return new Date(local).toISOString().slice(0,16);
+}
+
 function ProposalInbox({zh,load}:{zh:boolean;load:(text:string,source:string)=>void}) {
   const [rows,setRows]=useState<{id:string;received:number}[]>([]);
   const [error,setError]=useState("");
@@ -184,7 +192,6 @@ export function ManualLive({ language }: { language: Language }) {
   const [text,setText]=useState("");
   const [source,setSource]=useState("");
   const [change,setChange]=useState<OperationDraft>();
-  const [account,setAccount]=useState("");
   const [extra,setExtra]=useState<Values>({});
   const [form,setForm]=useState<Values>({product:"SPOT",side:"BUY",tif:"GTC"});
   const [review,setReview]=useState<ManualLiveReview>();
@@ -195,6 +202,20 @@ export function ManualLive({ language }: { language: Language }) {
   const submitting=useRef<string>("");
   const [staged,setStaged]=useState("");
   const [orderId,setOrderId]=useState(()=>crypto.randomUUID());
+  const queryClient=useQueryClient();
+  const accountsQuery=usePersonalAccounts();
+  const accountRows=accountsQuery.data?.accounts ?? [];
+  const [accountId,chooseAccount]=usePersonalAccountSelection(accountsQuery.data?.accounts);
+  const selectedAccount=accountRows.find(row=>row.account_id===accountId);
+  const activeAccount=selectedAccount??(accountRows.length===1?accountRows[0]:undefined);
+  const ticketDefaults=activeAccount?.ticket_defaults;
+  const boundPolicy=!!(ticketDefaults?.capital && ticketDefaults.max_order && ticketDefaults.fee_upper_bps!=null
+    && (ticketDefaults.venue!=="binance" || (ticketDefaults.max_position_notional
+      && (ticketDefaults.product!=="PERP" || (ticketDefaults.initial_margin_bps!=null && ticketDefaults.maintenance_margin_bps!=null)))));
+  const appliedDefaults=useRef<string|null>(null);
+  const [recovering,setRecovering]=useState(false);
+  const [recoveryNotice,setRecoveryNotice]=useState("");
+  const previousAccount=useRef<string|null>(null);
   const ticket=page==="order", pm=form.product==="PREDICTION_CLAIM";
   let parsed:Contract|undefined, parseError="";
   if (!ticket && text.trim()) {try {parsed=extract(text);} catch(e){parseError=String(e);}}
@@ -209,6 +230,68 @@ export function ManualLive({ language }: { language: Language }) {
   const external=kind==="PYTHON"||kind==="RUST_PROCESS";
   const disabled=busy||attempted||!!review;
   function clear(){setReview(undefined);setMessage("");}
+  useEffect(()=>{
+    if(previousAccount.current===accountId)return;
+    previousAccount.current=accountId;
+    appliedDefaults.current=null;
+    clear();setAttempted(false);setConfirmedTicket(false);setRecoveryNotice("");
+  },[accountId]);
+  function chooseProduct(product:string){
+    const venue=product==="PREDICTION_CLAIM"?"polymarket":"binance";
+    const nativeProduct=product==="PREDICTION_CLAIM"?"PREDICTION_CLAIM":product;
+    if(selectedAccount?.venue!==venue || selectedAccount.product!==nativeProduct){
+      const matching=accountRows.filter(row=>row.venue===venue && row.product===nativeProduct);
+      chooseAccount(matching.length===1?matching[0].account_id:null);
+    }
+  }
+  function draftWithDefaults(v:Values):Values{
+    const d=activeAccount?.ticket_defaults;
+    if(!d || !activeAccount || !boundPolicy)return v;
+    const next:Values={...v,product:d.product,side:v.side??"BUY",
+      capital:d.capital??"",max_order:d.max_order??"",fee_upper_bps:d.fee_upper_bps==null?"":String(d.fee_upper_bps),
+      max_position_notional:d.max_position_notional??"",expires_at:v.expires_at||suggestedExpiry()};
+    if(d.base)next.base=d.base;
+    if(d.quote)next.quote=d.quote;
+    if(d.initial_margin_bps!=null)next.initial_margin_bps=String(d.initial_margin_bps);
+    if(d.maintenance_margin_bps!=null)next.maintenance_margin_bps=String(d.maintenance_margin_bps);
+    if(d.venue==="polymarket" && d.claims.length===1){
+      const claim=d.claims[0];
+      next.lookupId=String(claim.market.id??"");
+      next.market=JSON.stringify(claim.market);
+      next.asset_id=claim.asset_id;
+      next.outcome=choices(claim.market).find(row=>row.id===claim.asset_id)?.name??"";
+      next.tick_size=claim.tick_size;
+      next.fee_upper_bps=String(claim.fee_upper_bps);
+      next.quoteText="";
+    }
+    if(v.product!==d.product || !v.tif)next.tif="GTC";
+    return next;
+  }
+  useEffect(()=>{
+    const d=activeAccount?.ticket_defaults;
+    if(!d || !activeAccount || !boundPolicy || appliedDefaults.current===activeAccount.account_id)return;
+    appliedDefaults.current=activeAccount.account_id;
+    setForm(v=>draftWithDefaults(v));
+  },[activeAccount?.account_id,boundPolicy,ticketDefaults]);
+  function newDraft(){
+    clear();setAttempted(false);setConfirmedTicket(false);setOrderId(crypto.randomUUID());setText("");setExtra({});
+    setForm(draftWithDefaults({product:"SPOT",side:"BUY",tif:"GTC",expires_at:suggestedExpiry()}));
+    appliedDefaults.current=activeAccount && boundPolicy ? activeAccount.account_id : null;
+  }
+  async function recoverAccount(){
+    const account=activeAccount?.account_id;
+    if(!account||recovering)return;
+    setRecovering(true);setRecoveryNotice("");
+    try{
+      await operatorContract({id:account,operation:"RESUME_OWNER"});
+      setRecoveryNotice(t("已核对原账户状态。","Original account state checked."));
+      await Promise.all([
+        queryClient.invalidateQueries({queryKey:["personal-accounts"]}),
+        queryClient.invalidateQueries({queryKey:["accounts"]}),
+      ]);
+    }catch(e){setRecoveryNotice(faultMessage(e));}
+    finally{setRecovering(false);}
+  }
   function update(key:string,value:string){
     clear();
     if (ticket) setForm(v=>({...v,[key]:value,...(key==="market"?{asset_id:"",lookupId:"",quoteText:"",tick_size:"",fee_upper_bps:""}:{})}));
@@ -227,31 +310,19 @@ export function ManualLive({ language }: { language: Language }) {
   if (ticket&&pm&&form.market) {try{const m=extractMarket(form.market); outcomes=choices(m);question=String(m.question??m.slug??m.id??"");}catch{parseError=t("请提供包含结果名称与代币 ID 的完整市场 JSON","Market JSON needs outcome names and token IDs");}}
   async function lookup(id:string,token=""){
     setBusy(true);clear();
-    setForm(v=>({...v,asset_id:"",quoteText:"",tick_size:"",fee_upper_bps:"",price:"",quantity:"",total_pusd:""}));
+    setForm(v=>({...v,asset_id:"",quoteText:"",tick_size:"",fee_upper_bps:boundPolicy?(v.fee_upper_bps??""):"",price:"",quantity:"",total_pusd:""}));
     try{
       const data=await ticketMarket(id.trim(),token);
       if(data.market.id!==id.trim()||token!==(data.asset_id??""))throw Error("Market mismatch");
       const market=JSON.stringify(data.market);
       choices(data.market);
-      setForm(v=>({...v,market,lookupId:id.trim(),asset_id:token,tick_size:data.tick_size??"",
-        fee_upper_bps:data.fee_bps??"",price:"",quantity:"",total_pusd:"",
+      const claimed=ticketDefaults?.claims.filter(c=>String(c.market.id)===id.trim()&&(!token||c.asset_id===token))??[];
+      const stored=claimed.length===1?claimed[0]:undefined;
+      setForm(v=>({...v,market,lookupId:id.trim(),asset_id:token,
+        tick_size:stored?.tick_size??data.tick_size??"",
+        fee_upper_bps:stored?String(stored.fee_upper_bps):(data.fee_bps??""),price:"",quantity:"",total_pusd:"",
         quoteText:token?t("买一 ","Bid ")+(data.bids??"—")+t(" · 卖一 "," · Ask ")+(data.asks??"—")+" · "+new Date().toLocaleTimeString():""}));
     }catch(e){setMessage(String(e));}finally{setBusy(false);}
-  }
-  async function reuseTicket(id:string){
-    if (busy || (attempted&&!confirmedTicket)) return;
-    setBusy(true);
-    try {
-      const data=await orderTemplate(id);
-      if (data.id!==id) throw Error(t("订单身份不匹配","Ticket identity mismatch"));
-      const until=new Date(data.expires_at);
-      const local=until.getTime()-until.getTimezoneOffset()*60000;
-      const expires_at=until.getTime()>Date.now()?new Date(local).toISOString().slice(0,16):"";
-      clear();setConfirmedTicket(false);setAttempted(false);setOrderId(crypto.randomUUID());
-      setForm({...data.fields,side:"BUY",tif:data.fields.product==="PREDICTION_CLAIM"?"FAK":"GTC",expires_at});
-      setAccount(data.account);setPage("order");
-      setMessage(t("已带入市场和限额。请重新核对方向、费用、有效期和订单金额。","Market and limits copied. Review side, fees, expiry and size."));
-    } catch(e) {setMessage(String(e));setPage("order");} finally {setBusy(false);}
   }
   async function prepare(){
     setBusy(true);clear();
@@ -260,7 +331,9 @@ export function ManualLive({ language }: { language: Language }) {
       const params={...extra};
       if (params.expires_at) params.expires_at=new Date(params.expires_at).toISOString().replace(".000Z","Z");
       const intent=ticket?orderDraft(form,orderId,zh):complete(parsed!,params);
-      setReview(await manualLiveReview(intent,account.trim()||null,language));
+      const chosen=accountId??(accountRows.length===1?accountRows[0].account_id:null);
+      if(!chosen)throw Error(t("请先选择交易账户；没有账户时请到“设置 → 交易账户”添加。","Choose a trading account first. Add one in Settings → Accounts."));
+      setReview(await manualLiveReview(intent,chosen,language));
     } catch(e){setMessage(String(e));} finally{setBusy(false);}
   }
   async function confirm(){
@@ -271,11 +344,31 @@ export function ManualLive({ language }: { language: Language }) {
     try {
       const reply=await manualLiveConfirm(review.id,review.review_sha256);
       if (reply.status==="PERSONAL_ACCOUNT_ENABLED") {
-        setAttempted(false);setReview(undefined);
+        // Enabling the account is not an order. Recompute the same ticket draft
+        // against the now-enabled owner, so the user confirms one economic order
+        // without re-entering or manually asking for another preview.
+        setAttempted(false);setReview(undefined);submitting.current="";
+        await Promise.all([
+          queryClient.invalidateQueries({queryKey:["personal-accounts"]}),
+          queryClient.invalidateQueries({queryKey:["accounts"]}),
+        ]);
+        if(ticket){
+          try{
+            const intent=orderDraft(form,orderId,zh);
+            const chosen=accountId??(accountRows.length===1?accountRows[0].account_id:null);
+            if(!chosen)throw Error("Account reference unavailable");
+            const next=await manualLiveReview(intent,chosen,language);
+            if(!next.account_only){setReview(next);setMessage(t("账户已启用，尚未提交订单。请核对并确认这一笔。","Account enabled; no order submitted. Review and confirm this order."));return;}
+          }catch(e){
+            setMessage(t("账户已启用，但订单预览未完成；尚未提交。","Account enabled, but the order preview is incomplete; nothing was submitted. ")+String(e));
+            return;
+          }
+        }
+        setReview(undefined);
         setMessage(t("个人账户已启用，尚未提交订单。请重新预览。","Account enabled. No order submitted. Preview the order again."));
         return;
       }
-      setConfirmedTicket(ticket && ["PERSONAL_ORDER_RECEIVED","ARMED","DECIDED","CONTRACT_COMMITTED"].includes(reply.status));
+      setConfirmedTicket(ticket);
       const label=reply.status==="AWAITING_JOURNAL"
         ?t("提交结果待核对。请按原请求号查询，不要重发。","Submission pending verification. Check the original request. Do not resubmit.")
         :reply.status==="PERSONAL_ORDER_RECEIVED"
@@ -311,7 +404,45 @@ export function ManualLive({ language }: { language: Language }) {
     [t("单笔上限","Order cap"),(parsed?.limits as Contract)?.max_order??parsed?.max_order??extra.max_order],
     [t("截止","Expiry"),(parsed?.validity as Contract)?.expires_at??parsed?.expires_at??extra.expires_at]
   ];
+  const unbounded="999999999999999999.99999999";
+  const sourceName=(source:string|null|undefined)=>source==="EXPLICIT"?t("你明确设置","Set explicitly")
+    :source==="TICKET"?t("历史订单带入","Carried from an earlier ticket")
+    :source==="DEFAULT"?t("账户默认","Account default")
+    :source==="UNKNOWN"?t("来源未知，保留原值","Unknown source; original value kept") : t("账户当前值","Current account value");
+  const bounded=(value:string|null|undefined)=>value===unbounded
+    ? t("未设额外本机上限，仅受可用资金与原生风控约束","No extra local ceiling; funds and native risk controls still apply")
+    : value??"—";
+  const policyRows=ticketDefaults?[
+    [t("账户资金上限","Account capital ceiling"),bounded(ticketDefaults.capital),sourceName(ticketDefaults.sources["capital.cap"])],
+    [t("单笔上限","Order cap"),bounded(ticketDefaults.max_order),sourceName(ticketDefaults.sources.max_order_notional)],
+    [t("在途上限","In-flight ceiling"),bounded(ticketDefaults.max_in_flight_notional),sourceName(ticketDefaults.sources.max_in_flight_notional)],
+    [t("最低订单金额","Minimum order"),ticketDefaults.min_order_notional??"—",sourceName(ticketDefaults.sources.min_order_notional)],
+    [t("活动单上限","Open order limit"),ticketDefaults.max_open_orders===Number.MAX_SAFE_INTEGER?t("未设额外上限","No extra limit"):String(ticketDefaults.max_open_orders??"—"),sourceName(ticketDefaults.sources.max_open_orders)],
+    [t("价格带","Price band"),ticketDefaults.price_band_bps==null?t("未启用","Off"):`${ticketDefaults.price_band_bps} bps`,sourceName(ticketDefaults.sources.price_band_bps)],
+    [t("费率上限","Fee ceiling"),ticketDefaults.fee_upper_bps==null?"—":`${ticketDefaults.fee_upper_bps} bps`,t("账户绑定的市场参数","Bound market parameter")],
+  ]:[];
   return <div className="dealing">
+    <section className="panel personal-account-bar" aria-label={t("当前交易账户","Current trading account")}>
+      {accountsQuery.error?<p role="alert" className="error">{faultMessage(accountsQuery.error)}</p>:!accountsQuery.data?<p className="muted small">{t("正在核对交易账户…","Checking trading accounts…")}</p>:accountRows.length===0?
+        <p className="muted small">{t("尚未添加交易账户。请到“设置 → 交易账户”添加。","No trading account yet. Add one in Settings → Accounts.")}</p>:<>
+        {accountRows.length>1?<label>{t("交易账户","Trading account")}<select value={accountId??""} disabled={busy||recovering||(attempted&&!confirmedTicket)} onChange={e=>chooseAccount(e.target.value||null)}>
+          <option value="">{t("按别名选择账户","Choose an account by alias")}</option>
+          {accountRows.map(row=><option key={row.account_id} value={row.account_id}>{row.alias} · {row.venue==="binance"?"Binance":"Polymarket"} · {row.product}</option>)}
+        </select></label>:null}
+        {activeAccount?<div className="toolbar">
+          <span className="muted small">{activeAccount.venue==="binance"?"Binance":"Polymarket"} · {activeAccount.product==="PREDICTION_CLAIM"?"Prediction":activeAccount.product} · <strong>{activeAccount.alias}</strong></span>
+          <span className={`dot ${accountStatusTone(activeAccount)}`} aria-hidden/>
+          <strong>{accountStatusLabel(activeAccount,language)}</strong>
+          {activeAccount.allowed_actions.includes("resume")?<button disabled={recovering||busy} onClick={()=>void recoverAccount()}>{recovering?t("正在恢复…","Connecting…"):t("连接 / 恢复账户","Connect / restore account")}</button>:null}
+          {activeAccount.service_status==="control_unavailable"?<button className="ghost" disabled={accountsQuery.isFetching||busy} onClick={()=>void accountsQuery.refetch()}>{t("重试查询","Retry query")}</button>:null}
+        </div>:accountRows.length>1?<p className="muted small">{t("请选择本次交易使用的账户。","Choose the account for this trade.")}</p>:null}
+        {activeAccount?.service_status==="control_unavailable"?<p role="alert" className="muted small">{t("无法确认原账户服务状态，未据此启动任何写入者或恢复。","The original account service state could not be confirmed. No writer or recovery was started from that result.")}</p>:null}
+        {activeAccount?.service_status==="emergency_stopped"?<p role="alert" className="muted small">{t("用户紧急停止仍然生效，普通恢复不会解除。","Your emergency stop remains active. Ordinary recovery does not clear it.")}</p>:null}
+        {activeAccount?.service_status==="needs_review"?<p role="alert" className="muted small">{t("需先核对成交或库存；此前不会接受新单。","Reconcile venue history before placing an order.")} {missingEvidenceLabel(activeAccount.missing_evidence,language)}</p>:null}
+        {activeAccount?.service_status==="needs_repair"?<p role="alert" className="muted small">{t("已有绑定待修复；未重建账户或重置余额。","An earlier binding needs repair. No account was rebuilt and balances were not reset.")}</p>:null}
+        {recoveryNotice?<p role="alert" className="error">{recoveryNotice}</p>:null}
+      </>}
+    </section>
     <nav aria-label={t("交易操作","Trading actions")}>
     {Object.entries({order:t("普通下单","Order"),import:t("导入合同","Import contract"),inbox:t("Agent 提案","Agent proposals"),manage:t("我的合同","My contracts"),history:t("交易记录","Activity")}).map(([key,name])=>
       <button key={key} disabled={busy} aria-pressed={page===key} onClick={()=>{if(page!==key){setChange(undefined);setPage(key);if(!attempted)clear();}}}>{name}</button>)}
@@ -321,38 +452,45 @@ export function ManualLive({ language }: { language: Language }) {
       if(proposal.schema==="myrmeon-operation-proposal/1"){
         setChange({...proposal,origin});setPage("manage");return;
       }
-      clear();setText(data);setSource(origin);setAccount("");setExtra({});setStaged("");setPage("import");
-    }}/>:page==="history"?<><PrivateRecords language={language} reuse={busy||attempted&&!confirmedTicket?undefined:reuseTicket}/><TradingRecords language={language} mode="LIVE"/></>:page==="manage"?<ContractManagement language={language} draft={change} submitted={attempted?review?.id:undefined}/>:attempted?
+      clear();setText(data);setSource(origin);setExtra({});setStaged("");setPage("import");
+    }}/>:page==="history"?<><AccountActivity language={language} account={activeAccount?.account_id??null}/><TradingRecords language={language} mode="LIVE"/></>:page==="manage"?<ContractManagement language={language} draft={change} submitted={attempted&&!confirmedTicket?review?.id:undefined}/>:attempted?
     <section className="panel"><h3>{t("提交回执","Submission receipt")}</h3><p>{review?.id}</p><p role="status">{message}</p>
-      <button onClick={()=>setPage("manage")}>{t("核查合同状态","Inspect contract")}</button>
+      {confirmedTicket?<button onClick={()=>setPage("history")}>{t("查看原请求","Check original request")}</button>:<button onClick={()=>setPage("manage")}>{t("核查合同状态","Inspect contract")}</button>}
       {confirmedTicket && ticket && <button disabled={busy} onClick={()=>{
         clear();setAttempted(false);setConfirmedTicket(false);setOrderId(crypto.randomUUID());
         setForm(v=>({...v,price:"",quantity:"",total_pusd:"",cost:""}));
       }}>{t("同一账户再下一单","New order on this account")}</button>}
-      <button className="ghost" disabled={busy} onClick={()=>{clear();setAttempted(false);setOrderId(crypto.randomUUID());setText("");setForm({product:"SPOT",side:"BUY",tif:"GTC"});setExtra({});setAccount("");}}>{t("新建草稿","New draft")}</button></section>:
+      <button className="ghost" disabled={busy} onClick={newDraft}>{t("新建草稿","New draft")}</button></section>:
     <div className="deal-grid">
       <section className="panel"><h2>{title}</h2>
       <fieldset disabled={disabled}>
       {ticket?<>
-        <label className="wide">{t("交易市场","Market")}<select value={form.product} onChange={e=>{const product=e.target.value;setAccount("");clear();setForm({product,side:"BUY",tif:product==="PREDICTION_CLAIM"?"FAK":"GTC"});}}>
-          <option value="SPOT">Binance Spot</option><option value="PERP">Binance USD-M</option><option value="PREDICTION_CLAIM">Polymarket</option></select></label>
+        {boundPolicy?<p className="wide"><strong>{ticketDefaults?.venue==="binance"?(ticketDefaults.product==="PERP"?"Binance USD-M":"Binance Spot"):"Polymarket"} · {ticketDefaults?.instrument??ticketDefaults?.base+" / "+ticketDefaults?.quote}</strong><br/><small>{t("使用所选账户绑定的市场。要切换场所或产品，请在顶部选择另一账户或到设置添加。","Uses the market bound to this account. To change venue or product, select another account above or add one in Settings.")}</small></p>:
+        <label className="wide">{t("交易市场","Market")}<select value={form.product} onChange={e=>{const product=e.target.value;chooseProduct(product);clear();setForm({product,side:"BUY",tif:"GTC"});}}>
+          <option value="SPOT">Binance Spot</option><option value="PERP">Binance USD-M</option><option value="PREDICTION_CLAIM">Polymarket</option></select></label>}
         {pm?<><label>{t("市场编号","Market ID")}<input value={form.lookupId??""} inputMode="numeric" onChange={e=>{clear();setForm(v=>({...v,lookupId:e.target.value,market:"",asset_id:"",quoteText:"",tick_size:"",fee_upper_bps:""}));}}/></label>
         <button type="button" disabled={!form.lookupId} onClick={()=>lookup(form.lookupId)}>{t("读取公开市场","Load public market")}</button>
-        <details className="wide"><summary>{t("或手动输入市场 JSON","Or enter market JSON")}</summary>{field("market")}</details>
-        {question&&<strong className="wide">{question}</strong>}<label>{t("结果方向","Outcome")}<select value={form.asset_id??""} onChange={e=>{const id=e.target.value;if(id&&form.lookupId)void lookup(form.lookupId,id);else update("asset_id",id);}}><option value="">{t("选择结果","Select outcome")}</option>{outcomes.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select></label>{field("tick_size")}{form.quoteText&&form.asset_id&&<small className="wide">{form.quoteText} · {t("仅供参考，核对费率上限及保护价","Snapshot only. Verify fee ceiling and protective price.")}</small>}</>:
-        <>{field("base")}{field("quote")}</>}<label>{t("方向","Side")}<select value={form.side} onChange={e=>update("side",e.target.value)}><option value="BUY">{t("买入","Buy")}</option><option value="SELL">{t("卖出","Sell")}</option></select></label>
+        {!boundPolicy&&<details className="wide"><summary>{t("手动输入市场元数据（高级）","Enter market metadata (advanced)")}</summary>{field("market")}</details>}
+        {question&&<strong className="wide">{question}</strong>}<label>{t("结果方向","Outcome")}<select value={form.asset_id??""} onChange={e=>{const id=e.target.value;if(id&&form.lookupId)void lookup(form.lookupId,id);else update("asset_id",id);}}><option value="">{t("选择结果","Select outcome")}</option>{outcomes.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select></label>{!boundPolicy&&field("tick_size")}{form.quoteText&&form.asset_id&&<small className="wide">{form.quoteText} · {t("公开快照仅供参考；本单仍按账户绑定费率和保护价校验","Public snapshot only. The order is still checked against bound fees and protective bounds.")}</small>}</>:
+        <>{boundPolicy?<p className="wide"><strong>{form.base?.toUpperCase()} / {form.quote?.toUpperCase()}</strong><br/><small>{t("交易对来自所选账户；要更换市场请选择相应账户。","The pair comes from the selected account. Choose the matching account to change market.")}</small></p>:<>{field("base")}{field("quote")}</>}</>}<label>{t("方向","Side")}<select value={form.side} onChange={e=>update("side",e.target.value)}><option value="BUY">{t("买入","Buy")}</option><option value="SELL">{t("卖出","Sell")}</option></select></label>
         <label>{t("交易方式","Order type")}<select value={form.tif} onChange={e=>update("tif",e.target.value)}>{(pm?["FAK","FOK","GTC"]:["MARKET","GTC","IOC","FOK"]).map(k=><option key={k} value={k}>{k==="MARKET"?t("市价","Market"):k==="GTC"?t("限价挂单","Resting limit"):t("立即成交","Immediate")} · {k}</option>)}</select></label>
         <small className="wide">{form.tif==="MARKET"?t("按市场流动性成交，不指定限价，可能有滑点。","No limit price. Slippage possible."):form.tif==="GTC"?t("可立即成交，余量持续挂单，授权到期不会自动撤单。","May fill immediately. Remainder stays open beyond authorization expiry."):form.tif==="FOK"?t("按限价或更优价格全部成交，否则取消。","Fill in full at limit or better, otherwise cancel."):t("按限价或更优价格立即成交，未成交部分取消。","Fill immediately at limit or better. Cancel remainder.")}</small>
         {form.tif!=="MARKET"&&field("price")}{field(budget?"total_pusd":"quantity")}
         {form.product==="PERP"&&<label>{t("仓位控制","Exposure")}<select value={form.reduce_only??"no"} onChange={e=>update("reduce_only",e.target.value)}><option value="no">{t("允许开仓","Allow opening")}</option><option value="yes">{t("只减仓","Reduce only")}</option></select></label>}
         {form.product==="SPOT"&&form.side==="SELL"&&<>{field("cost")}<small>{t("首次导入库存需填写成本。卖出后续订单分账中的持仓请留空。","Enter cost for initial inventory only. Leave blank to sell from the existing ticket book.")}</small></>}
-        <h3 className="wide">{t("资金与限额","Funding and limits")}</h3>
-        {field("capital")}{field("max_order")}{!pm&&field("max_position_notional")}{field("fee_upper_bps")}
-        {form.product==="PERP"&&margins.map(field)}{field("expires_at")}
-        <details className="wide"><summary>{t("高级限额（可选）","Advanced limits (optional)")}</summary>
-          <small>{t("留空沿用已有账户设置。新账户默认不设本机最低金额，活动单 1、价格带 500 bps、定额委托的账户上限默认取分配资金。交易所规则仍生效。","Leave blank to reuse account settings. New accounts have no local minimum by default, one open order, 500 bps band and allocated capital as the default ceiling for bounded tickets. Venue rules still apply.")}</small>
-          {["min_order_notional","max_open_orders","max_in_flight_notional","price_band_bps"].map(field)}
-        </details>
+        <h3 className="wide">{boundPolicy?t("本账户限额（只读）","This account's limits (read-only)"):t("资金与限额","Funding and limits")}</h3>
+        {boundPolicy?<>
+          <dl className="rows wide">{policyRows.map(([k,v,s])=><div key={k}><dt>{k}</dt><dd><strong>{v}</strong><br/><small className="muted">{s}</small></dd></div>)}</dl>
+          <p className="wide muted small">{t("普通订单沿用以上已保存的账户设置，不需要重复填写，也不会因这一单改变。显式限额原样保留；价格带留空即关闭。交易所规则仍生效。","Ordinary orders reuse the saved account settings above. They are not asked again and are not changed by this order. Explicit limits stay exactly as recorded; an empty price band is off. Venue rules still apply.")}</p>
+        </>:<>
+          {field("capital")}{field("max_order")}{!pm&&field("max_position_notional")}{field("fee_upper_bps")}
+          {form.product==="PERP"&&margins.map(field)}
+          <details className="wide"><summary>{t("首次启用时的可选限额","Optional limits for first activation")}</summary>
+            <small>{t("只有你在首次启用个人账户时明确填写，才设置本机最低金额、活动单、在途或价格带；留空表示不额外设置，不会填入零、无穷或猜测的费率。价格带留空就是关闭，不存在默认 500 bps。交易所规则仍生效。","Only values you explicitly enter during first activation set local minimums, open-order, in-flight or price-band limits. Blank means no extra local setting; no zero, infinity or guessed fee is substituted. A blank price band is off, not a default 500 bps. Venue rules still apply.")}</small>
+            {["min_order_notional","max_open_orders","max_in_flight_notional","price_band_bps"].map(field)}
+          </details>
+        </>}
+        {field("expires_at")}
       </>:<>
         <label className="wide">{t("选择合同文件 (.json)","Choose contract (.json)")}<input type="file" accept=".json" onChange={async e=>{
           const file=e.target.files?.[0];if(!file)return;clear();setSource("");setText("");setExtra({});setBusy(true);
@@ -372,7 +510,6 @@ export function ManualLive({ language }: { language: Language }) {
           <button className="deal-primary" disabled={busy} onClick={confirm}>{review.account_only?t("确认启用账户","Enable account"):t("确认并提交","Confirm and submit")}</button>
           <button disabled={busy} className="ghost" onClick={clear}>{t("返回编辑","Edit")}</button></>:<>
           <dl>{info.map(([k,v])=><div key={String(k)}><dt>{String(k)}</dt><dd>{String(v||"—")}</dd></div>)}</dl>
-          <label>{t("账户 ID","Account ID")}<input value={account} disabled={disabled} placeholder={t("只有一个匹配账户时可留空","Optional for a unique match")} onChange={e=>{clear();setAccount(e.target.value);}}/></label>
           <p>{t("检查时不会下单。核对摘要后，由你确认提交。请勿粘贴密钥。","Review sends no order. Confirm after checking the summary. Keep keys out of this form.")}</p>
           <button className="deal-primary" disabled={disabled} onClick={prepare}>{ticket?t("检查订单","Review order"):t("检查合同","Review contract")}</button>
         </>}

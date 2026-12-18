@@ -257,6 +257,7 @@ pub struct ServiceConfig {
     pub quote: String,
     pub fee_bps: Bps,
     pub limits: RiskLimits,
+    pub personal_wallet_cash: bool,
     pub capital: CapitalAuthorization,
     pub capital_management: bool,
     #[cfg(feature = "capital-controlled-fixtures")]
@@ -356,6 +357,34 @@ impl ServiceConfig {
             && self.execution_risk.as_ref().is_some_and(|r|
                 r.str_field("manual_operator")==Ok("personal-order-v1")
                 && r.bool_field("account_watch")==Ok(true) && r.get("manual_exit").is_none())
+    }
+
+    // Watch and recovery must select the same narrow resource policy. This is
+    // evaluated at initialization, never on the order-writing hot path.
+    fn managed_personal_resource_scope(&self) -> bool {
+        self.personal_order_owner()
+            && self.product == Product::PredictionClaim
+            && self.polymarket.is_some()
+            && self.binance.is_none()
+            && self.execution_authorizations.is_empty()
+            && self.managed_personal_without_whole_account_witness()
+    }
+
+    /// A configured whole-account witness remains authoritative. In particular,
+    /// a pinned file is never silently bypassed when it is stale, missing or
+    /// corrupt. The absent optional path (no pin) is the R1 current-resource path.
+    fn managed_personal_without_whole_account_witness(&self) -> bool {
+        let Some(recovery) = self.recovery.as_ref() else { return false; };
+        if recovery.get("account_witness_sha256").is_some() {
+            return false;
+        }
+        match recovery.get("account_witness") {
+            None => true,
+            Some(_) => recovery
+                .str_field("account_witness")
+                .ok()
+                .is_some_and(|path| matches!(Path::new(path).try_exists(), Ok(false))),
+        }
     }
 
     pub(crate) fn personal_books(&self) -> bool {
@@ -629,7 +658,7 @@ impl ServiceConfig {
         {
             return Err(EconError::Unsupported("capital management requires an exclusive native account owner with recovery and no static strategy grants"));
         }
-        Ok(ServiceConfig {
+        let mut parsed = ServiceConfig {
             #[cfg(feature = "interval")]
             interval_paper: value.get("interval_paper").cloned(),
             #[cfg(feature="interval")]
@@ -706,7 +735,24 @@ impl ServiceConfig {
             recovery_approval_file,
             strategy_management: value.config_object("strategy_management")?.cloned(),
             market_sources,
-        })
+            personal_wallet_cash: false,
+        };
+        if parsed.personal_order_owner() {
+            // Preserve explicit and unknown settings. Never infer provenance
+            // from a numeric value alone or rewrite the approved file.
+            if let Some(sources) = value.get("account_policy")
+                .filter(|p| p.str_field("schema")==Ok("personal-policy/1"))
+                .and_then(|p|p.get("sources")) {
+                if sources.str_field("max_open_orders")==Ok("DEFAULT") {
+                    parsed.limits.max_open_orders=9_007_199_254_740_991;
+                }
+                parsed.personal_wallet_cash = parsed.managed_personal_resource_scope()
+                    && sources.str_field("capital.cap")==Ok("DEFAULT")
+                    && value.get("capital").and_then(|v|v.str_field("cap").ok())==Some("999999999999999999.99999999")
+                    && matches!(parsed.allocations.as_slice(), [(_,asset,_)] if asset==&parsed.quote);
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -4067,6 +4113,7 @@ struct Runtime {
     trace: Option<ServiceTrace>,
     max_book_age_ns: Option<i64>,
     run_id: String,
+    writer_instance_id: String,
 }
 
 // Valuation is an owner-side risk check. A newer book received while a
@@ -4217,6 +4264,10 @@ fn write_status(runtime: &Runtime) {
         Some(r) => Json::str(r),
         None => Json::Null,
     })
+    .set("risk_domain", Json::str(runtime.config.risk_domain.clone()))
+    .set("economic_stop_sequence", runtime.core().stop_sequence()
+        .map(|seq| Json::int(seq as i64)).unwrap_or(Json::Null))
+    .set("writer_instance_id", Json::str(runtime.writer_instance_id.clone()))
     .set("scope", Json::str(runtime.config.scope.as_str().to_string()))
     .set(
         "economic_restore_complete",
@@ -5054,12 +5105,19 @@ fn publish_recovery_progress(runtime: &mut Runtime) {
     let durable = runtime.journal.durable_prefix();
     let end = runtime.restore.correction_end;
     let complete = runtime.restore.reconciled_in_memory && durable >= end;
+    let liability_only = runtime.restore.diagnostics.as_ref()
+        .and_then(|value| value.get("recovery_basis"))
+        .and_then(Json::as_str) == Some("PERSONAL_LIABILITY_ONLY");
     if complete {
         runtime.economic_restore_complete = true;
         runtime.restore.restore_complete = true;
         capital::refresh_risk_fence(runtime);
         capital::restore_workers(runtime);
-        runtime.restore.reason = "DURABLE_REPLAY_AND_VENUE_RECONCILIATION_COMPLETE".into();
+        runtime.restore.reason = if liability_only {
+            "PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED".into()
+        } else {
+            "DURABLE_REPLAY_AND_VENUE_RECONCILIATION_COMPLETE".into()
+        };
         write_fault(runtime, runtime.faults.observe("RECOVERY", "FINANCIAL_RECONCILIATION",
             "PROGRESS_CONFIRMED", "RESTORE_CORRECTIONS_DURABLE")
             .set("last_progress", journal_progress(runtime))
@@ -5071,7 +5129,9 @@ fn publish_recovery_progress(runtime: &mut Runtime) {
                     .set("restore_reason", Json::str(&runtime.restore.reason)));
         }
     }
-    let status = if complete { "RESTORED" } else if runtime.restore.reconciled_in_memory { "AWAITING_JOURNAL" } else { "BLOCKED" };
+    let status = if complete {
+        if liability_only { "LIABILITY_RECOVERED" } else { "RESTORED" }
+    } else if runtime.restore.reconciled_in_memory { "AWAITING_JOURNAL" } else { "BLOCKED" };
     let diagnostics = runtime.restore.diagnostics.as_ref().unwrap().clone()
         .set("status", Json::str(status))
         .set("reason", Json::str(&runtime.restore.reason))
@@ -5096,6 +5156,7 @@ fn flush_core_events(runtime: &mut Runtime) {
     for mut batch in runtime.domains.drain_events() {
         if batch.risk_domain == runtime.risk_domain {
             protection::loss::financial(runtime,&batch.events);
+            protection::refresh_resource(runtime);
             if !runtime.protection.guards.active.is_empty() {
                 for id in batch.events.iter().filter_map(|e| e.order_ref) {
                     if exit_guard::sync(runtime,id).is_err() {
@@ -5410,6 +5471,11 @@ fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> boo
                 Json::int(runtime.gateway.auth_generation() as i64),
             )
             .set("send_control", Json::str(runtime.send_control))
+            .set("stop_reason", match runtime.core().stop_reason() {
+                Some(reason) => Json::str(reason),
+                None => Json::Null,
+            })
+            .set("pending_events", Json::int(runtime.journal.pending_events() as i64))
         .set("gateway_stopped", Json::Bool(runtime.gateway.is_stopped()))
             .set(
                 "gateway_claimed",
@@ -9027,6 +9093,12 @@ fn run_lane(
     let authority = AuthorityClockHandle::new(boot.clone());
     let start_mono = authority.now().ticks_ns;
     let start_wall=authority.utc_now_ns();
+    // Binds startup diagnostics to this service process, not just to a reused PID.
+    let writer_instance_id = Digest::of_json(&Json::object()
+        .set("pid", Json::int(std::process::id() as i64))
+        .set("started_utc_ns", Json::int(start_wall))
+        .set("boot_namespace", Json::str(boot.clone()))
+        .set("scope", Json::str(config.scope.as_str()))).hex();
     // Ordinary restart is optional. The OS holds this existing writer's exclusive
     // lease across its entire lifetime and releases it when that process exits.
     let ordinary = config.recovery.as_ref().and_then(|r| r.get("ordinary_paper_restart")).and_then(Json::as_bool) == Some(true);
@@ -9229,19 +9301,64 @@ fn run_lane(
                             (verified_head, verified_digest), &config.status_file.with_extension("economic-checkpoint.json"))
                     }
                 } else {
-                    recovery::restore_with_clock(&recovery_config, &mut core, epoch, &authority, account_source,
-                        Some((verified_head, verified_digest)))
+                    let native_read_only = matches!(config.mode, Mode::Live | Mode::LiveControlled)
+                        && (config.binance.is_some() || config.polymarket.is_some())
+                        && config.recovery.as_ref().and_then(|row| row.get("venue_tape"))
+                            .and_then(|value| value.as_str()).map_or(true, |path| !Path::new(path).exists());
+                    if native_read_only && config.binance.is_some() {
+                        let native = config.binance.as_ref().expect("checked native config");
+                        let mut collect = |kernel: &myrmeon_core::core::EconomicCore| {
+                            crate::binance::collect_recovery_evidence(&config, native, kernel, &authority)
+                        };
+                        recovery::restore_with_clock_collected(
+                            &recovery_config, &mut core, epoch, &authority, account_source,
+                            Some((verified_head, verified_digest)), &mut collect,
+                        )
+                    } else if native_read_only && config.polymarket.is_some() {
+                        #[cfg(feature="polymarket-native")]
+                        {
+                        let native = config.polymarket.as_ref().expect("checked native config");
+                        let mut collect = |kernel: &myrmeon_core::core::EconomicCore| {
+                            crate::polymarket::transport::collect_recovery_evidence_report(&config, native, kernel)
+                        };
+                        recovery::restore_with_clock_collected_report(
+                            &recovery_config, &mut core, epoch, &authority, account_source,
+                            Some((verified_head, verified_digest)), &mut collect,
+                        )
+                        }
+                        #[cfg(not(feature="polymarket-native"))]
+                        {
+                            recovery::restore_with_clock(&recovery_config, &mut core, epoch, &authority, account_source,
+                                Some((verified_head, verified_digest)))
+                        }
+                    } else {
+                        recovery::restore_with_clock(&recovery_config, &mut core, epoch, &authority, account_source,
+                            Some((verified_head, verified_digest)))
+                    }
                 };
                 match restored {
                     Ok(outcome) => {
-                        economic_restore_complete = outcome.restore_complete;
-                        restore.restore_complete = outcome.restore_complete;
-                        restore.reason = outcome.reason.clone();
+                        let managed_personal_recovery = outcome.narrow_personal_recovery_eligible()
+                            && config.managed_personal_resource_scope();
+                        let accepted = outcome.restore_complete || managed_personal_recovery;
+                        economic_restore_complete = accepted;
+                        restore.restore_complete = accepted;
+                        restore.reason = if managed_personal_recovery {
+                            "PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED".into()
+                        } else {
+                            outcome.reason.clone()
+                        };
                         restore.durable_prefix = outcome.durable_prefix;
                         restore.durable_digest = Some(outcome.durable_digest.hex());
-                        restore.reconciled_in_memory = outcome.restore_complete;
+                        restore.reconciled_in_memory = accepted;
                         restore.correction_end = core.seq();
-                        restore.diagnostics = Some(outcome.diagnostics);
+                        let recovery_diagnostics = if managed_personal_recovery {
+                            outcome.diagnostics
+                                .set("recovery_basis", Json::str("PERSONAL_LIABILITY_ONLY"))
+                                .set("status", Json::str("LIABILITY_RECOVERED"))
+                                .set("reason", Json::str("PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED"))
+                        } else { outcome.diagnostics };
+                        restore.diagnostics = Some(recovery_diagnostics);
                         let unverified_margin = outcome.durable_prefix > 0 && config.mode == Mode::Paper && core.paper_margin_policy_source() == "UNVERIFIED";
                         if outcome.durable_prefix > 0 && config.product == Product::Perpetual && (core.perp_params() != config.perp_margin || unverified_margin) {
                             economic_restore_complete=false;
@@ -9306,9 +9423,17 @@ fn run_lane(
             // A durable STOP_EFFECTIVE was replayed: do not emit a second one.
             management_stopped = true;
         } else if stop_present {
-            let mono = authority.now();
-            let logical = LogicalTime::new(timeline.clone(), start_wall.saturating_add(mono.ticks_ns.saturating_sub(start_mono)));
-            core.stop("durable STOP on disk", &logical, &mono)?;
+            // A durable personal maintenance end can precede the atomic stop-file
+            // archive by one crash. The exact Journal STOP→END pair and the still
+            // present matching maintenance record prove that case; do not overwrite
+            // its stop_sequence with a synthetic later STOP or release the gate here.
+            if !personal::durable_maintenance_end_pending_archive(
+                &config, &core, restore.durable_prefix,
+            ) {
+                let mono = authority.now();
+                let logical = LogicalTime::new(timeline.clone(), start_wall.saturating_add(mono.ticks_ns.saturating_sub(start_mono)));
+                core.stop("durable STOP on disk", &logical, &mono)?;
+            }
             management_stopped = true;
         } else if restart {
             // A restart always awaits an approved recovery before the lane may reopen.
@@ -9730,13 +9855,18 @@ fn run_lane(
         restore.reason = "RECOVERY_CORRECTIONS_AWAIT_JOURNAL".into();
     }
     if let Some(diagnostics) = &restore.diagnostics {
-        let status = if restore.restore_complete { "RESTORED" } else if restore.reconciled_in_memory { "AWAITING_JOURNAL" } else { "BLOCKED" };
+        let liability_only = diagnostics.get("recovery_basis")
+            .and_then(Json::as_str) == Some("PERSONAL_LIABILITY_ONLY");
+        let status = if restore.restore_complete {
+            if liability_only { "LIABILITY_RECOVERED" } else { "RESTORED" }
+        } else if restore.reconciled_in_memory { "AWAITING_JOURNAL" } else { "BLOCKED" };
         let _ = jsonutil::save(&config.status_file.with_extension("recovery.json"), &diagnostics.clone()
             .set("status", Json::str(status))
             .set("reason", Json::str(&restore.reason))
             .set("correction_end", Json::int(restore.correction_end as i64))
             .set("verified_durable_prefix", Json::int(restore.durable_prefix as i64))
-            .set("produced_prefix", Json::int(restore.durable_prefix as i64)));
+            .set("produced_prefix", Json::int(restore.durable_prefix as i64))
+            .set("writer_instance_id", Json::str(writer_instance_id.clone())));
     }
     let restored_exit_stop = if restart && core_was_stopped && restore.reconciled_in_memory {
         operator::restored_exit_stop(&config, &core, restore.durable_prefix)
@@ -9858,6 +9988,7 @@ fn run_lane(
                 .ok_or_else(|| EconError::InvalidInput("invalid MYRMEON_EXEC_MAX_BOOK_AGE_NS".into()))?),
         },
         run_id: run_id.clone(),
+        writer_instance_id: writer_instance_id.clone(),
     };
     #[cfg(feature="polymarket-native")]
     if let Some(venue) = ticket_transport {
@@ -10015,6 +10146,7 @@ fn run_lane(
             Json::Bool(trace_dir.as_deref().is_some_and(|value| !value.trim().is_empty())),
         )
         .set("pid", Json::int(std::process::id() as i64));
+    let ready = ready.set("writer_instance_id", Json::str(writer_instance_id.clone()));
     let _ = jsonutil::save(&config.ready_file, &ready);
     write_status(&runtime);
 
@@ -10975,6 +11107,7 @@ mod i05_merge_tests {
             client_namespace: format!("{risk_domain}.run"),
             order_deadline_ns: 60_000_000_000,
             risk_contract_version: "risk/1".into(),
+            personal_wallet_cash:false,
             execution_risk:None,
             balances: vec![("USDT".into(), Cash::parse("10000").unwrap())],
             allocations: vec![(

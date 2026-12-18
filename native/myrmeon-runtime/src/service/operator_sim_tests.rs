@@ -264,6 +264,7 @@ impl Sim {
             trace: None,
             max_book_age_ns: None,
             run_id: "operator-sim".into(),
+            writer_instance_id: "operator-sim-writer".into(),
         };
         // Mirror handle_worker_install for strategies requesting economic inputs.
         let before = rt.core().semantic_digest();
@@ -308,6 +309,10 @@ impl Sim {
 
 fn observe(rt: &mut Runtime, cash: &str, held: Cash) {
     let mut snapshot = Snapshot::default();
+    // This fixture stands in for an adapter that has completed the wallet
+    // open-order page read; the page is simply empty at this observation cut.
+    // (The managed-personal resource lane requires an attested complete page.)
+    snapshot.pm_orders_observed = true;
     snapshot
         .balance(&rt.config.quote, Cash::parse(cash).unwrap(), Cash::ZERO)
         .unwrap();
@@ -324,6 +329,130 @@ fn observe(rt: &mut Runtime, cash: &str, held: Cash) {
         snapshot.balance(&rt.config.base, held, Cash::ZERO).unwrap();
     }
     protection::init(rt, Some(Box::new(move |_| Ok(snapshot.clone())))).unwrap();
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+fn observe_with_cut(rt: &mut Runtime, cash: &str, held: Cash) {
+    let mut snapshot = Snapshot::default();
+    snapshot.pm_orders_observed = true;
+    snapshot
+        .balance(&rt.config.quote, Cash::parse(cash).unwrap(), Cash::ZERO)
+        .unwrap();
+    snapshot
+        .balance(&rt.config.base, held, Cash::ZERO)
+        .unwrap();
+    snapshot.pm_cut = Some(crate::account_watch::BalanceCut {
+        wallet: "0x00000000000000000000000000000000000000aa".into(),
+        chain_id: 137,
+        block_number: 100,
+        block_hash: format!("0x{}", "ab".repeat(32)),
+        claims: BTreeMap::from([(rt.config.base.clone(), "123".into())]),
+    });
+    let height = std::sync::atomic::AtomicU64::new(100);
+    protection::init(rt, Some(Box::new(move |_| {
+        let mut read = snapshot.clone();
+        let cut = read.pm_cut.as_mut().unwrap();
+        cut.block_number = height.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cut.block_hash = format!("0x{:064x}", cut.block_number);
+        Ok(read)
+    }))).unwrap();
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+fn pump_watch(rt: &mut Runtime, millis: u64) {
+    let until = Instant::now() + Duration::from_millis(millis);
+    while Instant::now() < until {
+        protection::tick(rt);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+fn inventory_terms(side: &str) -> Json {
+    Json::object().set(
+        "order",
+        Json::object()
+            .set("product", Json::str("PREDICTION_CLAIM"))
+            .set("instrument", Json::str(CLAIM))
+            .set("side", Json::str(side)),
+    )
+}
+
+/// Scripted account read whose finalized cut advances on every dispatch, as a
+/// real adapter reads a new block each time. The snapshot can be replaced
+/// between phases to reflect wallet state after a newly booked fill.
+#[cfg(feature = "capital-controlled-fixtures")]
+struct CutRead {
+    snapshot: Arc<Mutex<Snapshot>>,
+    height: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+impl CutRead {
+    fn new(snapshot: Snapshot) -> Self {
+        Self {
+            snapshot: Arc::new(Mutex::new(snapshot)),
+            height: Arc::new(AtomicU64::new(100)),
+        }
+    }
+
+    fn publish(&self, snapshot: Snapshot) {
+        *self.snapshot.lock().unwrap() = snapshot;
+    }
+
+    fn install(&self, rt: &mut Runtime) {
+        let snapshot = self.snapshot.clone();
+        let height = self.height.clone();
+        protection::init(
+            rt,
+            Some(Box::new(move |_| {
+                let mut read = snapshot.lock().unwrap().clone();
+                let number = height.fetch_add(1, Ordering::Relaxed);
+                let cut = read.pm_cut.as_mut().unwrap();
+                cut.block_number = number;
+                cut.block_hash = format!("0x{number:064x}");
+                Ok(read)
+            })),
+        )
+        .unwrap();
+    }
+}
+
+/// Balance cut used by the scripted account read. The concrete block number
+/// and hash are assigned by `CutRead::install` for each dispatch.
+#[cfg(feature = "capital-controlled-fixtures")]
+fn cut_snapshot(rt: &Runtime, cash: Cash, held: Cash) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    snapshot.pm_orders_observed = true;
+    snapshot
+        .balance(&rt.config.quote, cash, Cash::ZERO)
+        .unwrap();
+    snapshot
+        .balance(&rt.config.base, held, Cash::ZERO)
+        .unwrap();
+    let claims = BTreeMap::from([(rt.config.base.clone(), "123".to_owned())]);
+    snapshot.pm_claim_assets = claims.clone();
+    snapshot.pm_cut = Some(crate::account_watch::BalanceCut {
+        wallet: "0x00000000000000000000000000000000000000aa".into(),
+        chain_id: 137,
+        block_number: 100,
+        block_hash: format!("0x{:064x}", 100),
+        claims,
+    });
+    snapshot
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+fn wallet_claim_row(id: &str, side: &str, size: &str, filled: &str, price: &str) -> Json {
+    Json::object()
+        .set("id", Json::str(id))
+        .set("status", Json::str("LIVE"))
+        .set("side", Json::str(side))
+        .set("order_type", Json::str("GTC"))
+        .set("original_size", Json::str(size))
+        .set("size_matched", Json::str(filled))
+        .set("price", Json::str(price))
+        .set("asset_id", Json::str("123"))
 }
 
 fn await_match(rt: &mut Runtime) {
@@ -701,6 +830,253 @@ fn operator_retirement_cancels_opening_only_after_both_acks() {
     operator::finish_if_clear(&mut sim.rt);
     assert!(sim.rt.operator_cancel.is_none());
     assert!(sim.rt.core().active_orders().next().is_some());
+    sim.rt.gateway.shutdown();
+}
+
+/// Hold the first account read across a real Core fill, then let the same
+/// observer recover on a second, independent read. There is no H1 request.
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn r2_crossed_buy_cut_rechecks_without_a_phantom_external_order() {
+    use std::sync::mpsc;
+    let mut sim = Sim::fixture(false, None, true);
+    sim.rt.config.allocations[0].0 = "desk-tickets".into();
+    sim.rt.config.execution_authorizations.clear();
+    sim.rt.config.execution_risk = Some(
+        Json::object()
+            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("account_watch", Json::Bool(true))
+            .set("refresh_ms", Json::int(5000))
+            .set("valid_ms", Json::int(20000)),
+    );
+    sim.rt.config.recovery = Some(Json::object());
+    sim.rt.config.capital_fixture = Some((Digest::of(b"r2-crossing"), sim._scratch.0.clone()));
+    let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&sim.rt.config)).unwrap();
+    sim.rt.domains = domains;
+    sim.rt.risk_domain = lanes.pop().unwrap();
+    sim.rt.gateway.authorize_strategy("desk-tickets");
+    let mut buy = resting_claim(&sim.rt, 1, Side::Buy);
+    if let Action::PlaceNative { qty, .. } = &mut buy.actions[0] {
+        *qty = Qty::parse("10").unwrap();
+    }
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+    let receipt = sim.rt.core_mut().admit_at_trigger_deadline(
+        &buy, &logical, &mono, Some(Price::parse("0.5").unwrap()), deadline,
+    ).unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted);
+    let accepted = accept_order(&mut sim.rt, &receipt.order_refs[0]);
+    flush_core_events(&mut sim.rt);
+    sim.ack();
+
+    let (begun, started) = mpsc::channel();
+    let (publish, inbox) = mpsc::channel::<Snapshot>();
+    let inbox = Mutex::new(inbox);
+    protection::init(&mut sim.rt, Some(Box::new(move |input| {
+        begun.send(input.fills.len()).unwrap();
+        Ok(inbox.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap())
+    }))).unwrap();
+    protection::tick(&mut sim.rt);
+    assert_eq!(started.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+
+    let native = format!("137:0x{:064x}:0", 187);
+    let six = Cash::parse("6").unwrap();
+    apply_sale_report(&mut sim.rt, VenueReport {
+        kind: VenueReportKind::PartiallyFilled, qty: Qty::parse("6").unwrap(),
+        gross_quote: Some(Cash::parse("3").unwrap()),
+        native_trade_id: Some(native.clone()), ..accepted
+    });
+    flush_core_events(&mut sim.rt);
+    sim.ack();
+    let order = sim.rt.core().order(&receipt.order_refs[0].logical_order_id).unwrap();
+    assert_eq!(order.filled_qty, six);
+    assert_eq!(order.fills.len(), 1);
+    let venue = order.venue_order_id.clone().unwrap();
+    let cash = sim.rt.core().ledger().total(&AssetId::new(&sim.rt.config.quote).unwrap()).unwrap();
+    let mut page = cut_snapshot(&sim.rt, cash, six);
+    page.pm_open_order(CLAIM, &venue, &wallet_claim_row(&venue, "BUY", "10", "6", "0.5")).unwrap();
+    page.pm_own_verified.insert((CLAIM.to_owned(), venue.clone()), Some(six));
+    // First dispatch did not know the fill. Do not add receipt coverage to it.
+    publish.send(page.clone()).unwrap();
+    let cut = page.pm_cut.as_mut().unwrap();
+    cut.block_number = 101;
+    cut.block_hash = format!("0x{:064x}", 101);
+    page.pm_fill_coverage.insert(native.clone(), crate::account_watch::FillCoverage {
+        native_trade_id: native, tx_hash: format!("0x{:064x}", 187), log_index: 0,
+        block_number: 100, block_hash: format!("0x{:064x}", 100),
+        wallet: "0x00000000000000000000000000000000000000aa".into(),
+        chain_id: 137, asset_id: "123".into(), order_hash: venue, side: Side::Buy,
+        shares: six, gross_quote: Cash::parse("3").unwrap(), fee: order.fills[0].fee,
+        fee_asset: order.fills[0].fee_asset.as_str().to_owned(),
+    });
+    // Hold the second read as well, so slow CI cannot skip the stale state.
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        protection::tick(&mut sim.rt);
+        if let Ok(fills) = started.try_recv() {
+            assert_eq!(fills, 1);
+            break;
+        }
+        assert!(Instant::now() < until, "no expedited recheck before 5s normal refresh");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = sim.rt.protection.status(&sim.rt);
+    let view = status.get("resource").unwrap();
+    assert_eq!(view.int_field("external_count"), Ok(0));
+    assert!(view.get("external_holds").unwrap().as_object().unwrap().is_empty());
+    assert!(view.int_field("end_sequence").unwrap() > view.int_field("start_sequence").unwrap());
+    assert_eq!(protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")),
+               Some("ACCOUNT_RESOURCE_STALE"));
+    publish.send(page).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        protection::tick(&mut sim.rt);
+        if protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")).is_none() { break; }
+        assert!(Instant::now() < until, "fresh observation did not restore inventory");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = sim.rt.protection.status(&sim.rt);
+    let view = status.get("resource").unwrap();
+    assert_eq!(view.int_field("external_count"), Ok(0));
+    assert_eq!(view.get("ceilings").unwrap().get("desk-tickets").unwrap().str_field(CLAIM), Ok("6"));
+    assert_eq!(sim.rt.core().order(&receipt.order_refs[0].logical_order_id).unwrap().fills.len(), 1);
+    sim.rt.gateway.shutdown();
+}
+
+/// V02: a synchronized account is not the same as one action being ready.
+/// When a fresh observation contains the shared quote but not the targeted
+/// outcome asset, PREVIEW, admission and the final Gateway write fence all
+/// refuse the dependent BUY with the same asset-specific reason, while the
+/// readiness projection still reports the account sync as successful.
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn v02_missing_target_asset_denies_preview_admission_and_final_write_consistently() {
+    let mut sim = Sim::fixture(false, None, true);
+    sim.rt.config.allocations[0].0 = "desk-tickets".into();
+    sim.rt.config.execution_authorizations.clear();
+    sim.rt.config.execution_risk = Some(
+        Json::object()
+            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("account_watch", Json::Bool(true))
+            .set("refresh_ms", Json::int(5000))
+            .set("valid_ms", Json::int(20000)),
+    );
+    sim.rt.config.recovery = Some(Json::object());
+    sim.rt.config.capital_fixture = Some((Digest::of(b"v02-missing-target"), sim._scratch.0.clone()));
+    let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&sim.rt.config)).unwrap();
+    sim.rt.domains = domains;
+    sim.rt.risk_domain = lanes.pop().unwrap();
+    sim.rt.gateway.authorize_strategy("desk-tickets");
+
+    // A fresh, complete account read that contains the shared quote balance
+    // but not the outcome token this BUY targets.
+    let mut snapshot = Snapshot::default();
+    snapshot.pm_orders_observed = true;
+    snapshot
+        .balance("pUSD", Cash::parse("10000").unwrap(), Cash::ZERO)
+        .unwrap();
+    snapshot.pm_cut = Some(crate::account_watch::BalanceCut {
+        wallet: "0x00000000000000000000000000000000000000aa".into(),
+        chain_id: 137,
+        block_number: 100,
+        block_hash: format!("0x{:064x}", 100),
+        claims: BTreeMap::from([(CLAIM.to_owned(), "123".into())]),
+    });
+    let read = CutRead::new(snapshot);
+    read.install(&mut sim.rt);
+    protection::tick(&mut sim.rt);
+    pump_watch(&mut sim.rt, 450);
+
+    let terms = Json::object().set(
+        "order",
+        Json::object()
+            .set("product", Json::str("PREDICTION_CLAIM"))
+            .set("instrument", Json::str(CLAIM))
+            .set("side", Json::str("BUY"))
+            .set("order_type", Json::str("GTC"))
+            .set("quantity_kind", Json::str("SHARES"))
+            .set("quantity", Json::str("10"))
+            .set("price", Json::str("0.5"))
+            .set("fee_upper_bps", Json::int(0)),
+    );
+    let expected = Some("ACCOUNT_RESOURCE_UNOBSERVED");
+    // PREVIEW gate (personal::dispatch calls only this function for PREVIEW).
+    assert_eq!(protection::inventory_terms_deny(&sim.rt, &terms), expected);
+    // Admission gate.
+    assert_eq!(
+        protection::personal_terms_resource_deny(
+            &sim.rt,
+            &StrategyId::new("desk-tickets").unwrap(),
+            &terms,
+            Price::parse("0.5").unwrap(),
+        ),
+        expected
+    );
+    // The readiness projection separates successful sync from action readiness
+    // and names each dependency asset, version and reason.
+    let readiness = protection::action_readiness(&sim.rt, &terms);
+    assert_eq!(readiness.bool_field("sync_ready"), Ok(true));
+    assert_eq!(readiness.bool_field("action_ready"), Ok(false));
+    assert_eq!(
+        readiness.str_field("action_reason"),
+        Ok("ACCOUNT_RESOURCE_UNOBSERVED")
+    );
+    let rows = readiness.get("assets").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].str_field("role"), Ok("base"));
+    assert_eq!(rows[0].bool_field("observed"), Ok(false));
+    assert_eq!(rows[0].bool_field("ready"), Ok(false));
+    assert_eq!(
+        rows[0].str_field("reason"),
+        Ok("ACCOUNT_RESOURCE_UNOBSERVED")
+    );
+    assert_eq!(rows[1].str_field("role"), Ok("quote"));
+    assert_eq!(rows[1].bool_field("ready"), Ok(true));
+    // The service STATUS carries the same per-asset readiness report.
+    let status = sim.rt.protection.status(&sim.rt);
+    assert_eq!(
+        status.get("readiness").unwrap().bool_field("sync_ready"),
+        Ok(true)
+    );
+    let status_rows = status
+        .get("readiness")
+        .unwrap()
+        .get("assets")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let base = status_rows
+        .iter()
+        .find(|row| row.str_field("asset") == Ok(CLAIM))
+        .expect("base readiness row");
+    assert_eq!(base.bool_field("ready"), Ok(false));
+
+    // Final Gateway write gate: direct Core admission bypasses the earlier
+    // gates only to produce the order reference the writer re-checks.
+    let buy = resting_claim(&sim.rt, 1, Side::Buy);
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+    let receipt = sim
+        .rt
+        .core_mut()
+        .admit_at_trigger_deadline(
+            &buy,
+            &logical,
+            &mono,
+            Some(Price::parse("0.5").unwrap()),
+            deadline,
+        )
+        .unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted);
+    flush_core_events(&mut sim.rt);
+    let now = sim.rt.authority.now().ticks_ns;
+    assert!(!protection::final_write_ready(
+        &sim.rt,
+        &receipt.order_refs[0],
+        now
+    ));
     sim.rt.gateway.shutdown();
 }
 
@@ -1626,3 +2002,384 @@ fn w3_personal_placement_and_bound_cancel() {
     rt.gateway.shutdown();
     assert!(sim.cancels.try_recv().is_err());
 }
+
+/// A sale first admitted after the gap cannot be its cause. The direct
+/// Core admission here deliberately bypasses the Gateway to exercise replay
+/// against an unrelated, real local booking of exactly the missing amount.
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn b1_later_own_sale_and_top_up_never_resolve_the_original_gap() {
+    let inventory = Some((Cash::parse("6").unwrap(), Cash::parse("6").unwrap()));
+    let mut sim = Sim::fixture(false, inventory, true);
+    sim.rt.config.allocations[0].0 = "desk-tickets".into();
+    if let Some(row) = sim.rt.config.inventory.get_mut(0) {
+        row.0 = "desk-tickets".into();
+    }
+    sim.rt.config.execution_authorizations.clear();
+    sim.rt.config.execution_risk = Some(
+        Json::object()
+            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("account_watch", Json::Bool(true))
+            .set("refresh_ms", Json::int(5000))
+            .set("valid_ms", Json::int(20000)),
+    );
+    sim.rt.config.recovery = Some(Json::object());
+    sim.rt.config.capital_fixture = Some((Digest::of(b"b1-resolve"), sim._scratch.0.clone()));
+    let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&sim.rt.config)).unwrap();
+    sim.rt.domains = domains;
+    sim.rt.risk_domain = lanes.pop().unwrap();
+    assert!(sim.rt.config.personal_order_owner());
+    sim.rt.gateway.authorize_strategy("desk-tickets");
+    let scope = format!(
+        "account-inventory/{}/{}",
+        sim.rt.config.risk_domain, sim.rt.config.base
+    );
+
+    // First clean sample: mismatch 6 vs 4 → pending only, no durable record.
+    observe_with_cut(&mut sim.rt, "10000", Cash::parse("4").unwrap());
+    protection::tick(&mut sim.rt);
+    pump_watch(&mut sim.rt, 400);
+    assert!(sim.rt.core().risk_record(&scope).is_none());
+    assert_eq!(
+        protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")),
+        Some("ACCOUNT_INVENTORY_RECHECK")
+    );
+    // Second independent clean observation (later read time, same asset
+    // version) confirms and journals ACTIVE through the existing risk stream.
+    pump_watch(&mut sim.rt, 5_400);
+    let active = sim.rt.core().risk_record(&scope).expect("ACTIVE risk record");
+    assert_eq!(
+        active.get("value").unwrap().str_field("state"),
+        Ok("ACTIVE")
+    );
+    sim.ack();
+    pump_watch(&mut sim.rt, 250);
+    assert_eq!(
+        protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")),
+        Some("ACCOUNT_INVENTORY_GAP")
+    );
+    // Recharge / top-up alone never removes the confirmed gap.
+    observe_with_cut(&mut sim.rt, "10000", Cash::parse("6").unwrap());
+    pump_watch(&mut sim.rt, 450);
+    assert_eq!(
+        sim.rt.core()
+            .risk_record(&scope)
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .str_field("state"),
+        Ok("ACTIVE")
+    );
+
+    // A subsequent sale reduces ownership 6 → 4, after the original cutoff.
+    let mut sell = resting_claim(&sim.rt, 1, Side::Sell);
+    if let Action::PlaceNative { qty, .. } = &mut sell.actions[0] {
+        *qty = Qty::parse("6").unwrap();
+    }
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+    let receipt = sim.rt
+        .core_mut()
+        .admit_at_trigger_deadline(
+            &sell,
+            &logical,
+            &mono,
+            Some(Price::parse("0.5").unwrap()),
+            deadline,
+        )
+        .unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted);
+    let report = accept_order(&mut sim.rt, &receipt.order_refs[0]);
+    let fill = VenueReport {
+        kind: VenueReportKind::PartiallyFilled,
+        qty: Qty::parse("2").unwrap(),
+        gross_quote: Some(Cash::parse("1").unwrap()),
+        native_trade_id: Some(
+            "137:0x00000000000000000000000000000000000000000000000000000000000000bb:0".into(),
+        ),
+        ..report.clone()
+    };
+    apply_sale_report(&mut sim.rt, fill);
+    flush_core_events(&mut sim.rt);
+    sim.ack();
+    pump_watch(&mut sim.rt, 450);
+    let companion = scope.replacen("account-inventory/", "account-inventory-resolved/", 1);
+    assert!(sim.rt.core().risk_record(&companion).is_none());
+    assert_eq!(sim.rt.core().risk_record(&scope).unwrap()
+        .get("value").unwrap().str_field("state"), Ok("ACTIVE"));
+    // Reinitialize the guard from Core. A balance matching the smaller
+    // holding does not resolve the first case either.
+    observe_with_cut(&mut sim.rt, "10000", Cash::parse("4").unwrap());
+    pump_watch(&mut sim.rt, 450);
+    for side in ["SELL", "BUY"] {
+        assert_eq!(
+            protection::inventory_terms_deny(&sim.rt, &inventory_terms(side)),
+            Some("ACCOUNT_INVENTORY_GAP")
+        );
+    }
+    assert!(sim.rt.core().risk_record(&companion).is_none());
+    sim.rt.gateway.shutdown();
+}
+
+/// An own sell that was already resting when the shortage was first observed
+/// can explain it once its delayed fill is booked under a finalized receipt
+/// from the original cut. That resolution is automatic (no operator command)
+/// but still requires the durable Journal ACK, an explicit recheck phase, and
+/// a later clean observation before the asset becomes usable again.
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn b1_late_fill_of_original_sell_auto_resolves_after_durable_ack_and_fresh_read() {
+    let inventory = Some((Cash::parse("6").unwrap(), Cash::parse("6").unwrap()));
+    let mut sim = Sim::fixture(false, inventory, true);
+    sim.rt.config.allocations[0].0 = "desk-tickets".into();
+    if let Some(row) = sim.rt.config.inventory.get_mut(0) {
+        row.0 = "desk-tickets".into();
+    }
+    sim.rt.config.execution_authorizations.clear();
+    sim.rt.config.execution_risk = Some(
+        Json::object()
+            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("account_watch", Json::Bool(true))
+            .set("refresh_ms", Json::int(5000))
+            .set("valid_ms", Json::int(20000)),
+    );
+    sim.rt.config.recovery = Some(Json::object());
+    sim.rt.config.capital_fixture = Some((Digest::of(b"b1-original-fill"), sim._scratch.0.clone()));
+    let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&sim.rt.config)).unwrap();
+    sim.rt.domains = domains;
+    sim.rt.risk_domain = lanes.pop().unwrap();
+    assert!(sim.rt.config.personal_order_owner());
+    sim.rt.gateway.authorize_strategy("desk-tickets");
+    let scope = format!(
+        "account-inventory/{}/{}",
+        sim.rt.config.risk_domain, sim.rt.config.base
+    );
+    let companion = scope.replacen("account-inventory/", "account-inventory-resolved/", 1);
+
+    // The sell order is already resting at the first clean shortage read: the
+    // six shares are reserved, so attributed ownership is still six while the
+    // wallet balance already shows four.
+    let mut sell = resting_claim(&sim.rt, 1, Side::Sell);
+    if let Action::PlaceNative { qty, .. } = &mut sell.actions[0] {
+        *qty = Qty::parse("6").unwrap();
+    }
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+    let receipt = sim
+        .rt
+        .core_mut()
+        .admit_at_trigger_deadline(
+            &sell,
+            &logical,
+            &mono,
+            Some(Price::parse("0.5").unwrap()),
+            deadline,
+        )
+        .unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted);
+    let accepted = accept_order(&mut sim.rt, &receipt.order_refs[0]);
+    flush_core_events(&mut sim.rt);
+    sim.ack();
+
+    // The wallet row still reports zero matched and independent verification
+    // agrees at this cut; only the gross balance already records the shortfall.
+    let mut origin = cut_snapshot(&sim.rt, Cash::parse("10000").unwrap(), Cash::parse("4").unwrap());
+    origin
+        .pm_open_order(
+            CLAIM,
+            "sim-gtc",
+            &wallet_claim_row("sim-gtc", "SELL", "6", "0", "0.5"),
+        )
+        .unwrap();
+    origin.pm_own_verified.insert(
+        (CLAIM.to_owned(), "sim-gtc".to_owned()),
+        Some(Cash::ZERO),
+    );
+    let read = CutRead::new(origin);
+    read.install(&mut sim.rt);
+
+    // First clean sample: mismatch 6 vs 4 is pending only, no durable record.
+    protection::tick(&mut sim.rt);
+    pump_watch(&mut sim.rt, 400);
+    assert!(sim.rt.core().risk_record(&scope).is_none());
+    assert_eq!(
+        protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")),
+        Some("ACCOUNT_INVENTORY_RECHECK")
+    );
+    // Second independent clean cut at a later block confirms the incident and
+    // keeps the already-resting sell order as the only permitted explanation.
+    pump_watch(&mut sim.rt, 5_400);
+    let active = sim.rt.core().risk_record(&scope).expect("ACTIVE risk record");
+    let active_value = active.get("value").unwrap();
+    assert_eq!(active_value.str_field("schema"), Ok("myrmeon-inventory-gap/2"));
+    assert_eq!(active_value.str_field("state"), Ok("ACTIVE"));
+    let sells = active_value
+        .get("origin")
+        .unwrap()
+        .get("sells")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(sells.len(), 1);
+    assert_eq!(sells[0].str_field("order"), Ok("sim-gtc"));
+    sim.ack();
+    pump_watch(&mut sim.rt, 250);
+    assert_eq!(
+        protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")),
+        Some("ACCOUNT_INVENTORY_GAP")
+    );
+
+    // The delayed own fill finally arrives. Its receipt was finalized at the
+    // original cut's block (100), so it can explain that cut's missing shares.
+    let native =
+        "137:0x00000000000000000000000000000000000000000000000000000000000000bb:0".to_owned();
+    apply_sale_report(
+        &mut sim.rt,
+        VenueReport {
+            kind: VenueReportKind::PartiallyFilled,
+            qty: Qty::parse("2").unwrap(),
+            gross_quote: Some(Cash::parse("1").unwrap()),
+            native_trade_id: Some(native.clone()),
+            ..accepted.clone()
+        },
+    );
+    flush_core_events(&mut sim.rt);
+    sim.ack();
+    assert_eq!(
+        sim.rt
+            .core()
+            .order(&receipt.order_refs[0].logical_order_id)
+            .unwrap()
+            .filled_qty,
+        Cash::parse("2").unwrap()
+    );
+
+    // The next observation reports the new wallet row (2 of 6 matched), the
+    // independently verified cumulative and the finalized receipt at block 100.
+    let cash = sim
+        .rt
+        .core()
+        .ledger()
+        .total(&AssetId::new(&sim.rt.config.quote).unwrap())
+        .unwrap();
+    let mut after = cut_snapshot(&sim.rt, cash, Cash::parse("4").unwrap());
+    after
+        .pm_open_order(
+            CLAIM,
+            "sim-gtc",
+            &wallet_claim_row("sim-gtc", "SELL", "6", "2", "0.5"),
+        )
+        .unwrap();
+    after.pm_own_verified.insert(
+        (CLAIM.to_owned(), "sim-gtc".to_owned()),
+        Some(Cash::parse("2").unwrap()),
+    );
+    after.pm_fill_coverage.insert(
+        native.clone(),
+        crate::account_watch::FillCoverage {
+            native_trade_id: native.clone(),
+            tx_hash: "0x00000000000000000000000000000000000000000000000000000000000000bb".into(),
+            log_index: 0,
+            block_number: 100,
+            block_hash: format!("0x{:064x}", 100),
+            wallet: "0x00000000000000000000000000000000000000aa".into(),
+            chain_id: 137,
+            asset_id: "123".into(),
+            order_hash: "sim-gtc".into(),
+            side: Side::Sell,
+            shares: Cash::parse("2").unwrap(),
+            gross_quote: Cash::parse("1").unwrap(),
+            fee: Cash::ZERO,
+            fee_asset: "pUSD".into(),
+        },
+    );
+    read.publish(after);
+    // Reinitialize over the durable ACTIVE record, as a restart would.
+    read.install(&mut sim.rt);
+    protection::tick(&mut sim.rt);
+    pump_watch(&mut sim.rt, 450);
+    // The companion RESOLVED record is written automatically, while the original
+    // ACTIVE incident stays independently addressable.
+    let resolved = sim.rt.core().risk_record(&companion).expect("RESOLVED companion");
+    assert_eq!(
+        resolved.get("value").unwrap().str_field("state"),
+        Ok("RESOLVED")
+    );
+    assert_eq!(
+        resolved
+            .get("value")
+            .unwrap()
+            .get("resolution")
+            .unwrap()
+            .str_field("kind"),
+        Ok("LATE_OWN_FILLS")
+    );
+    assert_eq!(
+        sim.rt
+            .core()
+            .risk_record(&scope)
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .str_field("state"),
+        Ok("ACTIVE")
+    );
+    // Before the Journal ACK the guard keeps the original attribution veto.
+    pump_watch(&mut sim.rt, 250);
+    assert_eq!(
+        protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")),
+        Some("ACCOUNT_INVENTORY_GAP")
+    );
+    // ACK makes the resolution durable: replay only moves this asset to
+    // "awaiting a fresh observation".
+    sim.ack();
+    pump_watch(&mut sim.rt, 250);
+    assert_eq!(
+        protection::inventory_terms_deny(&sim.rt, &inventory_terms("SELL")),
+        Some("ACCOUNT_INVENTORY_RECHECK")
+    );
+    // A later clean cut (observed after the ACK) clears the recheck; no manual
+    // operator command or balance-only shortcut was involved.
+    pump_watch(&mut sim.rt, 5_500);
+    for side in ["SELL", "BUY"] {
+        assert_eq!(
+            protection::inventory_terms_deny(&sim.rt, &inventory_terms(side)),
+            None
+        );
+    }
+    assert_eq!(
+        sim.rt
+            .core()
+            .risk_record(&scope)
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .str_field("state"),
+        Ok("ACTIVE")
+    );
+    assert_eq!(
+        sim.rt
+            .core()
+            .risk_record(&companion)
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .str_field("state"),
+        Ok("RESOLVED")
+    );
+    sim.rt.gateway.shutdown();
+}
+
+#[cfg(test)]
+#[path = "v09_queue_recheck_tests.rs"]
+mod v09_queue_recheck_tests;
+
+#[cfg(test)]
+#[path = "g06_inventory_tests.rs"]
+mod g06_inventory_tests;
+
+#[cfg(test)]
+#[path = "v06_history_tests.rs"]
+mod v06_history_tests;

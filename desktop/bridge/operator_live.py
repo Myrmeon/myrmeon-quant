@@ -11,6 +11,7 @@ import re
 import subprocess
 import threading
 import sys
+import time
 from hashlib import sha256
 from uuid import uuid4
 
@@ -232,10 +233,29 @@ class Operator:
 
     def manage(self, params):
         self.check()
+        action = params.get("operation")
+        if (isinstance(self, PersonalOperator) and action == "RESUME_ACCOUNT"
+                and set(params) == {"id", "operation"}):
+            return self.resume_account(params["id"])
+        if (isinstance(self, PersonalOperator) and action == "RESUME_OWNER"
+                and set(params) == {"id", "operation"}):
+            try:
+                return self.resume_account(params["id"])
+            except ValueError as error:
+                if str(error) != "Account not found":
+                    raise
+                # Not an account id: fall through to a legacy original receipt.
+        if (isinstance(self, PersonalOperator) and action in ("WITHDRAW", "CANCEL")
+                and "account" in params and "request_id" in params):
+            expected = {"account", "request_id", "operation"}
+            if action == "CANCEL":
+                expected |= {"order", "order_revision"}
+            if set(params) != expected:
+                raise ValueError("Invalid account order action fields")
+            return self.account_order_action(params)
         identity = params.get("id")
         if not isinstance(identity, str) or not IDENTITY.fullmatch(identity):
             raise ValueError("Invalid operator reference")
-        action = params.get("operation")
         if action == "HISTORY":
             section, offset = params.get("section"), params.get("offset")
             if (set(params) != {"id","operation","section","offset"} or section not in ("orders","decisions")
@@ -480,6 +500,341 @@ class PersonalOperator(Operator):
                     raise ValueError("Existing callback profile differs")
         return folder
 
+    def _current_activation(self, lane):
+        """Return the one submitted activation receipt bound to this exact live owner."""
+        cli = self.cli()
+        folder = self.root / "manual-contracts"
+        relative = lane.relative_to(self.root).as_posix()
+        try:
+            inspection = cli.document(lane / "live-review.json")["lane"]["lane_sha256"]
+            if not re.fullmatch(r"[0-9a-f]{64}", inspection):
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        matches = []
+        for path in folder.glob("*.review.json"):
+            identity = path.name.removesuffix(".review.json")
+            if not IDENTITY.fullmatch(identity):
+                continue
+            try:
+                recorded = cli.document(path)
+                if (recorded.get("strategy") != "personal-account"
+                        or recorded.get("lane") != relative
+                        or not re.fullmatch(r"[0-9a-f]{64}", str(recorded.get("review", "")))):
+                    continue
+                attempt = cli.document(folder / (identity + ".submitted.json"))
+                if attempt.get("review_sha256") != recorded["review"]:
+                    continue
+                intent = cli.document(folder / (identity + ".json"))
+                pin = ["personal-account/1", inspection, True, intent]
+                if cli.personal_fingerprint(lane, pin) == recorded["review"]:
+                    matches.append(identity)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return matches[0] if len(matches) == 1 else None
+
+    def _binding_for(self, cli, account):
+        """Use the native verified service record; scan history only for old approvals."""
+        configured = account.get("service_config")
+        if configured is None:
+            return cli.desktop_binding(self.root, account)
+        if not isinstance(configured, str) or not configured:
+            raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE")
+        path = Path(configured)
+        try:
+            if not path.is_absolute() or path.name != "service.json" or path.resolve(strict=True) != path:
+                raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE")
+            if not (path.is_relative_to(self.root) or path.is_relative_to(self.config / "live")):
+                raise ValueError("ACCOUNT_SERVICE_RECORD_PATH_DIFFERS")
+        except OSError as error:
+            raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE") from error
+        registered = account.get("registered_revision")
+        if registered is not None and registered != account.get("revision"):
+            raise ValueError("ACCOUNT_SERVICE_RECORD_REVISION_DIFFERS")
+        return path.parent, None
+
+    def accounts(self):
+        """Read-only projection for the single current account card. Never resumes or sends."""
+        cli = self.cli()
+        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=10)
+        rows = []
+        for account in catalogue.get("accounts", []):
+            if not isinstance(account, dict):
+                continue
+            account_id = account.get("account_id")
+            if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
+                continue
+            summary = {
+                "account_id": account_id,
+                "alias": account_id,
+                "venue": account.get("venue"),
+                "product": account.get("product"),
+                "environment": account.get("environment"),
+                "credential_revision": account.get("revision"),
+                "credential_state": account.get("state"),
+                "service_status": "not_enabled",
+                "allowed_actions": [],
+                "recovery_receipt": None,
+                "detail": None,
+                "last_sync_at_ns": None,
+                "service_control": None,
+            }
+            rows.append(summary)
+            if account.get("environment") != "LIVE" or account.get("state") != "CONFIGURED":
+                summary["detail"] = "CREDENTIAL_NOT_CONFIGURED"
+                continue
+            try:
+                lane, replacement = self._binding_for(cli, account)
+            except Exception:
+                lane, replacement = None, None
+                summary["service_status"] = "needs_repair" if account.get("live_enabled") else "not_enabled"
+                summary["detail"] = "BINDING_NOT_UNIQUE_OR_UNREADABLE"
+                continue
+            if lane is None:
+                summary["service_status"] = "needs_repair" if (replacement is not None or account.get("live_enabled")) else "not_enabled"
+                summary["detail"] = "EXISTING_BINDING_REQUIRES_REPAIR" if replacement is not None else None
+                continue
+            try:
+                service = cli.document(lane / "service.json")
+                if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
+                        or service.get("domain", {}).get("account") != account_id
+                        or service.get("venue", {}).get("credential_revision") != account.get("revision")):
+                    summary["service_status"] = "needs_repair"
+                    summary["detail"] = "BINDING_SCOPE_OR_REVISION_DIFFERS"
+                    continue
+            except (OSError, ValueError, TypeError):
+                summary["service_status"] = "needs_repair"
+                summary["detail"] = "BINDING_SCOPE_OR_REVISION_DIFFERS"
+                continue
+            limits = service.get("limits") or {}
+            policy_sources = (service.get("account_policy") or {}).get("sources") or {}
+            claims = []
+            for claim in (service.get("venue") or {}).get("claims") or []:
+                if isinstance(claim, dict) and isinstance(claim.get("market"), dict):
+                    claims.append({key: claim.get(key) for key in
+                                   ("market", "asset_id", "tick_size", "fee_upper_bps")})
+            summary["ticket_defaults"] = {
+                "venue": service.get("domain", {}).get("venue"),
+                "product": service.get("domain", {}).get("product"),
+                "base": service.get("base"),
+                "quote": service.get("quote"),
+                "instrument": service.get("domain", {}).get("instrument"),
+                "capital": (service.get("capital") or {}).get("cap"),
+                "max_order": limits.get("max_order_notional"),
+                "max_position_notional": limits.get("max_position_notional"),
+                "min_order_notional": limits.get("min_order_notional"),
+                "max_in_flight_notional": limits.get("max_in_flight_notional"),
+                "max_open_orders": (cli.PERSONAL_OPEN_UNBOUNDED
+                                    if (service.get("account_policy") or {}).get("schema") == "personal-policy/1"
+                                    and policy_sources.get("max_open_orders") == "DEFAULT"
+                                    else limits.get("max_open_orders")),
+                "price_band_bps": limits.get("price_band_bps"),
+                "fee_upper_bps": service.get("fee_bps"),
+                "initial_margin_bps": (service.get("perp") or {}).get("initial_margin_bps"),
+                "maintenance_margin_bps": (service.get("perp") or {}).get("maintenance_margin_bps"),
+                "sources": {key: policy_sources.get(key) for key in (
+                    "capital.cap", "max_order_notional", "max_in_flight_notional",
+                    "max_open_orders", "min_order_notional", "price_band_bps",
+                    "max_position_notional")},
+                "claims": claims,
+            }
+            try:
+                status = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
+                                    "--action", "status", timeout=3)
+            except subprocess.TimeoutExpired:
+                summary["service_status"] = "control_unavailable"
+                summary["allowed_actions"] = ["retry"]
+                summary["detail"] = "CONTROL_QUERY_TIMEOUT"
+                continue
+            except (OSError, ValueError, subprocess.SubprocessError):
+                summary["service_status"] = "control_unavailable"
+                summary["allowed_actions"] = ["retry"]
+                summary["detail"] = "CONTROL_QUERY_UNVERIFIED"
+                continue
+            responsibilities = status.get("responsibilities") if isinstance(status.get("responsibilities"), dict) else {}
+            risk = responsibilities.get("risk")
+            risk = risk if isinstance(risk, dict) else {}
+            runtime = risk.get("account_runtime")
+            runtime = runtime if isinstance(runtime, dict) else {}
+            watch = risk.get("account_watch")
+            watch = watch if isinstance(watch, dict) else {}
+            # as_of_ns describes the local report, even if the venue query failed.
+            summary["last_sync_at_ns"] = watch.get("last_match_ns")
+            watch_required = service.get("execution_risk", {}).get("account_watch") is True
+            summary["service_control"] = {
+                "send_control": status.get("send_control"),
+                "stopped": status.get("stopped"),
+                "gateway_stopped": status.get("gateway_stopped"),
+                "restore_epoch": status.get("restore_epoch"),
+                "restore_reason": status.get("restore_reason"),
+                "journal_durable": responsibilities.get("journal_durable"),
+                "writer_instance_id": status.get("writer_instance_id"),
+            }
+            reason = status.get("stop_reason")
+            if status.get("economic_restore_complete") is not True:
+                summary["service_status"] = "needs_review"
+                summary["detail"] = status.get("restore_reason") or "ECONOMIC_RESTORE_INCOMPLETE"
+                summary["missing_evidence"] = cli._missing_recovery_evidence(
+                    lane, status.get("restore_epoch"), status.get("writer_instance_id"))
+            elif (status.get("stopped") is True or status.get("gateway_stopped") is True
+                  or status.get("send_control") != "AUTHORIZED"):
+                if isinstance(reason, str) and reason.startswith("maintenance-upgrade-"):
+                    summary["service_status"] = "maintenance_stopped"
+                    summary["allowed_actions"] = ["resume"]
+                    summary["detail"] = "MAINTENANCE_STOP"
+                elif isinstance(reason, str) and "emergency" in reason.lower():
+                    summary["service_status"] = "emergency_stopped"
+                    summary["detail"] = "USER_EMERGENCY_STOP"
+                else:
+                    summary["service_status"] = "stopped"
+                    summary["detail"] = "MANUAL_OR_UNDOCUMENTED_STOP"
+            elif (runtime.get("sync_ready") is not True or risk.get("conflict") is True
+                  or ((watch_required or watch) and watch.get("trusted") is not True)):
+                summary["service_status"] = "sync_unverified"
+                summary["detail"] = runtime.get("sync_reason") or "ACCOUNT_SYNC_UNVERIFIED"
+            else:
+                summary["service_status"] = "available"
+            if summary["allowed_actions"] and summary["service_status"] == "available":
+                summary["allowed_actions"] = []
+        return {"schema": "myrmeon-personal-accounts/1", "accounts": sorted(rows, key=lambda r: r["account_id"])}
+
+    def resume_account(self, account_id):
+        """Explicit recovery for the verified current account, never receipt authority."""
+        if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
+            raise ValueError("Invalid account identity")
+        cli = self.cli()
+        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=10)
+        account = next((row for row in catalogue.get("accounts", [])
+                        if isinstance(row, dict) and row.get("account_id") == account_id), None)
+        if account is None:
+            raise ValueError("Account not found")
+        lane, _replacement = self._binding_for(cli, account)
+        if lane is None:
+            raise ValueError("Current account binding unavailable")
+        service = cli.document(lane / "service.json")
+        if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
+                or service.get("domain", {}).get("account") != account_id
+                or service.get("venue", {}).get("credential_revision") != account.get("revision")):
+            raise ValueError("Binding scope or credential revision differs")
+        cli.resume_personal_account(lane)
+        return {"schema": "myrmeon-personal-resume/1", "account_id": account_id, "status": "OK"}
+
+    def account_order_action(self, params):
+        """Revoke/cancel an original service request identified by account and request id."""
+        cli = self.cli()
+        account_id = params["account"]
+        request_id = params["request_id"]
+        action = params["operation"]
+        if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
+            raise ValueError("Invalid account identity")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+            raise ValueError("Invalid original request identity")
+        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=10)
+        account = next((row for row in catalogue.get("accounts", [])
+                        if isinstance(row, dict) and row.get("account_id") == account_id), None)
+        if account is None:
+            raise ValueError("Account not found")
+        lane, _replacement = self._binding_for(cli, account)
+        if lane is None:
+            raise ValueError("Current account binding unavailable")
+        service = cli.document(lane / "service.json")
+        if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
+                or service.get("domain", {}).get("account") != account_id
+                or service.get("venue", {}).get("credential_revision") != account.get("revision")):
+            raise ValueError("Binding scope or credential revision differs")
+        extra = {}
+        if action == "CANCEL":
+            for field in ("order", "order_revision"):
+                if not isinstance(params.get(field), str) or not re.fullmatch(r"[0-9a-f]{64}", params[field]):
+                    raise ValueError("Invalid original order identity")
+                extra[field] = params[field]
+        return cli.personal_control(lane, action, request_id, **extra)
+
+    def activity(self, account_id, cursor=None, limit=25):
+        """Read-only account-scoped page from the service's personal request/order index."""
+        if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
+            raise ValueError("Invalid account identity")
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("Invalid activity page size")
+        if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 100):
+            raise ValueError("Invalid activity cursor")
+        cli = self.cli()
+        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=10)
+        account = next((row for row in catalogue.get("accounts", [])
+                        if isinstance(row, dict) and row.get("account_id") == account_id), None)
+        if account is None:
+            raise ValueError("Account not found")
+        response = {"schema": "myrmeon-personal-activity/1", "account": account_id,
+                    "orders": [], "requests": [], "complete": False, "unverified": [],
+                    "observed_at_ns": None}
+        try:
+            lane, replacement = self._binding_for(cli, account)
+        except Exception:
+            response["reason"] = "ACCOUNT_BINDING_UNVERIFIED"
+            return response
+        if lane is None:
+            response["reason"] = "NO_CURRENT_ACCOUNT_SERVICE"
+            return response
+        try:
+            service = cli.document(lane / "service.json")
+            if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
+                    or service.get("domain", {}).get("account") != account_id
+                    or service.get("venue", {}).get("credential_revision") != account.get("revision")):
+                response["reason"] = "ACCOUNT_BINDING_UNVERIFIED"
+                return response
+        except (OSError, ValueError, TypeError):
+            response["reason"] = "ACCOUNT_BINDING_UNVERIFIED"
+            return response
+        fields = {"account_id": account_id, "limit": limit}
+        if cursor is not None:
+            fields["cursor"] = cursor
+        try:
+            result = cli.personal_control(lane, "ACCOUNT_ACTIVITY", "activity-" + uuid4().hex, **fields)
+        except subprocess.TimeoutExpired:
+            response["reason"] = "CONTROL_QUERY_TIMEOUT"
+            return response
+        except (OSError, ValueError, subprocess.SubprocessError):
+            response["reason"] = "ACTIVITY_QUERY_UNAVAILABLE"
+            return response
+        # A changed revision invalidates the entire list. Never substitute a new
+        # first page for the caller's next page.
+        if (not isinstance(result, dict) or result.get("status") != "OK"
+                or not isinstance(result.get("requests"), list) or not isinstance(result.get("orders"), list)
+                or not isinstance(result.get("unverified"), list)
+                or type(result.get("complete")) is not bool
+                or type(result.get("revision")) not in (int, str)
+                or not isinstance(result.get("scope"), dict)
+                or result["scope"].get("account") != account_id):
+            response["reason"] = "ACTIVITY_REPLY_INVALID"
+            return response
+        normalized_orders = []
+        for order in result["orders"]:
+            if not isinstance(order, dict):
+                continue
+            row = dict(order)
+            row.setdefault("qty", row.get("quantity"))
+            row.setdefault("filled_qty", row.get("filled"))
+            row.setdefault("native_order", {
+                "time_in_force": row.get("time_in_force"),
+                "order_type": row.get("order_type"),
+            })
+            if row.get("created_logical_ns") is None and row.get("created_ns") is not None:
+                row["created_logical_ns"] = row["created_ns"]
+            normalized_orders.append(row)
+        return {
+            "schema": "myrmeon-personal-activity/1",
+            "account": account_id,
+            "requests": result["requests"],
+            "orders": normalized_orders,
+            "complete": result["complete"],
+            "unverified": result["unverified"],
+            "observed_at_ns": result.get("observed_at_ns"),
+            "revision": str(result["revision"]),
+            "scope": result["scope"],
+            "next_cursor": result.get("next_cursor"),
+            "reason": result.get("reason"),
+        }
+
 
 def public_ticket_market(params):
     from decimal import Decimal, ROUND_CEILING
@@ -538,6 +893,14 @@ def handle(program, action, params):
     if not LOCK.acquire(blocking=False):
         raise ValueError("An operator action is in progress")
     try:
+        if action == "accounts" and not params and isinstance(operator, PersonalOperator):
+            return operator.accounts()
+        if (action == "activity" and "account" in params
+                and set(params) <= {"account", "cursor", "limit"}
+                and isinstance(operator, PersonalOperator)):
+            limit = params.get("limit")
+            return operator.activity(params["account"], params.get("cursor"),
+                                     25 if limit is None else limit)
         if action == "import" and set(params) == {"source", "language", "digest"}:
             return operator.stage_strategy(**params)
         if action == "review" and set(params) in ({"intent", "account"}, {"intent", "account", "language"}):

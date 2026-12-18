@@ -12,12 +12,16 @@ pub mod positions;
 #[cfg(feature = "polymarket-native")]
 pub mod receipt;
 #[cfg(feature = "polymarket-native")]
+pub(crate) mod private_stream;
+#[cfg(feature = "polymarket-native")]
 pub(crate) mod redemption_tx;
 pub mod route;
 #[cfg(feature = "polymarket-native")]
 pub mod signing;
 #[cfg(feature="polymarket-native")]
 pub(crate) mod transport;
+#[cfg(feature = "polymarket-native")]
+pub(crate) mod wake;
 #[cfg(feature = "polymarket-native")]
 pub(crate) mod wallet;
 use myrmeon_core::error::{EconError, Result};

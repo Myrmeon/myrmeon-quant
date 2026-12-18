@@ -2967,7 +2967,12 @@ impl WorkerRuntime {
                 crate::python_worker::observe(&spec,self.config.mode == Mode::Paper,memory,event)?;
                 self.publication_dirty = true;
                 if let Some(trace) = self.trace.as_ref() {
+                    // Diagnostics only: the callback has returned and its new state is
+                    // committed to the Worker's in-memory callback memory. This wall
+                    // timestamp lets an isolated probe bracket callback completion
+                    // against the next cut, without adding a per-fill durable wait.
                     trace.record(Json::object().set("kind", Json::str("STRATEGY_EVENT"))
+                        .set("observed_wall_ns", Json::int(jsonutil::now_ns()))
                         .set("event",event.clone()));
                 }
                 Ok(())

@@ -45,13 +45,29 @@ Beyond this practical goal, Myrmeon grew out of a broader research question: **H
 
 Financial markets offer a particularly challenging environment for exploring this question: conditions change, useful signals can disappear, and the outcome of an experiment is often difficult to interpret. One direction worth pursuing is to give AI agents the freedom to explore, learn, and revise their approaches within an environment that provides reliable financial accounting, clear trading permissions, and sufficient execution performance. Instead of prescribing a particular strategy or research method, Myrmeon aims to provide the infrastructure for that exploration.
 
+By recursive improvement, we mean a process in which people and their AI agents learn together. Agents refine their research methods through experiments and feedback. With each iteration, people learn to ask better questions, guide exploration, weigh evidence, and decide when to change course. Myrmeon aims to make those decisions easy to revisit and improvements possible to verify, so both can carry what they learn into the next experiment.
+
 ## What can you do with Myrmeon?
 
-<p align="center">
-  <img src="assets/01-research-workflow.svg" alt="Examples of tasks for an AI agent: research BTC order flow, develop an adaptive ETH strategy, backtest and paper trade, manage a 500 USDT trading budget, or research Polymarket for eight hours." width="100%">
-</p>
+**Personal trading has three entry points.** An agent can research, backtest and draft a ticket. You choose the account, review the terms and confirm in Myrmeon. Delivery to the inbox only acknowledges receipt of a draft.
 
-Connect Codex or another compatible local agent through MCP and CLI. Describe your research objective in plain language; the agent can work with the available data and tools within your permissions.
+```mermaid
+flowchart TD
+  A[Agent drafts an order or strategy contract] --> B[Push a proposal via MCP]
+  A --> C[Copy the complete JSON]
+  B --> D[Live Trading · Agent proposals]
+  C --> E[Live Trading · Import contract and paste]
+  F[Enter your own order] --> G[Live Trading · Order ticket]
+  D --> H[Select account and review]
+  E --> H
+  G --> H
+  H --> I{Confirm in Myrmeon}
+  I -->|Confirm| J[Native service validates and processes]
+  I -->|Edit| H
+  J --> K[Track the original request and fills]
+```
+
+**Without MCP**, ask an agent for complete JSON following the [contract examples](examples/manual-live/README.md). Copy just the JSON into **Import contract**, review the account, market, side, amount, expiry and strategy permissions, then confirm. Keep credentials out of contracts. After a disconnect, look up the original request before retrying.
 
 ## Quick Start
 
@@ -108,15 +124,13 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 ## Autonomous trading and capital management
 
-**You set the limits. Your agent decides how to work within them.**
-
-With Capital Pool, you choose the account, markets, capital budget, and expiry date. Give an agent a budget to manage, or earmark funds for individual tasks. Agents can allocate capital and deploy new strategy contracts within your authorization, without asking for approval on every trade.
+**You confirm personal trades.** Capital Pool is a separately configured mechanism for allocating strategy budgets. Sending a proposal grants no authority to use a pool, change personal orders or cancel them.
 
 <p align="center">
   <img src="assets/03-capital-management.svg" alt="Example of a 500 USDT budget: 200 allocated independently, 200 managed jointly, and 100 available for future allocations. A 50 percent reinvestment policy splits 20 USDT of confirmed net profit equally between reinvestment and retained profit." width="100%">
 </p>
 
-Agents can place individual trades or run continuous strategies, reinvest all or part of their confirmed net profits, and request additional capital when permitted. Funds can be split among strategies or managed jointly, with parallel execution where the market supports it. The same capital cannot be allocated twice.
+Approved contracts can run independently. A pool can retain or reinvest confirmed net profits according to its policy. Funds can be split among strategies or managed jointly, with parallel execution where the market supports it. The same capital cannot be allocated twice.
 
 Capital Pool is **optional and disabled by default**. If you prefer to approve and deploy each strategy yourself, you do not need a capital pool. See the trading guides below for Live account requirements, permissions, and market-specific rules.
 
@@ -161,11 +175,42 @@ The goal is to build a research process that produces evidence, learns from it, 
 
 ## Architecture
 
-**AI agents do the research and manage strategies. The native engine handles execution.**
+### How live orders run
 
-<p align="center">
-  <img src="assets/04-system-architecture.svg" alt="The research and management layer sits outside the normal native trading path through Reader, Worker, Economic Core, and Gateway. Market archives, Replay, and Journal provide historical data, experiments, and recovery for all three markets." width="100%">
-</p>
+```mermaid
+flowchart LR
+  A[Market reader] --> B[Approved strategy worker]
+  B -->|Decision| C[Native admission and risk]
+  D[User-confirmed personal ticket] --> C
+  C --> E[Core · OMS and reservations]
+  E --> F[Gateway pre-write check]
+  F --> G[Venue]
+  G --> H[Reports and read-only verification]
+  H --> E
+  E --> I[Journal · recovery and deduplication]
+  E --> J[Positions and order state]
+  J --> B
+```
+
+Personal tickets need no research process. Deployed strategies operate within their approved contracts. An unknown write retains its reservation while the engine checks the original identity. Positions update on verified fills.
+
+### Incremental Polymarket personal account updates
+
+```mermaid
+flowchart TD
+  A[Order changes, fills or cancellations] --> B[Core updates order change index]
+  B --> C[Send changes to the background observer]
+  D[Balance cut, complete open orders and receipts] --> C
+  C --> E{Single writer checks versions and evidence}
+  E -->|Verified and settled| F[Retain historical evidence]
+  E -->|Open or uncertain| G[Continue charging exposure]
+  E -->|Version mismatch| H[Reconcile again]
+  F --> I[Refresh outstanding obligations and later edits]
+  G --> I
+  J[Restart · rebuild index from restored state] --> B
+```
+
+Incremental updates reduce repeated history scans on the trading thread. The observer still checks receipts against the current balance cut. External orders affect capacity without creating strategy returns.
 
 The Rust engine separates market data collection, strategy computation, order execution, and persistence. Continuous strategies can react to market data without waiting for AI agents or routine management operations. The desktop app uses Tauri and React, and the local MCP integration uses Python.
 

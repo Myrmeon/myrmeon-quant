@@ -265,6 +265,215 @@ fn spot_full_keeps_order_time_and_enriches_once_from_my_trades() {
     assert_eq!(reports[2].provenance, "binance:myTrades:trade-time");
 }
 
+#[test]
+fn recovery_terminal_witness_keeps_the_validated_fill_and_terminal_identity() {
+    let scope = scope(Product::Spot);
+    let order = NativeOrder::parse(
+        &protocol::approved_venue_order(&approved(Product::Spot), "a"),
+        &scope,
+    )
+    .unwrap();
+    let mut tracker = Tracker::new(order);
+    let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"1","status":"FILLED","transactTime":2000,"fills":[{"tradeId":15,"price":"99","qty":"1","commission":"0.01","commissionAsset":"BNB"}]}"#).unwrap();
+    let page = Json::parse(r#"[{"id":15,"orderId":29,"symbol":"BTCUSDT","isBuyer":true,"time":1997,"price":"99","qty":"1","commission":"0.01","commissionAsset":"BNB"}]"#).unwrap();
+    let mut reports = Vec::new();
+    tracker.order_query_response(&scope, &row, &mut reports).unwrap();
+    tracker.trade_page(&scope, &page, &mut reports).unwrap();
+    assert!(tracker.complete());
+    let witness = tracker.terminal_witness(&scope, &reports).unwrap().unwrap();
+    assert_eq!(witness.cumulative_qty, Qty::parse("1").unwrap());
+    assert_eq!(witness.product, Product::Spot);
+    assert_eq!(witness.report.kind, Kind::Filled);
+    assert_eq!(witness.report.native_trade_id.as_deref(), Some("15"));
+    assert_eq!(witness.report.client_order_id, "fixture-1");
+    assert_eq!(witness.report.venue_order_id, "29");
+}
+
+#[test]
+fn recovery_terminal_witness_requires_terminal_state() {
+    let scope = scope(Product::Spot);
+    let order = NativeOrder::parse(
+        &protocol::approved_venue_order(&approved(Product::Spot), "a"),
+        &scope,
+    )
+    .unwrap();
+    let mut tracker = Tracker::new(order);
+    let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"0","status":"NEW","transactTime":2000}"#).unwrap();
+    let mut reports = Vec::new();
+    tracker.order_query_response(&scope, &row, &mut reports).unwrap();
+    assert!(tracker.terminal_witness(&scope, &reports).unwrap().is_none());
+}
+
+#[test]
+fn recovery_terminal_witness_of_a_partial_expiry_conserves_cumulative_quantity() {
+    let scope = scope(Product::Spot);
+    let order = NativeOrder::parse(
+        &protocol::approved_venue_order(&approved(Product::Spot), "a"),
+        &scope,
+    )
+    .unwrap();
+    let mut tracker = Tracker::new(order);
+    let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"0.4","status":"EXPIRED","transactTime":2000}"#).unwrap();
+    let trade = Json::parse(r#"{"id":15,"orderId":29,"symbol":"BTCUSDT","isBuyer":true,"time":2001,"price":"99","qty":"0.4","commission":"0.01","commissionAsset":"USDT"}"#).unwrap();
+    let mut reports = Vec::new();
+    tracker.order_response(&scope, &row, &mut reports).unwrap();
+    tracker.trade_page(&scope, &Json::array(vec![trade]), &mut reports).unwrap();
+    assert!(tracker.complete());
+    let witness = tracker.terminal_witness(&scope, &reports).unwrap().unwrap();
+    assert_eq!(witness.cumulative_qty, Qty::parse("0.4").unwrap());
+    assert_eq!(witness.report.kind, Kind::Expired);
+    assert_eq!(witness.report.qty, witness.cumulative_qty);
+    assert!(witness.report.native_trade_id.is_none());
+}
+
+#[test]
+fn recovery_terminal_witness_accepts_a_fully_filled_spot_order_list() {
+    let scope = scope(Product::Spot);
+    let order = NativeOrder::parse(
+        &protocol::approved_venue_order(&approved(Product::Spot), "a"),
+        &scope,
+    )
+    .unwrap();
+    let mut tracker = Tracker::new(order);
+    tracker.terminal = true;
+    tracker.cumulative = Qty::parse("1").unwrap();
+    tracker.accounted = tracker.cumulative;
+    let mut report = tracker.report(&scope, Kind::Filled, 2000, "binance:order-list");
+    report.qty = Qty::parse("1").unwrap();
+    report.native_trade_id = Some("15".into());
+    let witness = tracker.terminal_witness(&scope, &[report]).unwrap().unwrap();
+    assert_eq!(witness.cumulative_qty, tracker.cumulative);
+    assert_eq!(witness.report.kind, Kind::Filled);
+}
+
+#[test]
+fn recovery_order_evidence_rebuilds_trade_and_terminal_from_signed_get_pages() {
+    let scope = scope(Product::Spot);
+    let core_native = myrmeon_core::native_order::NativeOrder {
+        order_type: "LIMIT".into(),
+        time_in_force: Some("IOC".into()),
+        ..Default::default()
+    };
+    let order_row = r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"1","status":"FILLED","transactTime":2000,"fills":[{"tradeId":15,"price":"99","qty":"1","commission":"0.01","commissionAsset":"BNB"}]}"#.to_string();
+    let trade_row = r#"[{"id":15,"orderId":29,"symbol":"BTCUSDT","isBuyer":true,"time":1997,"price":"99","qty":"1","commission":"0.01","commissionAsset":"BNB"}]"#.to_string();
+    let (addr, peer) = scripted_order_peer(vec![
+        (
+            "GET",
+            "/api/v3/order",
+            vec![("symbol", "BTCUSDT"), ("origClientOrderId", "fixture-1")],
+            order_row,
+        ),
+        (
+            "GET",
+            "/api/v3/myTrades",
+            vec![
+                ("symbol", "BTCUSDT"),
+                ("orderId", "29"),
+                ("fromId", "0"),
+                ("limit", "1000"),
+            ],
+            trade_row,
+        ),
+    ]);
+    let transport = native_client_with_scope(addr, scope, Arc::new(|_| true));
+    let mut order = myrmeon_core::oms::OrderEntry::install(
+        LogicalOrderId(Digest::of(b"recovery-order")),
+        ClientOrderId::new("fixture", 1).unwrap(),
+        StrategyId::new("fixture").unwrap(),
+        VenueId::new("binance").unwrap(),
+        InstrumentId::new("BTCUSDT").unwrap(),
+        Product::Spot,
+        Side::Buy,
+        Price::parse("100").unwrap(),
+        Cash::parse("1").unwrap(),
+        Cash::parse("100").unwrap(),
+        Cash::ZERO,
+        1,
+        i64::MAX,
+        1,
+    );
+    order.native_order = Some(core_native);
+    let (trades, terminal) =
+        super::recovery::recovery_order_evidence(&transport.client, &order).unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].client_order_id, "fixture-1");
+    assert_eq!(trades[0].venue_order_id, "29");
+    assert_eq!(trades[0].native_trade_id, "15");
+    assert_eq!(trades[0].side, Side::Buy);
+    assert_eq!(trades[0].qty, Qty::parse("1").unwrap());
+    assert_eq!(trades[0].price, Price::parse("99").unwrap());
+    assert_eq!(trades[0].fee, Cash::parse("0.01").unwrap());
+    assert_eq!(trades[0].fee_asset.as_ref().map(AssetId::as_str), Some("BNB"));
+    assert_eq!(trades[0].at_ns, 1_997_000_000);
+    let witness = terminal.unwrap();
+    assert_eq!(witness.cumulative_qty, Qty::parse("1").unwrap());
+    assert_eq!(witness.report.kind, Kind::Filled);
+    assert_eq!(witness.report.venue_order_id, "29");
+    peer.join().unwrap();
+}
+
+#[test]
+fn recovery_order_evidence_reads_usdm_user_trades_without_reclassifying_them() {
+    let scope = scope(Product::Perpetual);
+    let core_native = myrmeon_core::native_order::NativeOrder {
+        order_type: "LIMIT".into(),
+        time_in_force: Some("IOC".into()),
+        ..Default::default()
+    };
+    let order_row = r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"1","status":"FILLED","positionSide":"BOTH","reduceOnly":false,"updateTime":2010}"#.to_string();
+    let trade_row = r#"[{"symbol":"BTCUSDT","orderId":29,"id":103,"price":"99","qty":"1","commission":"0.01","commissionAsset":"USDT","time":2010,"side":"BUY","positionSide":"BOTH"}]"#.to_string();
+    let (addr, peer) = scripted_order_peer(vec![
+        (
+            "GET",
+            "/fapi/v1/order",
+            vec![("symbol", "BTCUSDT"), ("origClientOrderId", "fixture-1")],
+            order_row,
+        ),
+        (
+            "GET",
+            "/fapi/v1/userTrades",
+            vec![
+                ("symbol", "BTCUSDT"),
+                ("orderId", "29"),
+                ("fromId", "0"),
+                ("limit", "1000"),
+            ],
+            trade_row,
+        ),
+    ]);
+    let transport = native_client_with_scope(addr, scope, Arc::new(|_| true));
+    let mut order = myrmeon_core::oms::OrderEntry::install(
+        LogicalOrderId(Digest::of(b"recovery-order-perp")),
+        ClientOrderId::new("fixture", 1).unwrap(),
+        StrategyId::new("fixture").unwrap(),
+        VenueId::new("binance").unwrap(),
+        InstrumentId::new("BTCUSDT").unwrap(),
+        Product::Perpetual,
+        Side::Buy,
+        Price::parse("100").unwrap(),
+        Cash::parse("1").unwrap(),
+        Cash::parse("100").unwrap(),
+        Cash::ZERO,
+        1,
+        i64::MAX,
+        1,
+    );
+    order.native_order = Some(core_native);
+    let (trades, terminal) =
+        super::recovery::recovery_order_evidence(&transport.client, &order).unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].venue_order_id, "29");
+    assert_eq!(trades[0].native_trade_id, "103");
+    assert_eq!(trades[0].side, Side::Buy);
+    assert_eq!(trades[0].fee_asset.as_ref().unwrap().as_str(), "USDT");
+    assert_eq!(trades[0].at_ns, 2_010_000_000);
+    let witness = terminal.unwrap();
+    assert_eq!(witness.product, Product::Perpetual);
+    assert_eq!(witness.cumulative_qty, Qty::parse("1").unwrap());
+    assert_eq!(witness.report.kind, Kind::Filled);
+    peer.join().unwrap();
+}
+
 fn native_client(address: SocketAddr) -> Arc<BinanceTransport> {
     native_client_with_sink(address, Product::Spot, Arc::new(|_| true))
 }

@@ -27,6 +27,8 @@ struct Bridge {
 pub struct BridgeError {
     code: String,
     detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<Value>,
 }
 
 impl BridgeError {
@@ -34,6 +36,7 @@ impl BridgeError {
         BridgeError {
             code: code.to_string(),
             detail: detail.into().chars().take(300).collect(),
+            context: None,
         }
     }
 }
@@ -78,10 +81,14 @@ impl Bridge {
             return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
         }
         let error = reply.get("error").cloned().unwrap_or(Value::Null);
-        Err(BridgeError::new(
+        let mut error = BridgeError::new(
             error.get("code").and_then(Value::as_str).unwrap_or("BRIDGE_FAULT"),
             error.get("detail").and_then(Value::as_str).unwrap_or_default(),
-        ))
+        );
+        if let Some(context) = reply.pointer("/error/context").filter(|value| value.is_object()) {
+            error.context = Some(context.clone());
+        }
+        Err(error)
     }
 }
 
@@ -997,6 +1004,35 @@ async fn manual_live_confirm(id: String, review_sha256: String) -> Result<Value,
     }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
 }
 
+#[tauri::command]
+async fn personal_accounts() -> Result<Value, BridgeError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call("personal.accounts", json!({}))
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
+#[tauri::command]
+async fn personal_activity(account: String, cursor: Option<String>, limit: Option<u32>) -> Result<Value, BridgeError> {
+    if account.is_empty() || account.len() > 64
+        || !account.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+        return Err(BridgeError::new("ACCOUNT_ID_INVALID", "lowercase letters, digits, - and _"));
+    }
+    if cursor.as_ref().is_some_and(|value| value.is_empty() || value.len() > 100) {
+        return Err(BridgeError::new("ACTIVITY_CURSOR_INVALID", "Invalid activity cursor"));
+    }
+    if limit.is_some_and(|value| !(1..=50).contains(&value)) {
+        return Err(BridgeError::new("ACTIVITY_LIMIT_INVALID", "Activity limit must be 1..50"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        let mut params = json!({"account": account});
+        if let Some(cursor) = cursor { params["cursor"] = json!(cursor); }
+        if let Some(limit) = limit { params["limit"] = json!(limit); }
+        bridge.call("personal.activity", params)
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1089,6 +1125,8 @@ pub fn run() {
             accounts_setup_start,
             manual_live_contract,
             contract_inbox,
+            personal_accounts,
+            personal_activity,
             manual_strategy_import,
             manual_live_review,
             manual_live_confirm

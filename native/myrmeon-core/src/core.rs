@@ -544,8 +544,44 @@ mod order_scan_index {
 
     pub(super) type ProjectionKey = (StrategyId, InstrumentId, bool);
 
+    // Derived only. A new lineage on clone, removal or restore forces a cold read.
+    #[derive(Debug, Default)]
+    pub(super) struct Changes {
+        pub(super) origin: std::sync::Arc<()>,
+        pub(super) revision: u64,
+        latest: BTreeMap<LogicalOrderId, u64>,
+        pub(super) edits: BTreeMap<u64, LogicalOrderId>,
+        pub(super) instruments: BTreeMap<InstrumentId, usize>,
+        pub(super) removed: Option<LogicalOrderId>,
+        pub(super) fees: BTreeMap<super::AssetId, usize>,
+    }
+    impl Clone for Changes {
+        fn clone(&self) -> Self {
+            Self { instruments: self.instruments.clone(), fees: self.fees.clone(), ..Self::default() }
+        }
+    }
+    impl Changes {
+        fn detach(&mut self, entry: &OrderEntry) {
+            fn dec<T: Ord>(counts: &mut BTreeMap<T,usize>, k: &T) {
+                let n = counts.get_mut(k).expect("indexed resource");
+                *n -= 1;
+                if *n == 0 { counts.remove(k); }
+            }
+            dec(&mut self.instruments, &entry.instrument);
+            for f in &entry.fills { dec(&mut self.fees, &f.fee_asset); }
+        }
+        fn record(&mut self, id: LogicalOrderId, entry: &OrderEntry) {
+            if self.removed == Some(id) { self.removed = None; }
+            *self.instruments.entry(entry.instrument.clone()).or_default() += 1;
+            for f in &entry.fills { *self.fees.entry(f.fee_asset.clone()).or_default() += 1; }
+            self.revision = self.revision.checked_add(1).expect("order revision exhausted");
+            if let Some(old) = self.latest.insert(id, self.revision) { self.edits.remove(&old); }
+            self.edits.insert(self.revision, id);
+        }
+    }
     #[derive(Debug, Clone, Default)]
     pub(super) struct OrderTable {
+        pub(super) changes: Changes,
         all: BTreeMap<LogicalOrderId, OrderEntry>,
         scan: BTreeSet<LogicalOrderId>,
         discrepancies: BTreeSet<LogicalOrderId>,
@@ -606,9 +642,11 @@ mod order_scan_index {
     impl OrderTable {
         pub(super) fn insert(&mut self, id: LogicalOrderId, entry: OrderEntry) -> Option<OrderEntry> {
             self.projection.get_mut().clear();
+            self.changes.record(id, &entry);
             sync_member(&mut self.scan, id, &entry);
             sync_extra(&mut self.discrepancies, &mut self.estimates, id, &entry);
             if let Some(old) = self.all.get(&id) {
+                self.changes.detach(old);
                 self.buy_fees.adjust(old, false);
             if let Some(v)=self.exposure.as_mut(){v.adjust(old, false);}
                 self.unknown_count -= usize::from(old.state == OrderState::Unknown);
@@ -620,6 +658,14 @@ mod order_scan_index {
         }
         pub(super) fn remove(&mut self, id: &LogicalOrderId) -> Option<OrderEntry> {
             let value = self.all.remove(id)?;
+            // Report application takes and reinserts a row. Do not rebuild
+            // history for this transient removal. A lasting deletion invalidates
+            // the cursor at the next read (or before a second removal).
+            self.changes.detach(&value);
+            if let Some(v) = self.changes.latest.remove(id) { self.changes.edits.remove(&v); }
+            if self.changes.removed.replace(*id).is_some() {
+                self.changes.origin = Default::default();
+            }
             // The projection folds only scan members. Removing a settled archive
             // must not invalidate unrelated strategies' cached order deltas.
             if self.scan.remove(id) { self.projection.get_mut().clear(); }
@@ -632,6 +678,7 @@ mod order_scan_index {
         }
         pub(super) fn clear(&mut self) {
             self.all.clear();
+            self.changes = Changes::default();
             self.scan.clear();
             self.discrepancies.clear();
             self.estimates.clear();
@@ -643,10 +690,11 @@ mod order_scan_index {
         pub(super) fn get_mut(&mut self, id: &LogicalOrderId) -> Option<OrderEdit<'_>> {
             let entry = self.all.get_mut(id)?;
             self.projection.get_mut().clear();
+            self.changes.detach(entry);
             self.buy_fees.adjust(entry, false);
             if let Some(v)=self.exposure.as_mut(){v.adjust(entry, false);}
             self.unknown_count -= usize::from(entry.state == OrderState::Unknown);
-            Some(OrderEdit { id: *id, entry, exposure:&mut self.exposure, scan: &mut self.scan,
+            Some(OrderEdit { changes: &mut self.changes, id: *id, entry, exposure:&mut self.exposure, scan: &mut self.scan,
                 discrepancies: &mut self.discrepancies, estimates: &mut self.estimates,
                 unknown_count: &mut self.unknown_count, buy_fees: &mut self.buy_fees })
         }
@@ -690,6 +738,7 @@ mod order_scan_index {
     // The only mutable-reference entry point updates membership even on early
     // return/error. No state is serialized or independently authoritative.
     pub(super) struct OrderEdit<'a> {
+        changes: &'a mut Changes,
         id: LogicalOrderId,
         exposure: &'a mut Option<Box<super::position_limit::Outstanding>>,
         entry: &'a mut OrderEntry,
@@ -708,6 +757,7 @@ mod order_scan_index {
     }
     impl Drop for OrderEdit<'_> {
         fn drop(&mut self) {
+            self.changes.record(self.id, self.entry);
             sync_member(&mut *self.scan, self.id, &*self.entry);
             sync_extra(&mut *self.discrepancies, &mut *self.estimates, self.id, &*self.entry);
             *self.unknown_count += usize::from(self.entry.state == OrderState::Unknown);
@@ -739,6 +789,17 @@ pub struct EconomicCore {
     orders: OrderTable,
     risk_records: Option<Box<risk_records::Records>>,
     evidence_sequence:u64,
+    /// Latest economic event sequence touching each resource asset.  Derived
+    /// incrementally from emitted/replayed events only; never serialized, so
+    /// existing state digests are unchanged.  A restored core floors every
+    /// asset at `seq`, and replay advances the touched assets from there.
+    asset_versions: std::collections::BTreeMap<AssetId, u64>,
+    asset_version_floor: u64,
+    /// Active orders only. Live report/transport emitters may temporarily
+    /// detach an order. Never derive event fees from the resident fill history.
+    order_instruments: std::collections::BTreeMap<LogicalOrderId, InstrumentId>,
+    #[cfg(test)]
+    asset_version_trace: Option<Vec<(u64, u64, std::collections::BTreeMap<AssetId, u64>)>>,
     position_inventory: Option<Box<position_limit::Inventory>>,
     pending_installs: std::collections::BTreeSet<LogicalOrderId>,
     pending_instruments: std::collections::BTreeMap<InstrumentId,usize>,
@@ -892,6 +953,10 @@ impl EconomicCore {
         if enabled {orders.exposure=Some(Default::default());orders.exposure.as_mut().unwrap().fee=config.fee_bps;}
         Ok(EconomicCore {
             risk_records:None, evidence_sequence:0,
+            asset_versions: Default::default(), asset_version_floor: 0,
+            order_instruments: Default::default(),
+            #[cfg(test)]
+            asset_version_trace: None,
             pending_installs:Default::default(),pending_instruments:Default::default(),
             position_inventory:(enabled && config.descriptor.product!=Product::Perpetual).then(Default::default),
             interval_registry: None,
@@ -1298,6 +1363,21 @@ impl EconomicCore {
         self.client_index
             .get(client_order_id)
             .and_then(|id| self.orders.get(id))
+    }
+
+    pub fn resource_cursor(&self) -> (std::sync::Arc<()>, u64) {
+        let c = &self.orders.changes;
+        (if c.removed.is_some() { Default::default() } else { c.origin.clone() }, c.revision)
+    }
+    pub fn resource_edits(&self, cursor: &(std::sync::Arc<()>, u64))
+        -> Option<impl Iterator<Item = LogicalOrderId> + '_> {
+        let c = &self.orders.changes;
+        (c.removed.is_none() && std::sync::Arc::ptr_eq(&c.origin, &cursor.0) && cursor.1 <= c.revision)
+            .then(|| c.edits.range((std::ops::Bound::Excluded(cursor.1), std::ops::Bound::Unbounded))
+                .map(|(_, id)| *id))
+    }
+    pub fn order_assets(&self) -> (impl Iterator<Item=&InstrumentId>, impl Iterator<Item=&AssetId>) {
+        (self.orders.changes.instruments.keys(), self.orders.changes.fees.keys())
     }
 
     pub fn orders(&self) -> impl Iterator<Item = (&LogicalOrderId, &OrderEntry)> {
@@ -1784,8 +1864,291 @@ impl EconomicCore {
         self.seq
     }
 
+    /// Latest economic event sequence that could change this asset's observed
+    /// balance, reservation or booked fill.  Derived incrementally from event
+    /// scope only; persisted `to_state_json()` output is unchanged, so restored
+    /// cores floor every asset at their durable `seq` until a fresh observation
+    /// is accepted and replay advances the touched assets from there.
+    pub fn asset_version(&self, asset: &AssetId) -> u64 {
+        self.asset_version_floor
+            .max(self.asset_versions.get(asset).copied().unwrap_or(0))
+    }
+
+    /// Snapshot the per-asset evidence versions for a resource read cut.
+    pub fn asset_versions_for(
+        &self,
+        assets: impl IntoIterator<Item = AssetId>,
+    ) -> std::collections::BTreeMap<AssetId, u64> {
+        assets
+            .into_iter()
+            .map(|asset| {
+                let version = self.asset_version(&asset);
+                (asset, version)
+            })
+            .collect()
+    }
+
+    fn active_order_instrument(&self, id: &LogicalOrderId) -> Option<&InstrumentId> {
+        self.order_instruments.get(id).or_else(|| {
+            self.orders
+                .get(id)
+                .filter(|order| !order.state.is_terminal())
+                .map(|order| &order.instrument)
+        })
+    }
+
+    fn add_scope_instrument(
+        &self,
+        out: &mut std::collections::BTreeSet<AssetId>,
+        id: &InstrumentId,
+    ) -> Option<()> {
+        out.insert(self.instrument_base(id)?.clone());
+        out.insert(self.config.quote.clone());
+        Some(())
+    }
+
+    fn add_scope_reserved_fee(
+        &self,
+        out: &mut std::collections::BTreeSet<AssetId>,
+        reserved_fee: Cash,
+    ) {
+        if reserved_fee.is_positive() {
+            self.add_scope_third_fee(out);
+        }
+    }
+
+    fn add_scope_third_fee(&self, out: &mut std::collections::BTreeSet<AssetId>) {
+        if let SpotFeePolicy::Third { asset, .. } = &self.config.descriptor.spot_fees {
+            out.insert(asset.clone());
+        }
+    }
+
+    // Check the facts carried by this event even if its order is cached.
+    // The order may already contain this fill during replay and be detached
+    // during live emission. A fee belongs to its report, never to later ACKs.
+    fn order_event_instrument(&self, event: &DomainEvent) -> Option<InstrumentId> {
+        let mut id = event.order_ref;
+        if let Some(value) = event.payload.get("logical_order_id") {
+            let supplied = LogicalOrderId(Digest::parse_hex(value.as_str()?).ok()?);
+            if id.is_some_and(|existing| existing != supplied) {
+                return None;
+            }
+            id = Some(supplied);
+        }
+        if matches!(event.event_type, DomainEventType::OrderInstalled) {
+            if let Some(value) = event.payload.get("order_id") {
+                if id != Some(LogicalOrderId(Digest::parse_hex(value.as_str()?).ok()?)) {
+                    return None;
+                }
+            }
+        }
+        let mut instrument = id.and_then(|id| self.active_order_instrument(&id)).cloned();
+        for row in [
+            Some(&event.payload),
+            event.payload.get("report"),
+            event.payload.get("economic_fill_id"),
+            event.payload.get("observed"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(value) = row.get("instrument") {
+                let supplied = InstrumentId::new(value.as_str()?).ok()?;
+                if instrument.as_ref().is_some_and(|current| *current != supplied) {
+                    return None;
+                }
+                instrument = Some(supplied);
+            }
+        }
+        instrument
+    }
+
+    /// An empty set proves a control-only event. Unknown scope invalidates
+    /// every asset, including an unregistered prediction instrument.
+    fn event_asset_scope(&self, event: &DomainEvent) -> Option<std::collections::BTreeSet<AssetId>> {
+        use DomainEventType::*;
+        let mut out = std::collections::BTreeSet::new();
+        match event.event_type {
+            StopEffective | PersonalMaintenanceEnded | DecisionRejected | NoOrderRecorded
+            | PaperPerpMarginPolicyInstalled => Some(out),
+            OrderInstalled | ReservationReleased | OrderSent | OrderAcknowledged | TransportInstalled
+            | FillApplied | OrderTerminal | ReconciliationInstalled | RecoveryObserved => {
+                if matches!(event.event_type, RecoveryObserved) {
+                    if event.payload.str_field("disposition").ok()? != "FILL_PENDING" {
+                        return None;
+                    }
+                } else {
+                    event.order_ref?;
+                }
+                self.add_scope_instrument(&mut out, &self.order_event_instrument(event)?)?;
+                if matches!(event.event_type, ReservationReleased | OrderTerminal) {
+                    // Both events can release the third-asset fee reserve even when
+                    // the report names a different fee asset (for example a cancel).
+                    self.add_scope_third_fee(&mut out);
+                }
+                let report = event.payload.get("report");
+                if matches!(event.event_type, FillApplied | RecoveryObserved) {
+                    // Never let an absent or malformed fee ride on a cache hit.
+                    report?.get("fee_asset")?;
+                }
+                for row in [Some(&event.payload), report, event.payload.get("observed")]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(fee) = row.get("fee_asset") {
+                        out.insert(AssetId::new(fee.as_str()?).ok()?);
+                    }
+                }
+                Some(out)
+            }
+            PersonalRequestChanged => {
+                // Only these v1 forms have known resource semantics. An
+                // admission can reserve quote before OrderInstalled is emitted.
+                let terms = event.payload.get("terms")?;
+                if terms.str_field("schema").ok()? != "myrmeon-order-request/1"
+                    || event.order_ref.is_some()
+                {
+                    return None;
+                }
+                let name = terms.get("order")?.str_field("instrument").ok()?;
+                let instrument = InstrumentId::new(name).ok()?;
+                let approval = event.payload.get("approved");
+                let rejection = event.payload.get("rejection");
+                match (event.payload.str_field("request").ok()?, approval, rejection) {
+                    ("WAITING", None, None) => {
+                        self.instrument_base(&instrument)?;
+                        Some(out)
+                    }
+                    ("REJECTED", None, Some(reason)) if !reason.str_field("code").ok()?.is_empty() => {
+                        self.instrument_base(&instrument)?;
+                        Some(out)
+                    }
+                    ("ADMITTED", Some(order), None) => {
+                        if order.str_field("instrument").ok()? != instrument.as_str() {
+                            return None;
+                        }
+                        let approved = ApprovedOrderRef::from_json(order).ok()?;
+                        self.add_scope_instrument(&mut out, &approved.instrument)?;
+                        self.add_scope_reserved_fee(&mut out, approved.reserved_fee);
+                        Some(out)
+                    }
+                    _ => None,
+                }
+            }
+            DecisionAccepted => {
+                let mut complete = true;
+                if let Some(rows) = event.payload.get("orders") {
+                    for row in rows.as_array()? {
+                        let id = LogicalOrderId(Digest::parse_hex(row.as_str()?).ok()?);
+                        match self.active_order_instrument(&id) {
+                            Some(instrument) => {
+                                self.add_scope_instrument(&mut out, instrument)?
+                            }
+                            None => complete = false,
+                        }
+                    }
+                }
+                if let Some(proposal) = event.payload.get("original_proposal") {
+                    for action in proposal.get("actions")?.as_array()? {
+                        self.add_scope_instrument(
+                            &mut out,
+                            &InstrumentId::new(action.str_field("instrument").ok()?).ok()?,
+                        )?;
+                    }
+                }
+                if let Some(receipt) = event.payload.get("receipt") {
+                    // Admission reserves from the receipt before ORDER_INSTALLED
+                    // events materialize the rows, so replay must scope by the same
+                    // durable terms instead of the live-only order table.
+                    let receipt = DecisionReceipt::from_json(receipt).ok()?;
+                    for order_ref in &receipt.order_refs {
+                        self.add_scope_instrument(&mut out, &order_ref.instrument)?;
+                        self.add_scope_reserved_fee(&mut out, order_ref.reserved_fee);
+                    }
+                    complete = true;
+                }
+                (complete && !out.is_empty()).then_some(out)
+            }
+            RiskProtectionChanged => {
+                let scope = event.payload.str_field("scope").ok()?;
+                if let Some(rest) = scope
+                    .strip_prefix("account-inventory/")
+                    .or_else(|| scope.strip_prefix("account-inventory-resolved/"))
+                {
+                    let prefix = format!("{}/", self.config.descriptor.risk_domain);
+                    let asset = rest.strip_prefix(&prefix)?;
+                    if asset.is_empty() || asset.contains('/') {
+                        return None;
+                    }
+                    out.insert(AssetId::new(asset).ok()?);
+                    Some(out)
+                } else if let Some(hex) = scope.strip_prefix("operator-cancel/") {
+                    let id = LogicalOrderId(Digest::parse_hex(hex).ok()?);
+                    self.add_scope_instrument(&mut out, self.active_order_instrument(&id)?)?;
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            ConflictObserved | CapitalManagementInstalled | PersonalMarketRegistered
+            | IntervalPairRegistered => None,
+        }
+    }
+
+    fn note_asset_event(&mut self, event: &DomainEvent) {
+        match self.event_asset_scope(event) {
+            Some(assets) => {
+                for asset in assets {
+                    self.asset_versions.insert(asset, event.sequence);
+                }
+            }
+            None => {
+                self.asset_version_floor = self.asset_version_floor.max(event.sequence);
+            }
+        }
+        if let Some(id) = event.order_ref {
+            // An order can leave the active index without ORDER_TERMINAL: an
+            // under-covered cancel/expiry emits ORDER_ACKNOWLEDGED with a
+            // terminal state, the proven-not-sent reservation release closes
+            // the order, and archiving removes the row outright. Restored
+            // cores already index only non-terminal orders.
+            let terminal_ack = event.event_type == DomainEventType::OrderAcknowledged
+                && matches!(
+                    event.payload.str_field("state").ok(),
+                    Some("FILLED" | "CANCELED" | "REJECTED" | "EXPIRED" | "PROVEN_NOT_SENT")
+                );
+            let released_terminal = event.event_type == DomainEventType::ReservationReleased
+                && event.payload.str_field("reason").ok() == Some("PROVEN_NOT_SENT");
+            let archived = event.event_type == DomainEventType::RecoveryObserved
+                && event.payload.str_field("disposition").ok() == Some("ORDER_ARCHIVED");
+            match event.event_type {
+                DomainEventType::OrderInstalled => {
+                    if let Some(instrument) = self.order_event_instrument(event) {
+                        self.order_instruments.insert(id, instrument);
+                    }
+                }
+                DomainEventType::OrderTerminal => {
+                    self.order_instruments.remove(&id);
+                }
+                _ if terminal_ack || released_terminal || archived => {
+                    self.order_instruments.remove(&id);
+                }
+                _ => {}
+            }
+        }
+        #[cfg(test)]
+        if let Some(trace) = self.asset_version_trace.as_mut() {
+            trace.push((
+                event.sequence,
+                self.asset_version_floor,
+                self.asset_versions.clone(),
+            ));
+        }
+    }
+
     /// Single outbox gate: every emitted event updates the durable replay watermark.
     fn emit(&mut self, event: DomainEvent) {
+        self.note_asset_event(&event);
         self.record_usdm_economic_transition(&event);
         self.last_event_id = Some(event.event_id);
         self.outbox.push(event);
@@ -5585,6 +5948,10 @@ impl EconomicCore {
                 .ok_or_else(|| EconError::InvalidJson("missing behavior".into()))?,
         )?;
         core.seq = state.int_field("seq")? as u64;
+        // Asset versions are not persisted; a restored core cannot know which
+        // assets changed before the checkpoint.  Flooring at `seq` makes every
+        // pre-checkpoint observation stale until a fresh one is accepted.
+        core.asset_version_floor = core.seq;
         core.auth_generation = state.int_field("auth_generation")? as u64;
         if let Some(value) = state.get("personal_requests_v1") {
             core.restore_personal_requests(value)?;
@@ -5709,6 +6076,12 @@ impl EconomicCore {
         if compact && core.compact_state(restored_body.set("digest", Json::str(recorded.hex())))? != *state {
             return Err(EconError::Conflict { what: "noncanonical compact economic state" });
         }
+        core.order_instruments = core
+            .orders
+            .values()
+            .filter(|order| !order.state.is_terminal())
+            .map(|order| (order.id, order.instrument.clone()))
+            .collect();
         Ok(core)
     }
 
@@ -6132,6 +6505,7 @@ impl EconomicCore {
                 what: "replayed financial revision mismatch",
             });
         }
+        self.note_asset_event(event);
         self.record_usdm_economic_transition(event);
         self.seq = event.sequence;
         self.last_event_id = Some(event.event_id);
@@ -6245,8 +6619,8 @@ impl EconomicCore {
                 }
                 Ok(())
             }
+            DomainEventType::ReconciliationInstalled => self.replay_personal_cash(event),
             DomainEventType::OrderSent
-            | DomainEventType::ReconciliationInstalled
             | DomainEventType::NoOrderRecorded => Err(EconError::Unsupported(
                 "event type is not emitted by the economic core",
             )),
@@ -7251,10 +7625,10 @@ mod tests {
         assert_eq!(replay.to_state_json(), state);
         let stable = Json::array(vec![receipt.to_json(), state,
             Json::array(events.iter().map(DomainEvent::to_json).collect())]);
-        // Captured from the original 51da909 implementation with this fixed-clock
-        // scenario before the admission/digest optimizations, not from new output.
+        // 51da909 with only the atl- to myrmeon- schema rename reproduces this
+        // fixed-clock digest byte for byte (pre-rename digest 83521607...).
         assert_eq!(Digest::of_json(&stable).hex(),
-            "8352160786dc24ebb3ead185c2d708f4e56d47bbe0e38f3218b90e59b7986d91");
+            "a6c85a522cf1801b08db7783edee603674158ebce0e141017285b0ffee30478f");
     }
 
     #[test]
@@ -8999,4 +9373,583 @@ mod tests {
         assert_eq!(empty.seq(), 0);
         assert!(empty.drain_events().is_empty());
     }
+
+    #[test]
+    fn asset_versions_are_scoped_incremental_and_replay_identical() {
+        let mut f = fixture();
+        let opening = f.core.to_state_json();
+        let btc = AssetId::new("BTC").unwrap();
+        let usdt = AssetId::new("USDT").unwrap();
+        let other = AssetId::new("OTHER").unwrap();
+        assert_eq!(f.core.asset_version(&btc), 0);
+        f.core.asset_version_trace = Some(Vec::new());
+        drive_live_sequence(&mut f);
+        let btc_after = f.core.asset_version(&btc);
+        let usdt_after = f.core.asset_version(&usdt);
+        assert!(btc_after > 0 && usdt_after > 0);
+        assert_eq!(f.core.asset_version(&other), 0);
+        // A scoped inventory risk event for an unrelated asset bumps only it.
+        let scope = format!(
+            "account-inventory/{}/OTHER",
+            f.core.config().descriptor.risk_domain
+        );
+        f.core
+            .change_risk(
+                &scope,
+                0,
+                "account-observer",
+                "scoped test",
+                None,
+                Json::object().set("schema", Json::str("test")),
+                &f.logical,
+                &f.mono,
+            )
+            .unwrap();
+        assert!(f.core.asset_version(&other) > 0);
+        assert_eq!(f.core.asset_version(&btc), btc_after);
+        assert_eq!(f.core.asset_version(&usdt), usdt_after);
+        // An event whose affected scope cannot be proven falls back to a
+        // whole-account version bump (the previous strict behaviour).
+        f.core
+            .change_risk(
+                "account-watch",
+                0,
+                "account-observer",
+                "unscoped test",
+                None,
+                Json::object().set("latched", Json::Bool(false)),
+                &f.logical,
+                &f.mono,
+            )
+            .unwrap();
+        let live_btc = f.core.asset_version(&btc);
+        let live_usdt = f.core.asset_version(&usdt);
+        let live_other = f.core.asset_version(&other);
+        assert!(live_btc > btc_after);
+        assert_eq!(live_btc, live_usdt);
+        assert_eq!(live_btc, live_other);
+        let events = f.core.drain_events();
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.asset_version_trace = Some(Vec::new());
+        replay.replay_events(&events).unwrap();
+        let live_trace = f.core.asset_version_trace.as_ref().unwrap();
+        let replay_trace = replay.asset_version_trace.as_ref().unwrap();
+        assert_eq!(live_trace.len(), events.len());
+        assert_eq!(replay_trace.len(), events.len());
+        for ((live, replayed), event) in live_trace.iter().zip(replay_trace).zip(events.iter()) {
+            assert_eq!(live.0, event.sequence);
+            assert_eq!(live, replayed, "asset versions at event {}", event.sequence);
+        }
+        assert_eq!(replay.order_instruments, f.core.order_instruments);
+        assert_eq!(replay.asset_version(&btc), live_btc);
+        assert_eq!(replay.asset_version(&usdt), live_usdt);
+        assert_eq!(replay.asset_version(&other), live_other);
+        // The derived index is not serialized: state JSON is unchanged and a
+        // restored core conservatively floors every asset at its durable seq.
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+        let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        assert_eq!(restored.asset_version(&btc), restored.seq());
+        assert_eq!(restored.asset_version(&other), restored.seq());
+    }
+
+    #[test]
+    fn asset_versions_cover_third_asset_fee_reserves_releases_and_replay() {
+        let mut f = fixture();
+        f.mono = MonoTime::new("repair-core-third-fee", 1000);
+        let bnb = AssetId::new("BNB").unwrap();
+        f.core.config.descriptor.spot_fees = SpotFeePolicy::Third {
+            asset: bnb.clone(),
+            max_per_order: Cash::parse("0.5").unwrap(),
+        };
+        f.core.config.descriptor.settlement_assets.push(bnb.clone());
+        f.core.install_balance(&bnb, Cash::parse("2").unwrap()).unwrap();
+        f.core.allocate(&f.strategy, &bnb, Cash::parse("1").unwrap()).unwrap();
+        let opening = f.core.to_state_json();
+        let other = AssetId::new("OTHER").unwrap();
+        f.core.asset_version_trace = Some(Vec::new());
+        let mut events = Vec::new();
+
+        // Admission reserves the configured third-asset fee with the decision.
+        let first = make_proposal(&f, 0, Side::Buy, "100", "2");
+        let first_ref = f
+            .core
+            .admit(&first, &f.logical, &f.mono, None)
+            .unwrap()
+            .order_refs[0]
+            .clone();
+        let admitted = f.core.drain_events();
+        assert_eq!(admitted[0].event_type, DomainEventType::DecisionAccepted);
+        assert_eq!(f.core.asset_version(&bnb), admitted[0].sequence);
+        assert_eq!(
+            f.core.asset_version(&f.core.config.quote),
+            admitted.last().unwrap().sequence
+        );
+        events.extend(admitted);
+
+        // A fill in the third asset advances it with the fill event.
+        let mut fill = fill_report(
+            &f,
+            &first_ref,
+            VenueReportKind::PartiallyFilled,
+            "0.4",
+            "100",
+            "0.1",
+            "third-fee-a",
+        );
+        fill.fee_asset = bnb.clone();
+        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+        let filled = f.core.drain_events();
+        let fill_event = filled
+            .iter()
+            .find(|event| event.event_type == DomainEventType::FillApplied)
+            .unwrap();
+        assert_eq!(f.core.asset_version(&bnb), fill_event.sequence);
+        events.extend(filled);
+
+        // A cancel report names the quote fee asset, but terminal release still
+        // returns the remaining third-asset reservation.
+        let mut cancel = fill_report(
+            &f,
+            &first_ref,
+            VenueReportKind::Canceled,
+            "0",
+            "100",
+            "0",
+            "unused-cancel",
+        );
+        cancel.native_trade_id = None;
+        cancel.venue_order_id = "v-third-fee-a".into();
+        f.core.apply_report(&cancel, &f.logical, &f.mono).unwrap();
+        let terminal = f.core.drain_events();
+        let terminal_event = terminal
+            .iter()
+            .find(|event| event.event_type == DomainEventType::OrderTerminal)
+            .unwrap();
+        assert_eq!(
+            terminal_event
+                .payload
+                .get("report")
+                .unwrap()
+                .str_field("fee_asset")
+                .unwrap(),
+            "USDT"
+        );
+        assert_eq!(f.core.asset_version(&bnb), terminal_event.sequence);
+        assert!(f.core.order_instruments.is_empty(), "terminal cancel reclaims the order index");
+        events.extend(terminal);
+
+        // A proven-not-sent release also returns the remaining fee reservation.
+        let second = make_proposal(&f, 1, Side::Buy, "100", "1");
+        let second_ref = f
+            .core
+            .admit(&second, &f.logical, &f.mono, None)
+            .unwrap()
+            .order_refs[0]
+            .clone();
+        events.extend(f.core.drain_events());
+        let bnb_before_release = f.core.asset_version(&bnb);
+        let mut start = transport_start(&f, &second_ref, 1);
+        start.kind = crate::event::TransportKind::ProvenNotSent;
+        f.core
+            .install_transport_fact(&start, &f.logical, &f.mono)
+            .unwrap();
+        let released = f.core.drain_events();
+        let release_event = released
+            .iter()
+            .find(|event| event.event_type == DomainEventType::ReservationReleased)
+            .unwrap();
+        assert!(f.core.asset_version(&bnb) > bnb_before_release);
+        assert_eq!(f.core.asset_version(&bnb), release_event.sequence);
+        assert!(f.core.order_instruments.is_empty(), "proven-not-sent release reclaims the order index");
+        assert_eq!(f.core.asset_version(&other), 0, "third-fee release must not floor unrelated assets");
+        events.extend(released);
+
+        let live_trace = f.core.asset_version_trace.as_ref().unwrap();
+        assert_eq!(live_trace.len(), events.len());
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.asset_version_trace = Some(Vec::new());
+        replay.replay_events(&events).unwrap();
+        let replay_trace = replay.asset_version_trace.as_ref().unwrap();
+        assert_eq!(replay_trace.len(), events.len());
+        for ((live, replayed), event) in live_trace.iter().zip(replay_trace).zip(events.iter()) {
+            assert_eq!(live.0, event.sequence);
+            assert_eq!(live, replayed, "asset versions at event {}", event.sequence);
+        }
+        assert_eq!(replay.order_instruments, f.core.order_instruments);
+        for asset in [&bnb, &f.core.config.base, &f.core.config.quote] {
+            assert_eq!(replay.asset_version(asset), f.core.asset_version(asset));
+        }
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+        let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        assert_eq!(restored.asset_version(&bnb), restored.seq());
+    }
+
+    #[test]
+    fn terminal_cumulative_conflict_stays_pending_until_late_fill_covers_it() {
+        let mut f = fixture();
+        let opening = f.core.to_state_json();
+        let btc = AssetId::new("BTC").unwrap();
+        let usdt = AssetId::new("USDT").unwrap();
+        let other = AssetId::new("OTHER").unwrap();
+        let opening_versions = f.core.asset_versions_for([btc.clone(), usdt.clone()]);
+        f.core.asset_version_trace = Some(Vec::new());
+        let mut events = Vec::new();
+
+        let proposal = make_proposal(&f, 0, Side::Buy, "100", "6");
+        let order_ref = f
+            .core
+            .admit(&proposal, &f.logical, &f.mono, None)
+            .unwrap()
+            .order_refs[0]
+            .clone();
+        events.extend(f.core.drain_events());
+        assert_eq!(f.core.order_instruments.len(), 1);
+
+        let venue_order_id = "v-cumulative-conflict";
+        let mut partial = fill_report(
+            &f,
+            &order_ref,
+            VenueReportKind::PartiallyFilled,
+            "1",
+            "100",
+            "0.1",
+            "conflict-partial",
+        );
+        partial.venue_order_id = venue_order_id.into();
+        f.core.apply_report(&partial, &f.logical, &f.mono).unwrap();
+        events.extend(f.core.drain_events());
+        assert_eq!(
+            f.core
+                .order(&order_ref.logical_order_id)
+                .unwrap()
+                .filled_qty,
+            Cash::parse("1").unwrap()
+        );
+        assert_eq!(f.core.order_instruments.len(), 1);
+
+        // A wallet/venue cumulative claim of 6 against one booked fill is a
+        // conflict, not a clean terminal. The lower-bound max() used by the
+        // OMS must therefore keep the obligation open instead of releasing it.
+        let reserved_before = f
+            .core
+            .ledger()
+            .strategy(&f.strategy)
+            .unwrap()
+            .assets
+            .balance(&usdt)
+            .reserved;
+        let mut conflict = fill_report(
+            &f,
+            &order_ref,
+            VenueReportKind::Canceled,
+            "6",
+            "100",
+            "0",
+            "unused-cancel",
+        );
+        conflict.native_trade_id = None;
+        conflict.venue_order_id = venue_order_id.into();
+        f.core
+            .apply_report(&conflict, &f.logical, &f.mono)
+            .unwrap();
+        events.extend(f.core.drain_events());
+        let order = f.core.order(&order_ref.logical_order_id).unwrap();
+        assert_eq!(order.state, OrderState::Canceled);
+        assert_eq!(order.filled_qty, Cash::parse("1").unwrap());
+        assert_eq!(order.terminal_cumulative_qty, Some(Cash::parse("6").unwrap()));
+        assert!(!order.terminal_fills_complete());
+        assert!(f
+            .core
+            .orders
+            .obligations()
+            .any(|candidate| candidate.id == order_ref.logical_order_id));
+        assert!(f.core.settlement_blocked(&f.strategy));
+        assert!(f.core.has_unresolved_settlement());
+        assert_eq!(
+            f.core
+                .ledger()
+                .strategy(&f.strategy)
+                .unwrap()
+                .assets
+                .balance(&usdt)
+                .reserved,
+            reserved_before,
+            "an under-covered terminal must retain the remaining reservation"
+        );
+        assert!(
+            f.core.order_instruments.is_empty(),
+            "terminal without ORDER_TERMINAL still reclaims the active index"
+        );
+
+        // Repeating the same report is a no-op and cannot launder the conflict.
+        let state_before_repeat = f.core.to_state_json();
+        f.core
+            .apply_report(&conflict, &f.logical, &f.mono)
+            .unwrap();
+        assert!(f.core.drain_events().is_empty());
+        assert_eq!(f.core.to_state_json(), state_before_repeat);
+
+        // Only booked late fills that cover the cumulative close the obligation.
+        let mut late = fill_report(
+            &f,
+            &order_ref,
+            VenueReportKind::Filled,
+            "5",
+            "100",
+            "0.5",
+            "conflict-late",
+        );
+        late.venue_order_id = venue_order_id.into();
+        f.core.apply_report(&late, &f.logical, &f.mono).unwrap();
+        let late_events = f.core.drain_events();
+        let terminal = late_events
+            .iter()
+            .find(|event| event.event_type == DomainEventType::OrderTerminal)
+            .expect("covering late fill emits ORDER_TERMINAL");
+        let terminal_seq = terminal.sequence;
+        events.extend(late_events);
+        let order = f.core.order(&order_ref.logical_order_id).unwrap();
+        assert_eq!(order.filled_qty, Cash::parse("6").unwrap());
+        assert!(order.terminal_fills_complete());
+        assert!(f
+            .core
+            .ledger()
+            .strategy(&f.strategy)
+            .unwrap()
+            .assets
+            .balance(&usdt)
+            .reserved
+            .is_zero());
+        assert!(!f.core.settlement_blocked(&f.strategy));
+        assert!(!f.core.has_unresolved_settlement());
+        assert_eq!(f.core.asset_version(&btc), terminal_seq);
+        assert_eq!(f.core.asset_version(&usdt), terminal_seq);
+        assert_eq!(f.core.asset_version(&other), 0);
+        for asset in [&btc, &usdt] {
+            assert!(
+                f.core.asset_version(asset) > opening_versions[asset],
+                "terminal entry must invalidate a cut taken before it"
+            );
+        }
+        assert!(f.core.order_instruments.is_empty());
+
+        let live_trace = f.core.asset_version_trace.as_ref().unwrap();
+        assert_eq!(live_trace.len(), events.len());
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.asset_version_trace = Some(Vec::new());
+        replay.replay_events(&events).unwrap();
+        let replay_trace = replay.asset_version_trace.as_ref().unwrap();
+        assert_eq!(replay_trace.len(), events.len());
+        for ((live, replayed), event) in live_trace.iter().zip(replay_trace).zip(events.iter()) {
+            assert_eq!(live.0, event.sequence);
+            assert_eq!(live, replayed, "asset versions at event {}", event.sequence);
+        }
+        assert_eq!(replay.order_instruments, f.core.order_instruments);
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+    }
+
+    #[test]
+    fn terminal_reclamation_stays_bounded_over_many_orders_and_partial_fills() {
+        let mut f = fixture();
+        let opening = f.core.to_state_json();
+        let other = AssetId::new("OTHER").unwrap();
+        f.core.asset_version_trace = Some(Vec::new());
+        let mut events = Vec::new();
+        let mut last_ref = None;
+        let mut last_venue = String::new();
+        for slot in 0..16u32 {
+            let proposal = make_proposal(&f, slot, Side::Buy, "100", "1");
+            let order_ref = f
+                .core
+                .admit(&proposal, &f.logical, &f.mono, None)
+                .unwrap()
+                .order_refs[0]
+                .clone();
+            events.extend(f.core.drain_events());
+            assert_eq!(f.core.order_instruments.len(), 1);
+            let venue = format!("v-bounded-{slot}");
+            for i in 0..8u32 {
+                let mut fill = fill_report(
+                    &f,
+                    &order_ref,
+                    VenueReportKind::PartiallyFilled,
+                    "0.1",
+                    "100",
+                    "0.01",
+                    &format!("bounded-{slot}-{i}"),
+                );
+                fill.venue_order_id = venue.clone();
+                f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+                events.extend(f.core.drain_events());
+                assert_eq!(
+                    f.core.order_instruments.len(),
+                    1,
+                    "repeated partial reports must not grow the active index"
+                );
+            }
+            let mut cancel = fill_report(
+                &f,
+                &order_ref,
+                VenueReportKind::Canceled,
+                "0.8",
+                "100",
+                "0",
+                "unused-cancel",
+            );
+            cancel.native_trade_id = None;
+            cancel.venue_order_id = venue.clone();
+            f.core
+                .apply_report(&cancel, &f.logical, &f.mono)
+                .unwrap();
+            events.extend(f.core.drain_events());
+            assert!(
+                f.core.order_instruments.is_empty(),
+                "every terminal order must reclaim its entry"
+            );
+            last_ref = Some(order_ref);
+            last_venue = venue;
+        }
+        assert!(f.core.orders.len() >= 16, "terminal orders stay available for late evidence");
+        assert_eq!(f.core.orders.obligations().count(), 0);
+        assert!(!f.core.has_unresolved_settlement());
+        assert!(f.core.order_instruments.is_empty());
+
+        // A late report for a reclaimed terminal order is scoped by its own
+        // payload and must not invalidate an unrelated asset.
+        let late_ref = last_ref.unwrap();
+        let other_before = f.core.asset_version(&other);
+        let mut late = fill_report(
+            &f,
+            &late_ref,
+            VenueReportKind::Filled,
+            "0.2",
+            "100",
+            "0.01",
+            "bounded-late",
+        );
+        late.venue_order_id = last_venue;
+        f.core.apply_report(&late, &f.logical, &f.mono).unwrap();
+        let late_events = f.core.drain_events();
+        let last_seq = late_events.last().unwrap().sequence;
+        events.extend(late_events);
+        assert_eq!(
+            f.core.order(&late_ref.logical_order_id).unwrap().filled_qty,
+            Cash::parse("1").unwrap()
+        );
+        assert_eq!(f.core.asset_version(&other), other_before);
+        assert_eq!(f.core.asset_version(&f.core.config.base), last_seq);
+        assert_eq!(f.core.asset_version(&f.core.config.quote), last_seq);
+        assert!(f.core.order_instruments.is_empty());
+
+        let live_trace = f.core.asset_version_trace.as_ref().unwrap();
+        assert_eq!(live_trace.len(), events.len());
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.asset_version_trace = Some(Vec::new());
+        replay.replay_events(&events).unwrap();
+        let replay_trace = replay.asset_version_trace.as_ref().unwrap();
+        assert_eq!(replay_trace.len(), events.len());
+        for ((live, replayed), event) in live_trace.iter().zip(replay_trace).zip(events.iter()) {
+            assert_eq!(live.0, event.sequence);
+            assert_eq!(live, replayed, "asset versions at event {}", event.sequence);
+        }
+        assert_eq!(replay.order_instruments, f.core.order_instruments);
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+        let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        assert!(restored.order_instruments.is_empty());
+        assert_eq!(restored.asset_version(&other), restored.seq());
+    }
+    /// E03 diagnostic / regression: keep replay-state equality and component digests
+    /// independent of the historical fixed `stable` digest in
+    /// `repair_core_acceptance_identity_and_replay_are_stable`.
+    ///
+    /// Export the canonical receipt/state/DomainEvent serialization and subdigests when
+    /// `E03_EXPORT_DIR` is set so frozen-base and final runs can be compared byte-for-byte.
+    #[test]
+    fn e03_acceptance_components_are_replay_stable() {
+        let mut f = fixture();
+        f.mono = MonoTime::new("repair-core-fixed", 1000);
+        let mut proposal = make_proposal(&f, 0, Side::Buy, "100", "0.1");
+        proposal.actions = vec![proposal.actions[0].clone(); MAX_PROPOSAL_ACTIONS];
+        let expected_json = proposal.to_json();
+        let expected_digest = proposal.payload_digest();
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let receipt = f.core.admit(&proposal, &f.logical, &f.mono, None).unwrap();
+        assert_eq!(receipt.disposition, Disposition::Accepted);
+        assert_eq!(receipt.order_refs.len(), MAX_PROPOSAL_ACTIONS);
+        assert!(receipt.order_refs.iter().all(|order| order.logical_payload_digest == expected_digest));
+        let state = f.core.to_state_json();
+        let events = f.core.drain_events();
+        let accepted = events.iter().find(|event| event.event_type == DomainEventType::DecisionAccepted).unwrap();
+        assert_eq!(accepted.payload.get("original_proposal"), Some(&expected_json));
+        assert_eq!(accepted.payload.str_field("payload_digest").unwrap(), expected_digest.hex());
+        let receipt_json = receipt.to_json();
+        let events_json = Json::array(events.iter().map(DomainEvent::to_json).collect());
+        let stable = Json::array(vec![receipt_json.clone(), state.clone(), events_json.clone()]);
+        let stable_digest = Digest::of_json(&stable).hex();
+
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.replay_events(&events).unwrap();
+        let replay_state = replay.to_state_json();
+        assert_eq!(replay_state, state, "replay state must equal live state");
+        assert_eq!(replay.semantic_digest(), f.core.semantic_digest(),
+            "replay semantic digest must equal live semantic digest");
+        assert_eq!(Digest::of_json(&replay_state), Digest::of_json(&state),
+            "replay state digest must equal live state digest");
+        for event in &events {
+            let event_json = event.to_json();
+            assert_eq!(event_json.get("payload_digest").and_then(Json::as_str),
+                Some(event.payload_digest.hex().as_str()),
+                "event {} payload_digest must match canonical payload", event.sequence);
+            assert_eq!(DomainEvent::from_json(&event_json).unwrap().event_id, event.event_id,
+                "event {} must round-trip with verified event_id", event.sequence);
+        }
+
+        let mut receipt_fields = Vec::new();
+        if let Some(fields) = receipt_json.as_object() {
+            for (name, value) in fields {
+                receipt_fields.push(Json::object()
+                    .set("field", Json::str(name.clone()))
+                    .set("digest", Json::str(Digest::of_json(value).hex())));
+            }
+        }
+        let mut state_fields = Vec::new();
+        if let Some(fields) = state.as_object() {
+            for (name, value) in fields {
+                state_fields.push(Json::object()
+                    .set("field", Json::str(name.clone()))
+                    .set("digest", Json::str(Digest::of_json(value).hex())));
+            }
+        }
+        let mut event_rows = Vec::new();
+        for event in &events {
+            let event_json = event.to_json();
+            event_rows.push(Json::object()
+                .set("sequence", Json::int(event.sequence as i64))
+                .set("type", Json::str(event.event_type.as_str()))
+                .set("event_id", Json::str(event.event_id.hex()))
+                .set("payload_digest", Json::str(event.payload_digest.hex()))
+                .set("json_digest", Json::str(Digest::of_json(&event_json).hex())));
+        }
+        let meta = Json::object()
+            .set("receipt_digest", Json::str(Digest::of_json(&receipt_json).hex()))
+            .set("state_digest", Json::str(Digest::of_json(&state).hex()))
+            .set("events_digest", Json::str(Digest::of_json(&events_json).hex()))
+            .set("stable_digest", Json::str(stable_digest.clone()))
+            .set("event_count", Json::int(events.len() as i64))
+            .set("receipt_fields", Json::array(receipt_fields))
+            .set("state_fields", Json::array(state_fields))
+            .set("events", Json::array(event_rows));
+        eprintln!("E03_STABLE_DIGEST={stable_digest}");
+        if let Ok(dir) = std::env::var("E03_EXPORT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("receipt.canonical.json"), receipt_json.canonical_string()).unwrap();
+            std::fs::write(dir.join("state.canonical.json"), state.canonical_string()).unwrap();
+            std::fs::write(dir.join("events.canonical.json"), events_json.canonical_string()).unwrap();
+            std::fs::write(dir.join("stable.canonical.json"), stable.canonical_string()).unwrap();
+            std::fs::write(dir.join("meta.canonical.json"), meta.canonical_string()).unwrap();
+        }
+    }
+
 }

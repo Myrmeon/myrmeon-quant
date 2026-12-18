@@ -109,6 +109,8 @@ function Invoke-NativeCapture {
     $argString = $quoted -join ' '
     $process = Start-Process -FilePath $FilePath -ArgumentList $argString -PassThru -NoNewWindow `
         -RedirectStandardOutput $StdOutPath -RedirectStandardError $StdErrPath
+    # Cache the handle before waiting; Windows PowerShell 5.1 otherwise loses ExitCode.
+    $null = $process.Handle
     $process.WaitForExit()
     return $process.ExitCode
 }

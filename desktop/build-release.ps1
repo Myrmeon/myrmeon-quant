@@ -57,6 +57,8 @@ function Invoke-TauriStep {
     }
     $process = Start-Process -FilePath $pnpm -ArgumentList ($quoted -join ' ') -WorkingDirectory $desktopDir `
         -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    # Cache the handle before waiting; Windows PowerShell 5.1 otherwise loses ExitCode.
+    $null = $process.Handle
     $process.WaitForExit()
     if ($process.ExitCode -ne 0) {
         $tail = ''

@@ -73,11 +73,14 @@ function Invoke-NativeCapture {
     }
     if ($quoted.Count -gt 0) {
         $process = Start-Process -FilePath $FilePath -ArgumentList ($quoted -join ' ') -WorkingDirectory $WorkingDirectory `
-            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $StdOutPath -RedirectStandardError $StdErrPath
+            -PassThru -NoNewWindow -RedirectStandardOutput $StdOutPath -RedirectStandardError $StdErrPath
     } else {
         $process = Start-Process -FilePath $FilePath -WorkingDirectory $WorkingDirectory `
-            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $StdOutPath -RedirectStandardError $StdErrPath
+            -PassThru -NoNewWindow -RedirectStandardOutput $StdOutPath -RedirectStandardError $StdErrPath
     }
+    # Cache the handle before waiting; Windows PowerShell 5.1 otherwise loses ExitCode.
+    $null = $process.Handle
+    $process.WaitForExit()
     return $process.ExitCode
 }
 

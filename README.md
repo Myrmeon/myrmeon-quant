@@ -51,21 +51,7 @@ By recursive improvement, we mean a process in which people and their AI agents 
 
 **Personal trading has three entry points.** An agent can research, backtest and draft a ticket. You choose the account, review the terms and confirm in Myrmeon. Delivery to the inbox only acknowledges receipt of a draft.
 
-```mermaid
-flowchart TD
-  A[Agent drafts an order or strategy contract] --> B[Push a proposal via MCP]
-  A --> C[Copy the complete JSON]
-  B --> D[Live Trading · Agent proposals]
-  C --> E[Live Trading · Import contract and paste]
-  F[Enter your own order] --> G[Live Trading · Order ticket]
-  D --> H[Select account and review]
-  E --> H
-  G --> H
-  H --> I{Confirm in Myrmeon}
-  I -->|Confirm| J[Native service validates and processes]
-  I -->|Edit| H
-  J --> K[Track the original request and fills]
-```
+<img src="assets/01-research-workflow.svg" width="100%" alt="Enter an order, open an Agent proposal or paste a contract. Confirm in Myrmeon.">
 
 **Without MCP**, ask an agent for complete JSON following the [contract examples](examples/manual-live/README.md). Copy just the JSON into **Import contract**, review the account, market, side, amount, expiry and strategy permissions, then confirm. Keep credentials out of contracts. After a disconnect, look up the original request before retrying.
 
@@ -177,38 +163,13 @@ The goal is to build a research process that produces evidence, learns from it, 
 
 ### How live orders run
 
-```mermaid
-flowchart LR
-  A[Market reader] --> B[Approved strategy worker]
-  B -->|Decision| C[Native admission and risk]
-  D[User-confirmed personal ticket] --> C
-  C --> E[Core · OMS and reservations]
-  E --> F[Gateway pre-write check]
-  F --> G[Venue]
-  G --> H[Reports and read-only verification]
-  H --> E
-  E --> I[Journal · recovery and deduplication]
-  E --> J[Positions and order state]
-  J --> B
-```
+<img src="assets/04-system-architecture.svg" width="100%" alt="Manual orders and approved strategies share risk checks, execution and confirmed fills.">
 
 Personal tickets need no research process. Deployed strategies operate within their approved contracts. An unknown write retains its reservation while the engine checks the original identity. Positions update on verified fills.
 
 ### Incremental Polymarket personal account updates
 
-```mermaid
-flowchart TD
-  A[Order changes, fills or cancellations] --> B[Core updates order change index]
-  B --> C[Send changes to the background observer]
-  D[Balance cut, complete open orders and receipts] --> C
-  C --> E{Single writer checks versions and evidence}
-  E -->|Verified and settled| F[Retain historical evidence]
-  E -->|Open or uncertain| G[Continue charging exposure]
-  E -->|Version mismatch| H[Reconcile again]
-  F --> I[Refresh outstanding obligations and later edits]
-  G --> I
-  J[Restart · rebuild index from restored state] --> B
-```
+<img src="assets/06-incremental-updates.svg" width="100%" alt="Refresh changed orders and outstanding obligations. Rebuild the index on restart.">
 
 Incremental updates reduce repeated history scans on the trading thread. The observer still checks receipts against the current balance cut. External orders affect capacity without creating strategy returns.
 

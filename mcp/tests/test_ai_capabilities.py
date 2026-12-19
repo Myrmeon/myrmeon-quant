@@ -135,6 +135,24 @@ class CapabilityTests(TestCase):
                                    now_ns=1_800_000_000_000_000_001)
         self.assertFalse(any(off[cap] for cap in CAPABILITIES))
         self.assertFalse(read_capability_state(self.path, "local-research")["migration_required"])
+        # Turning everything off then on again must not accumulate empty managed
+        # grants as if they were unrelated operator grants.
+        saved_off = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved_off["grants"]), 1)
+        again = set_capability_state(self.path, "local-research",
+                                     {"research": True, "paper": True, "live_proposal": False},
+                                     expected_revision=off["revision"],
+                                     now_ns=1_800_000_000_000_000_002)
+        saved_again = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved_again["grants"]), 1)
+        self.assertEqual(saved_again["grants"][0]["grant_id"], CAPABILITY_GRANT_ID)
+        self.assertEqual(saved_again["grants"][0]["scopes"], ["research", "paper"])
+        off_again = set_capability_state(self.path, "local-research",
+                                         {"research": False, "paper": False, "live_proposal": False},
+                                         expected_revision=again["revision"],
+                                         now_ns=1_800_000_000_000_000_003)
+        self.assertFalse(any(off_again[cap] for cap in CAPABILITIES))
+        self.assertEqual(len(json.loads(self.path.read_text(encoding="utf-8"))["grants"]), 1)
 
     def test_writer_preserves_unrelated_grant_and_unknown_fields(self):
         data = document(["deploy", "control"], "old")

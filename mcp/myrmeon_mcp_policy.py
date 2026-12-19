@@ -485,9 +485,6 @@ def set_capability_state(path: Path, principal: str, values: dict[str, bool], *,
         except (ValueError, TypeError, KeyError) as exc:
             raise PolicyError("GRANTS_STORE_INVALID", str(exc)) from exc
         old_values = {capability: bool(previous[capability]) for capability in CAPABILITIES}
-        if old_values == normalized and previous.get("configured") and not previous.get("migration_required"):
-            return {**normalized, "configured": True, "migration_required": False,
-                    "revision": revision, "changed": False}
         try:
             document = json.loads(raw.decode("utf-8-sig"))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -509,8 +506,13 @@ def set_capability_state(path: Path, principal: str, values: dict[str, bool], *,
         # Unknown fields on unrelated grants are retained verbatim.  Every grant that
         # carried a recognized old/capability scope was part of the legacy selection
         # and is archived in the backup rather than left as an alternate authority.
+        # Always drop every previous managed entry, including empty all-off ones.
+        # Treating an empty managed grant as "unrelated" would accumulate duplicate
+        # ai-access rows each time the user turns everything off and on again.
         unrelated = [grant for grant in grants
-                     if not (set(grant.get("scopes", [])) & set(SCOPES))]
+                     if not (grant.get("grant_id") == CAPABILITY_GRANT_ID
+                             or grant.get("source") == CAPABILITY_SOURCE)
+                     and not (set(grant.get("scopes", [])) & set(SCOPES))]
         document["grants"] = [entry, *unrelated]
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now / 1_000_000_000))
         backup = path.with_name(f"{path.name}.bak-{stamp}")

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import zstandard
-from market_capture import Capture, CaptureError, discover, read_history
+from market_capture import Capture, CaptureError, configured_roots, discover, read_history
 
 
 def fixture(root, identity="one", *, phase="ENDED", channels=None):
@@ -139,6 +139,39 @@ class CaptureTests(unittest.TestCase):
         self.capture.data["source_gaps"] = 3
         self.assertTrue(self.capture.verified)  # archive integrity != source continuity
         self.assertEqual(self.capture.data["source_gaps"], 3)
+
+
+class CaptureRootTests(unittest.TestCase):
+    def test_explicit_roots_still_win(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            explicit = root / "explicit"
+            storage = root / "storage.json"
+            storage.write_text(json.dumps({"roots": {"raw": str(root / "from-storage")}}), encoding="utf-8")
+            env = {"MYRMEON_UI_CAPTURE_ROOTS": str(explicit), "MYRMEON_STORAGE_CONFIG": str(storage),
+                   "MYRMEON_DATA_ROOT": str(root)}
+            self.assertEqual(configured_roots(env), [explicit.resolve()])
+
+    def test_storage_raw_root_avoids_scanning_large_data_root(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            raw = root / "raw"
+            raw.mkdir()
+            storage = root / "storage.json"
+            storage.write_text(json.dumps({"roots": {"raw": str(raw)}}), encoding="utf-8")
+            env = {"MYRMEON_STORAGE_CONFIG": str(storage), "MYRMEON_DATA_ROOT": str(root)}
+            self.assertEqual(configured_roots(env), [raw.resolve()])
+
+    def test_default_raw_subdirectory_is_preferred(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "raw").mkdir()
+            self.assertEqual(configured_roots({"MYRMEON_DATA_ROOT": str(root)}), [(root / "raw").resolve()])
+
+    def test_data_root_fallback_is_preserved_when_no_raw_subdirectory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertEqual(configured_roots({"MYRMEON_DATA_ROOT": str(root)}), [root.resolve()])
 
 
 if __name__ == "__main__":

@@ -44,8 +44,8 @@ const D: Dictionary = {
   loading: ["正在读取…", "Loading…"],
   noCaptures: ["尚未发现采集。启动原生 Reader 后会自动出现。", "No captures found. A native Reader run appears here automatically."],
   captureSources: [
-    "来源：MYRMEON_UI_CAPTURE_ROOTS 指定的 Raw 目录。计数来自真实采集，不启动策略。",
-    "Sources: Raw directories from MYRMEON_UI_CAPTURE_ROOTS. Counts come from the real capture; no strategy is started.",
+    "来源：MYRMEON_UI_CAPTURE_ROOTS 指定的 Raw 目录；未设置时优先使用 storage.json 中配置的 raw 目录。计数来自真实采集，不启动策略。",
+    "Sources: raw directories from MYRMEON_UI_CAPTURE_ROOTS; otherwise the configured storage.json raw root. Counts come from the real capture; no strategy is started.",
   ],
   individualTrades: ["逐笔成交", "Individual trades"],
   bookRecords: ["盘口记录", "Book records"],

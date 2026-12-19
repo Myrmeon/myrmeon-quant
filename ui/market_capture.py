@@ -54,13 +54,28 @@ def configured_roots(environ=None) -> list[Path]:
     explicit = env.get("MYRMEON_UI_CAPTURE_ROOTS", "")
     if explicit:
         return list(dict.fromkeys(Path(p).expanduser().resolve() for p in explicit.split(os.pathsep) if p.strip()))[:16]
+    # Prefer the precise Raw root already configured in storage.json.  A DataRoot
+    # normally also contains research-memory, reports, skills and other large trees;
+    # scanning all of it can hit the bounded discovery limit without ever reaching
+    # the Raw captures.  Keep an explicit environment override authoritative.
+    storage = env.get("MYRMEON_STORAGE_CONFIG")
+    if storage:
+        try:
+            document = json.loads(Path(storage).read_text(encoding="utf-8-sig"))
+            raw = (document.get("roots") or {}).get("raw")
+            if isinstance(raw, str) and raw.strip():
+                return [Path(raw).expanduser().resolve()]
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
     data = env.get("MYRMEON_DATA_ROOT")
     if not data:
         if os.name == "nt":
             data = str(Path(env.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Myrmeon/data")
         else:
             data = str(Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "myrmeon")
-    return [Path(data).expanduser().resolve()]
+    data_root = Path(data).expanduser().resolve()
+    default_raw = data_root / "raw"
+    return [default_raw] if default_raw.is_dir() else [data_root]
 
 
 def read_recent(capture: Capture, *, start_ns: int, end_ns: int, channel: str | None,
@@ -267,7 +282,7 @@ def discover(roots=None, *, max_directories=256, max_files=5000, max_depth=5) ->
     while pending:
         root, depth = pending.pop()
         if directories >= max_directories or files >= max_files:
-            warnings.append("采集目录扫描达到上限；请用 MYRMEON_UI_CAPTURE_ROOTS 指定更精确的 raw 目录。")
+            warnings.append("采集目录扫描达到上限；请缩小 MYRMEON_UI_CAPTURE_ROOTS 或 storage.json 中 raw 目录的范围。")
             break
         resolved = root.resolve()
         if resolved in seen or root.is_symlink():
